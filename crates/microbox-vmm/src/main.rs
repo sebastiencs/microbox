@@ -106,6 +106,13 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    if spec.gpu_drm != spec.guest_config.gpu {
+        return Err(format!(
+            "gpu_drm ({}) must match guest_config.gpu ({})",
+            spec.gpu_drm, spec.guest_config.gpu
+        ));
+    }
+
     Ok(())
 }
 
@@ -242,9 +249,27 @@ fn run(args: Args) -> Result<(), VmmError> {
         devices.add(net_dev);
     }
 
-    if let Some(ref wl_sock) = spec.wayland_socket {
-        let mut gpu = krun::GpuDevice::new(krun::GpuCapset::CROSS_DOMAIN)?;
-        gpu.set_cross_domain_channel_path(krun::CrossDomainChannel::Wayland, Some(wl_sock))?;
+    let mut capsets = krun::GpuCapset::empty();
+    if spec.wayland_socket.is_some() {
+        capsets |= krun::GpuCapset::CROSS_DOMAIN;
+    }
+    if spec.gpu_drm {
+        #[cfg(feature = "gpu-drm")]
+        {
+            capsets |= krun::GpuCapset::DRM;
+        }
+        #[cfg(not(feature = "gpu-drm"))]
+        {
+            return Err(VmmError::Validation(
+                "gpu-drm support requires building microbox-vmm with --features gpu-drm (install virglrenderer-devel first)".to_string(),
+            ));
+        }
+    }
+    if !capsets.is_empty() {
+        let mut gpu = krun::GpuDevice::new(capsets)?;
+        if let Some(ref wl_sock) = spec.wayland_socket {
+            gpu.set_cross_domain_channel_path(krun::CrossDomainChannel::Wayland, Some(wl_sock))?;
+        }
         devices.add(gpu);
     }
 
@@ -471,6 +496,31 @@ mod tests {
         enabled_valid.wayland_socket = Some(wl_sock);
         enabled_valid.wl_proxy_binary_path = Some(wl_proxy);
         assert!(validate_vmm_launch_spec(&enabled_valid).is_ok());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_enforces_gpu_drm_invariants() {
+        let mut drm_without_guest_gpu = sample_spec();
+        drm_without_guest_gpu.gpu_drm = true;
+        assert!(validate_vmm_launch_spec(&drm_without_guest_gpu).is_err());
+
+        let mut guest_gpu_without_drm = sample_spec();
+        guest_gpu_without_drm.guest_config.gpu = true;
+        assert!(validate_vmm_launch_spec(&guest_gpu_without_drm).is_err());
+
+        let mut gpu_only = sample_spec();
+        gpu_only.guest_config.gpu = true;
+        gpu_only.gpu_drm = true;
+        assert!(validate_vmm_launch_spec(&gpu_only).is_ok());
+
+        let mut gpu_and_wayland = sample_spec();
+        gpu_and_wayland.guest_config.wayland = true;
+        gpu_and_wayland.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
+        gpu_and_wayland.wl_proxy_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        gpu_and_wayland.guest_config.gpu = true;
+        gpu_and_wayland.gpu_drm = true;
+        assert!(validate_vmm_launch_spec(&gpu_and_wayland).is_ok());
     }
 
     #[test]

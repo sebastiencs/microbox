@@ -242,6 +242,17 @@ fn format_wait_status(status: libc::c_int) -> String {
     }
 }
 
+fn chmod_dri_devices() -> io::Result<()> {
+    for dri_node in ["/dev/dri/renderD128", "/dev/dri/card0"] {
+        match fs::set_permissions(dri_node, fs::Permissions::from_mode(0o666)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn start_guest_wayland_proxy(uid: u32, gid: u32) -> io::Result<()> {
     const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
 
@@ -262,14 +273,6 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32) -> io::Result<()> {
     } != 0
     {
         return Err(io::Error::last_os_error());
-    }
-
-    for dri_node in ["/dev/dri/renderD128", "/dev/dri/card0"] {
-        match fs::set_permissions(dri_node, fs::Permissions::from_mode(0o666)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
     }
 
     let socket_path = runtime_dir.join(GUEST_WAYLAND_DISPLAY);
@@ -403,6 +406,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     pivot_to_newroot().map_err(|e| format!("pivot_to_newroot: {e}"))?;
     net::configure_guest_network(&cfg.network)
         .map_err(|e| format!("configure_guest_network: {e}"))?;
+    if cfg.wayland || cfg.gpu {
+        chmod_dri_devices().map_err(|e| format!("chmod_dri_devices: {e}"))?;
+    }
     if cfg.wayland {
         start_guest_wayland_proxy(cfg.uid, cfg.gid)
             .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;

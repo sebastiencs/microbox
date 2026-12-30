@@ -3,6 +3,9 @@ name = "microbox-vmm"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+gpu-drm = ["krun/gpu-virglrenderer"]
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 krun = { package = "libkrun", git = "https://github.com/containers/libkrun.git", rev = "04d1f05277f7f14d3f2f1a9bcc8c85df5458e374", features = ["net", "gpu"] }

@@ -420,7 +420,7 @@ pub fn build_launch_spec(
         session_mode,
         network,
         wayland: profile.wayland,
-        gpu: false,
+        gpu: profile.gpu,
     };
 
     Ok(VmmLaunchSpec {
@@ -436,7 +436,7 @@ pub fn build_launch_spec(
         vsock_proxy_socket,
         wayland_socket,
         wl_proxy_binary_path,
-        gpu_drm: false,
+        gpu_drm: profile.gpu,
     })
 }
 
@@ -1102,6 +1102,29 @@ mod tests {
         assert!(enabled_spec.guest_config.wayland);
         assert_eq!(enabled_spec.wayland_socket, Some(wl_sock.clone()));
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
+        assert!(!enabled_spec.guest_config.gpu);
+        assert!(!enabled_spec.gpu_drm);
+
+        profile.gpu = true;
+        let gpu_wayland_spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("wl-box.vsock")),
+            None,
+            None,
+            None,
+            Some(wl_sock.clone()),
+            Some(wl_proxy.clone()),
+        )
+        .expect("wayland+gpu enabled spec");
+        assert!(gpu_wayland_spec.guest_config.wayland);
+        assert!(gpu_wayland_spec.guest_config.gpu);
+        assert!(gpu_wayland_spec.gpu_drm);
 
         profile.wayland = false;
         let disabled_spec = build_launch_spec(
@@ -1123,5 +1146,7 @@ mod tests {
         assert!(!disabled_spec.guest_config.wayland);
         assert_eq!(disabled_spec.wayland_socket, None);
         assert_eq!(disabled_spec.wl_proxy_binary_path, None);
+        assert!(disabled_spec.guest_config.gpu);
+        assert!(disabled_spec.gpu_drm);
     }
 }

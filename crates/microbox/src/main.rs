@@ -112,6 +112,10 @@ struct RunArgs {
     #[arg(long)]
     wayland: bool,
 
+    /// Enable DRM GPU native-context acceleration (virtio-gpu DRM capset).
+    #[arg(long)]
+    gpu: bool,
+
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
     wl_proxy: Option<PathBuf>,
@@ -338,7 +342,8 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || !args.mounts.is_empty()
         || args.net.is_some()
         || !args.allow_hosts.is_empty()
-        || args.wayland;
+        || args.wayland
+        || args.gpu;
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -362,6 +367,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.wayland {
         profile.wayland = true;
     }
+    if args.gpu {
+        profile.gpu = true;
+    }
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
@@ -380,7 +388,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu apply only on initial VM boot",
                 profile.name
             );
         }
@@ -574,6 +582,7 @@ mod tests {
             "--allow-host",
             "*.github.com",
             "--wayland",
+            "--gpu",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
             "--",
@@ -594,6 +603,7 @@ mod tests {
         assert!(matches!(args.net, Some(CliNetworkMode::Allowlist)));
         assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
         assert!(args.wayland);
+        assert!(args.gpu);
         assert_eq!(
             args.wl_proxy,
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"))
