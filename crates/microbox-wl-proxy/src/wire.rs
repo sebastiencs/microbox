@@ -40,6 +40,26 @@ pub const ALLOWED_GLOBALS: &[&str] = &[
 const PROXY_ID_START: u32 = 0xfe00_0000;
 const PROXY_ID_MAX: u32 = 0xfeff_ffff;
 const MAX_READ_PIPE_BUFFER: usize = 16 * 1024 * 1024;
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+fn is_allowed_dmabuf_modifier(modifier: u64) -> bool {
+    modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID
+}
+
+fn allowed_dmabuf_format_table_indices(table_bytes: &[u8]) -> HashSet<u16> {
+    let mut allowed = HashSet::new();
+    for (idx, entry) in table_bytes.chunks_exact(16).enumerate() {
+        let Ok(idx_u16) = u16::try_from(idx) else {
+            break;
+        };
+        let modifier = u64::from_ne_bytes(entry[8..16].try_into().unwrap());
+        if is_allowed_dmabuf_modifier(modifier) {
+            allowed.insert(idx_u16);
+        }
+    }
+    allowed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardPolicy {
@@ -489,6 +509,7 @@ pub struct ProxyState<B: ShmBlob = HostBlob> {
     write_pipes: HashMap<RawFd, (u32, OwnedFd)>,
     suppressed_delete_ids: HashSet<u32>,
     proxy_pool_to_client_id: HashMap<u32, u32>,
+    dmabuf_feedback_allowed_indices: HashMap<u32, HashSet<u16>>,
     host_buf: Vec<u8>,
     host_ids: VecDeque<(u32, u32, u32)>,
 }
@@ -517,6 +538,7 @@ impl<B: ShmBlob> ProxyState<B> {
             write_pipes: HashMap::new(),
             suppressed_delete_ids: HashSet::new(),
             proxy_pool_to_client_id: HashMap::new(),
+            dmabuf_feedback_allowed_indices: HashMap::new(),
             host_buf: Vec::new(),
             host_ids: VecDeque::new(),
         }
@@ -1176,20 +1198,63 @@ impl<B: ShmBlob> ProxyState<B> {
                         .insert(read_fd.as_raw_fd(), (item_id, read_fd));
                     push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, write_fd);
                 }
+                (Some(ObjectKind::LinuxDmabuf), 1) => {
+                    let modifier_hi = read_u32(&msg.payload, 4)?;
+                    let modifier_lo = read_u32(&msg.payload, 8)?;
+                    let modifier = ((modifier_hi as u64) << 32) | (modifier_lo as u64);
+                    if !is_allowed_dmabuf_modifier(modifier) {
+                        continue;
+                    }
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
                 (Some(ObjectKind::LinuxDmabufFeedback), 1) => {
                     let size = read_u32(&msg.payload, 0)?;
                     let (item_id, blob_size) = pop_host_blob_id(
                         &mut self.host_ids,
                         "zwp_linux_dmabuf_feedback_v1::format_table",
                     )?;
-                    let memfd = import_host_blob_to_memfd(
+                    let (memfd, allowed) = import_host_blob_to_memfd_with(
                         transport,
                         c"wl-dmabuf-fmt",
                         size,
                         item_id,
                         blob_size,
+                        allowed_dmabuf_format_table_indices,
                     )?;
+                    self.dmabuf_feedback_allowed_indices
+                        .insert(msg.obj_id, allowed);
                     push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, memfd);
+                }
+                (Some(ObjectKind::LinuxDmabufFeedback), 5) => {
+                    if let Some(allowed) = self.dmabuf_feedback_allowed_indices.get(&msg.obj_id) {
+                        let byte_len = read_u32(&msg.payload, 0)? as usize;
+                        if !byte_len
+                            .checked_add(4)
+                            .is_some_and(|end| end <= msg.payload.len())
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "truncated tranche_formats array",
+                            ));
+                        }
+                        let mut filtered_bytes = Vec::with_capacity(byte_len);
+                        for chunk in msg.payload[4..4 + byte_len].chunks_exact(2) {
+                            let idx = u16::from_ne_bytes(chunk.try_into().unwrap());
+                            if allowed.contains(&idx) {
+                                filtered_bytes.extend_from_slice(chunk);
+                            }
+                        }
+                        let filtered_len = u32::try_from(filtered_bytes.len()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "tranche_formats overflow")
+                        })?;
+                        let pad = (4 - (filtered_bytes.len() % 4)) % 4;
+                        let mut new_payload = Vec::with_capacity(4 + filtered_bytes.len() + pad);
+                        new_payload.extend_from_slice(&filtered_len.to_ne_bytes());
+                        new_payload.extend_from_slice(&filtered_bytes);
+                        new_payload.resize(new_payload.len() + pad, 0);
+                        msg.payload = new_payload;
+                    }
+                    encode_wl_message(&msg, &mut plain_buf);
                 }
                 (Some(ObjectKind::Display), 1) => {
                     let id = read_u32(&msg.payload, 0)?;
@@ -1203,6 +1268,7 @@ impl<B: ShmBlob> ProxyState<B> {
                         self.objects.remove(&id);
                         self.focused_keyboards.remove(&id);
                         self.dnd_offers.remove(&id);
+                        self.dmabuf_feedback_allowed_indices.remove(&id);
                     }
                     encode_wl_message(&msg, &mut plain_buf);
                 }
@@ -1249,16 +1315,33 @@ fn import_host_blob_to_memfd<T: CrossDomainTransport>(
     item_id: u32,
     blob_size: u32,
 ) -> io::Result<OwnedFd> {
+    let (memfd, ()) =
+        import_host_blob_to_memfd_with(transport, name, size, item_id, blob_size, |_| ())?;
+    Ok(memfd)
+}
+
+fn import_host_blob_to_memfd_with<T: CrossDomainTransport, R>(
+    transport: &T,
+    name: &CStr,
+    size: u32,
+    item_id: u32,
+    blob_size: u32,
+    inspect: impl FnOnce(&[u8]) -> R,
+) -> io::Result<(OwnedFd, R)> {
     let memfd = create_memfd(name)?;
-    if size > 0 && blob_size > 0 {
+    let inspected = if size > 0 && blob_size > 0 {
         let blob = transport.import_blob(item_id, blob_size as usize)?;
         let copy_len = (size as usize)
             .min(blob_size as usize)
             .min(blob.logical_size());
-        write_all_fd(memfd.as_raw_fd(), &blob.read_bytes()[..copy_len])?;
+        let bytes = &blob.read_bytes()[..copy_len];
+        write_all_fd(memfd.as_raw_fd(), bytes)?;
         lseek_start(memfd.as_raw_fd())?;
-    }
-    Ok(memfd)
+        inspect(bytes)
+    } else {
+        inspect(&[])
+    };
+    Ok((memfd, inspected))
 }
 
 fn push_host_fd_chunk(
@@ -2466,6 +2549,219 @@ mod tests {
         let mut zgot = Vec::new();
         zfile.read_to_end(&mut zgot).unwrap();
         assert!(zgot.is_empty());
+    }
+
+    #[test]
+    fn dmabuf_modifier_and_tranche_formats_filter_keeps_linear_and_invalid_only() {
+        use std::io::Read;
+
+        const AMD_DCC_MOD: u64 = 0x0200_0000_28a6_b004;
+        const AR24_FORMAT: u32 = 0x3432_5241;
+
+        fn encode_tranche_formats(obj_id: u32, indices: &[u16]) -> WlMsg {
+            let byte_len = (indices.len() * 2) as u32;
+            let pad = (4 - ((indices.len() * 2) % 4)) % 4;
+            let mut payload = Vec::with_capacity(4 + byte_len as usize + pad);
+            payload.extend_from_slice(&byte_len.to_ne_bytes());
+            for &idx in indices {
+                payload.extend_from_slice(&idx.to_ne_bytes());
+            }
+            payload.resize(payload.len() + pad, 0);
+            WlMsg {
+                obj_id,
+                opcode: 5,
+                payload,
+            }
+        }
+
+        fn decode_tranche_formats(payload: &[u8]) -> Vec<u16> {
+            assert!(payload.len() >= 4 && payload.len() % 4 == 0);
+            let byte_len = read_u32(payload, 0).unwrap() as usize;
+            let expected_pad = (4 - (byte_len % 4)) % 4;
+            assert_eq!(payload.len(), 4 + byte_len + expected_pad);
+            assert!(payload[4 + byte_len..].iter().all(|&b| b == 0));
+            payload[4..4 + byte_len]
+                .chunks_exact(2)
+                .map(|c| u16::from_ne_bytes(c.try_into().unwrap()))
+                .collect()
+        }
+
+        let transport = MockTransport::default();
+        let mut table_data = Vec::with_capacity(48);
+        for modifier in [DRM_FORMAT_MOD_LINEAR, AMD_DCC_MOD, DRM_FORMAT_MOD_INVALID] {
+            table_data.extend_from_slice(&AR24_FORMAT.to_ne_bytes());
+            table_data.extend_from_slice(&0u32.to_ne_bytes());
+            table_data.extend_from_slice(&modifier.to_ne_bytes());
+        }
+        transport
+            .import_payloads
+            .borrow_mut()
+            .insert(77, table_data.clone());
+
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
+        let mut fds = VecDeque::new();
+
+        // Setup registry (2), zwp_linux_dmabuf_v1 (5), and get_default_feedback (6).
+        let mut setup = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &bind_global_msg(2, 3, "zwp_linux_dmabuf_v1", 4, 5),
+            &mut setup,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 2,
+                payload: 6u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        state
+            .handle_client_data(&transport, &mut setup, &mut fds)
+            .unwrap();
+
+        // 1. zwp_linux_dmabuf_v1::modifier drops AMD DCC and keeps LINEAR and INVALID.
+        let mut mod_ev = Vec::new();
+        for modifier in [AMD_DCC_MOD, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID] {
+            let mut payload = Vec::with_capacity(12);
+            payload.extend_from_slice(&AR24_FORMAT.to_ne_bytes());
+            payload.extend_from_slice(&((modifier >> 32) as u32).to_ne_bytes());
+            payload.extend_from_slice(&(modifier as u32).to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 5,
+                    opcode: 1,
+                    payload,
+                },
+                &mut mod_ev,
+            );
+        }
+        let mod_chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: mod_ev,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(mod_chunks.len(), 1);
+        let mut mod_bytes = mod_chunks.into_iter().next().unwrap().bytes;
+        let mod_msgs = parse_wl_messages(&mut mod_bytes).unwrap();
+        assert!(mod_bytes.is_empty());
+        let kept_mods: Vec<u64> = mod_msgs
+            .iter()
+            .map(|m| {
+                assert_eq!(m.obj_id, 5);
+                assert_eq!(m.opcode, 1);
+                let hi = read_u32(&m.payload, 4).unwrap();
+                let lo = read_u32(&m.payload, 8).unwrap();
+                ((hi as u64) << 32) | (lo as u64)
+            })
+            .collect();
+        assert_eq!(kept_mods, vec![DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]);
+
+        // 2. format_table records allowed indices {0, 2} while preserving memfd bytes;
+        //    subsequent tranche_formats filter out index 1 (AMD DCC) with proper 4-byte padding.
+        let mut fb_ev = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 1,
+                payload: (table_data.len() as u32).to_ne_bytes().to_vec(),
+            },
+            &mut fb_ev,
+        );
+        encode_wl_message(&encode_tranche_formats(6, &[0, 1, 2]), &mut fb_ev);
+        encode_wl_message(&encode_tranche_formats(6, &[0, 1]), &mut fb_ev);
+        encode_wl_message(&encode_tranche_formats(6, &[1]), &mut fb_ev);
+
+        let fb_chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: fb_ev,
+                    identifiers: vec![(
+                        77,
+                        CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB,
+                        table_data.len() as u32,
+                    )],
+                },
+            )
+            .unwrap();
+        assert_eq!(fb_chunks.len(), 2);
+        let mut chunks_iter = fb_chunks.into_iter();
+        let fmt_chunk = chunks_iter.next().unwrap();
+        let mut fmt_file = std::fs::File::from(fmt_chunk.fd.unwrap());
+        let mut got_table = Vec::new();
+        fmt_file.read_to_end(&mut got_table).unwrap();
+        assert_eq!(got_table, table_data);
+
+        let mut tranche_bytes = chunks_iter.next().unwrap().bytes;
+        let tranche_msgs = parse_wl_messages(&mut tranche_bytes).unwrap();
+        assert!(tranche_bytes.is_empty());
+        assert_eq!(tranche_msgs.len(), 3);
+        assert_eq!(decode_tranche_formats(&tranche_msgs[0].payload), vec![0, 2]);
+        assert_eq!(decode_tranche_formats(&tranche_msgs[1].payload), vec![0]);
+        assert_eq!(
+            decode_tranche_formats(&tranche_msgs[2].payload),
+            Vec::<u16>::new()
+        );
+        assert_eq!(
+            state.dmabuf_feedback_allowed_indices.get(&6),
+            Some(&HashSet::from([0u16, 2u16]))
+        );
+
+        // 3. Truncated tranche_formats array returns InvalidData.
+        let mut bad_ev = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 5,
+                payload: 8u32.to_ne_bytes().to_vec(),
+            },
+            &mut bad_ev,
+        );
+        let err = match state.handle_host_event(
+            &transport,
+            CrossDomainReceive {
+                data: bad_ev,
+                identifiers: Vec::new(),
+            },
+        ) {
+            Ok(_) => panic!("expected truncated tranche_formats to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. wl_display::delete_id cleans up dmabuf_feedback_allowed_indices.
+        let mut del_ev = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 6u32.to_ne_bytes().to_vec(),
+            },
+            &mut del_ev,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: del_ev,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(!state.dmabuf_feedback_allowed_indices.contains_key(&6));
+        assert!(!state.objects.contains_key(&6));
     }
 
     #[test]
