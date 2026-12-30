@@ -113,6 +113,13 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         ));
     }
 
+    if spec.gpu_backend != spec.guest_config.gpu_backend {
+        return Err(format!(
+            "gpu_backend ({:?}) must match guest_config.gpu_backend ({:?})",
+            spec.gpu_backend, spec.guest_config.gpu_backend
+        ));
+    }
+
     if spec.guest_config.audio != spec.vsock_audio_socket.is_some() {
         return Err(
             "vsock_audio_socket must be set if and only if guest_config.audio is enabled"
@@ -305,12 +312,15 @@ fn run(args: Args) -> Result<(), VmmError> {
     if spec.gpu_drm {
         #[cfg(feature = "gpu-drm")]
         {
-            capsets |= krun::GpuCapset::DRM;
+            capsets |= match spec.gpu_backend {
+                microbox_core::GpuBackend::Venus => krun::GpuCapset::VENUS,
+                microbox_core::GpuBackend::Drm => krun::GpuCapset::DRM,
+            };
         }
         #[cfg(not(feature = "gpu-drm"))]
         {
             return Err(VmmError::Validation(
-                "gpu-drm support requires building microbox-vmm with --features gpu-drm (install virglrenderer-devel first)".to_string(),
+                "GPU virglrenderer support requires building microbox-vmm with --features gpu-virgl (or --features gpu-drm) (install virglrenderer-devel first)".to_string(),
             ));
         }
     }
@@ -584,6 +594,25 @@ mod tests {
         gpu_and_wayland.guest_config.gpu = true;
         gpu_and_wayland.gpu_drm = true;
         assert!(validate_vmm_launch_spec(&gpu_and_wayland).is_ok());
+
+        let mut backend_mismatch_drm_spec = sample_spec();
+        backend_mismatch_drm_spec.guest_config.gpu = true;
+        backend_mismatch_drm_spec.gpu_drm = true;
+        backend_mismatch_drm_spec.gpu_backend = GpuBackend::Drm;
+        assert!(validate_vmm_launch_spec(&backend_mismatch_drm_spec).is_err());
+
+        let mut backend_mismatch_drm_guest = sample_spec();
+        backend_mismatch_drm_guest.guest_config.gpu = true;
+        backend_mismatch_drm_guest.gpu_drm = true;
+        backend_mismatch_drm_guest.guest_config.gpu_backend = GpuBackend::Drm;
+        assert!(validate_vmm_launch_spec(&backend_mismatch_drm_guest).is_err());
+
+        let mut backend_drm_valid = sample_spec();
+        backend_drm_valid.guest_config.gpu = true;
+        backend_drm_valid.gpu_drm = true;
+        backend_drm_valid.gpu_backend = GpuBackend::Drm;
+        backend_drm_valid.guest_config.gpu_backend = GpuBackend::Drm;
+        assert!(validate_vmm_launch_spec(&backend_drm_valid).is_ok());
     }
 
     #[test]

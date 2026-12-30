@@ -8,7 +8,7 @@ use std::path::Path;
 
 use microbox_core::{
     GUEST_DBUS_SOCKET, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR,
-    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, GuestMount,
+    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount,
     GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
 };
 
@@ -95,6 +95,13 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         env.insert(
             "DBUS_SESSION_BUS_ADDRESS".to_string(),
             format!("unix:path={GUEST_DBUS_SOCKET}"),
+        );
+    }
+
+    if cfg.gpu && cfg.gpu_backend == GpuBackend::Venus {
+        env.insert(
+            "MESA_LOADER_DRIVER_OVERRIDE".to_string(),
+            "zink".to_string(),
         );
     }
 
@@ -476,7 +483,7 @@ pub fn pivot_to_newroot() -> io::Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use microbox_core::{ClipboardPolicy, GpuBackend, SANDBOX_GID, SANDBOX_UID};
+    use microbox_core::{ClipboardPolicy, SANDBOX_GID, SANDBOX_UID};
 
     use super::*;
 
@@ -759,5 +766,65 @@ mod tests {
         assert!(dbus_conf.contains("<type>session</type>"));
         assert!(dbus_conf.contains("<listen>unix:path=/run/user/1000/bus</listen>"));
         assert!(dbus_conf.contains("<auth>EXTERNAL</auth>"));
+    }
+
+    #[test]
+    fn build_child_env_sets_zink_for_venus_gpu_and_omits_for_drm() {
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: false,
+            network: GuestNetworkConfig::None,
+            wayland: false,
+            gpu: false,
+            gpu_backend: GpuBackend::Venus,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+        };
+
+        // 1. gpu: false + Venus -> omitted
+        let no_gpu: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert!(!no_gpu.contains_key("MESA_LOADER_DRIVER_OVERRIDE"));
+
+        // 2. gpu: true + Venus -> "zink"
+        cfg.gpu = true;
+        let venus_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            venus_env
+                .get("MESA_LOADER_DRIVER_OVERRIDE")
+                .map(String::as_str),
+            Some("zink")
+        );
+
+        // 3. gpu: true + Drm -> omitted
+        cfg.gpu_backend = GpuBackend::Drm;
+        let drm_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert!(!drm_env.contains_key("MESA_LOADER_DRIVER_OVERRIDE"));
+
+        // 4. cfg.env override takes precedence over Venus default
+        cfg.gpu_backend = GpuBackend::Venus;
+        cfg.env.insert(
+            "MESA_LOADER_DRIVER_OVERRIDE".to_string(),
+            "llvmpipe".to_string(),
+        );
+        let override_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            override_env
+                .get("MESA_LOADER_DRIVER_OVERRIDE")
+                .map(String::as_str),
+            Some("llvmpipe")
+        );
     }
 }
