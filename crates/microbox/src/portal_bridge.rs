@@ -1475,6 +1475,7 @@ pub(crate) struct PortalBridgeRuntime {
     active_conns: Arc<AtomicUsize>,
     active_relays: Arc<AtomicUsize>,
     active_watchers: Arc<AtomicUsize>,
+    active_tray_bridges: Arc<AtomicUsize>,
 }
 
 impl PortalBridgeRuntime {
@@ -1499,6 +1500,7 @@ impl PortalBridgeRuntime {
                 active_conns: Arc::new(AtomicUsize::new(0)),
                 active_relays: Arc::new(AtomicUsize::new(0)),
                 active_watchers: Arc::new(AtomicUsize::new(0)),
+                active_tray_bridges: Arc::new(AtomicUsize::new(0)),
             },
             listener,
         ))
@@ -1517,6 +1519,7 @@ impl PortalBridgeRuntime {
         let conn_stop = Arc::clone(&self.stop);
         let conn_relays = Arc::clone(&self.active_relays);
         let conn_watchers = Arc::clone(&self.active_watchers);
+        let conn_tray_bridges = Arc::clone(&self.active_tray_bridges);
         let _ = thread::Builder::new()
             .name("microbox-portal-conn".to_string())
             .spawn(move || {
@@ -1528,6 +1531,7 @@ impl PortalBridgeRuntime {
                     &conn_stop,
                     &conn_relays,
                     &conn_watchers,
+                    &conn_tray_bridges,
                 );
             });
     }
@@ -2372,6 +2376,7 @@ fn handle_portal_connection(
     stop: &Arc<AtomicBool>,
     active_relays: &Arc<AtomicUsize>,
     active_watchers: &Arc<AtomicUsize>,
+    active_tray_bridges: &Arc<AtomicUsize>,
 ) {
     loop {
         match read_json_frame::<_, PortalRequest>(&mut stream) {
@@ -2441,6 +2446,17 @@ fn handle_portal_connection(
                 handle_subscribe_settings(&mut stream, stop);
                 break;
             }
+            Ok(Some(PortalRequest::TraySubscribe)) => {
+                let Some(_tray_guard) = ActiveCountGuard::try_acquire(
+                    active_tray_bridges,
+                    crate::tray_bridge::MAX_CONCURRENT_TRAY_BRIDGES,
+                ) else {
+                    let _ = write_json_frame(&mut stream, &err_resp("tray bridge already active"));
+                    break;
+                };
+                crate::tray_bridge::handle_tray_subscribe(stream, &cfg.profile, stop);
+                break;
+            }
             Ok(Some(req)) => {
                 let resp = handle_portal_request(req, cfg, bins, stop, active_watchers);
                 if write_json_frame(&mut stream, &resp).is_err() {
@@ -2497,6 +2513,7 @@ fn start_portal_bridge_with_bins(
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_relays = Arc::new(AtomicUsize::new(0));
     let active_watchers = Arc::new(AtomicUsize::new(0));
+    let active_tray_bridges = Arc::new(AtomicUsize::new(0));
 
     let handle = thread::Builder::new()
         .name("microbox-portal-accept".to_string())
@@ -2519,6 +2536,7 @@ fn start_portal_bridge_with_bins(
                         let conn_stop = Arc::clone(&thread_stop);
                         let conn_relays = Arc::clone(&active_relays);
                         let conn_watchers = Arc::clone(&active_watchers);
+                        let conn_tray_bridges = Arc::clone(&active_tray_bridges);
                         let _ = thread::Builder::new()
                             .name("microbox-portal-conn".to_string())
                             .spawn(move || {
@@ -2530,6 +2548,7 @@ fn start_portal_bridge_with_bins(
                                     &conn_stop,
                                     &conn_relays,
                                     &conn_watchers,
+                                    &conn_tray_bridges,
                                 );
                             });
                     }
@@ -3055,6 +3074,7 @@ mod tests {
         let server_stop = Arc::clone(&stop);
         let server_active = Arc::clone(&active);
         let server_watchers = Arc::new(AtomicUsize::new(0));
+        let server_tray_bridges = Arc::new(AtomicUsize::new(0));
         let server_thread = thread::spawn(move || {
             handle_portal_connection(
                 server,
@@ -3063,6 +3083,7 @@ mod tests {
                 &server_stop,
                 &server_active,
                 &server_watchers,
+                &server_tray_bridges,
             );
         });
 
