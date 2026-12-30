@@ -95,6 +95,15 @@ pub enum HostControl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+pub enum SettingValue {
+    Uint32(u32),
+    Int32(i32),
+    String(String),
+    AccentColorRgb([u16; 3]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PortalRequest {
     OpenUri {
@@ -121,6 +130,11 @@ pub enum PortalRequest {
         suggested_name: String,
         staged_file: String,
     },
+    PrepareSaveFile {
+        title: String,
+        suggested_name: String,
+    },
+    SubscribeSettings,
     OAuthResponse {
         response: Vec<u8>,
     },
@@ -134,6 +148,11 @@ pub enum PortalResponse {
     GrantedFiles { guest_paths: Vec<PathBuf> },
     OAuthCallback {
         request: Vec<u8>,
+    },
+    SettingChanged {
+        namespace: String,
+        key: String,
+        value: SettingValue,
     },
     Error { message: String },
 }
@@ -397,6 +416,11 @@ mod tests {
                 suggested_name: "report.pdf".to_string(),
                 staged_file: "report.pdf".to_string(),
             },
+            PortalRequest::PrepareSaveFile {
+                title: "Save output".to_string(),
+                suggested_name: "report.pdf".to_string(),
+            },
+            PortalRequest::SubscribeSettings,
             PortalRequest::OAuthResponse {
                 response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec(),
             },
@@ -439,6 +463,26 @@ mod tests {
             },
             PortalResponse::OAuthCallback {
                 request: b"GET /cb?code=123 HTTP/1.1\r\nHost: 127.0.0.1:8085\r\n\r\n".to_vec(),
+            },
+            PortalResponse::SettingChanged {
+                namespace: "org.freedesktop.appearance".to_string(),
+                key: "color-scheme".to_string(),
+                value: SettingValue::Uint32(1),
+            },
+            PortalResponse::SettingChanged {
+                namespace: "org.gnome.desktop.interface".to_string(),
+                key: "cursor-size".to_string(),
+                value: SettingValue::Int32(24),
+            },
+            PortalResponse::SettingChanged {
+                namespace: "org.gnome.desktop.interface".to_string(),
+                key: "gtk-theme".to_string(),
+                value: SettingValue::String("Adwaita-dark".to_string()),
+            },
+            PortalResponse::SettingChanged {
+                namespace: "org.freedesktop.appearance".to_string(),
+                key: "accent-color".to_string(),
+                value: SettingValue::AccentColorRgb([13107, 26214, 65535]),
             },
             PortalResponse::Error {
                 message: "permission denied".to_string(),

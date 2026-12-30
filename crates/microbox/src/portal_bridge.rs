@@ -744,6 +744,12 @@ fn handle_portal_request(
                 Err(err) => err_resp(err.to_string()),
             }
         }
+        PortalRequest::PrepareSaveFile { .. } => {
+            err_resp("prepare-save-file not yet implemented")
+        }
+        PortalRequest::SubscribeSettings => {
+            err_resp("subscribe-settings must be handled on connection")
+        }
         PortalRequest::OAuthResponse { .. } => {
             err_resp("unexpected oauth-response outside active OAuth relay")
         }
