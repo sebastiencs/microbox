@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,20 +19,127 @@ const OUTPUT_CHUNK_SIZE: usize = 32 * 1024;
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 const VSOCK_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 
+const USER_CGROUP_DIR: &str = "/sys/fs/cgroup/user";
+const USER_CGROUP_PROCS: &str = "/sys/fs/cgroup/user/cgroup.procs";
+const USER_CGROUP_PROCS_CSTR: &CStr = c"/sys/fs/cgroup/user/cgroup.procs";
+const USER_CGROUP_EVENTS_CSTR: &CStr = c"/sys/fs/cgroup/user/cgroup.events";
+
 struct SessionRegistry {
     next_id: u64,
     ever_handled_exec: bool,
     shutdown_requested: bool,
     procs: BTreeMap<u64, GuestProcInfo>,
+    wake_efd: Option<OwnedFd>,
 }
 
 impl SessionRegistry {
     fn new() -> Self {
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake_efd = if raw_efd >= 0 {
+            Some(unsafe { OwnedFd::from_raw_fd(raw_efd) })
+        } else {
+            None
+        };
         Self {
             next_id: 1,
             ever_handled_exec: false,
             shutdown_requested: false,
             procs: BTreeMap::new(),
+            wake_efd,
+        }
+    }
+
+    fn notify_wake(&self) {
+        if let Some(ref fd) = self.wake_efd {
+            signal_eventfd(fd.as_raw_fd());
+        }
+    }
+}
+
+fn setup_user_cgroup() -> Option<OwnedFd> {
+    fs::create_dir_all(USER_CGROUP_DIR).ok()?;
+    let raw_fd = unsafe {
+        libc::open(
+            USER_CGROUP_EVENTS_CSTR.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+    } else {
+        None
+    }
+}
+
+fn parse_cgroup_populated(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        line.strip_prefix("populated ")
+            .is_some_and(|val| val.trim() == "1")
+    })
+}
+
+fn is_cgroup_populated(events_fd: RawFd) -> io::Result<bool> {
+    let mut buf = [0u8; 256];
+    loop {
+        let n = unsafe { libc::pread(events_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(parse_cgroup_populated(&String::from_utf8_lossy(
+            &buf[..n as usize],
+        )));
+    }
+}
+
+fn signal_eventfd(fd: RawFd) {
+    let val = 1u64.to_ne_bytes();
+    loop {
+        let n = unsafe { libc::write(fd, val.as_ptr().cast(), val.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                break;
+            }
+        }
+        break;
+    }
+}
+
+fn drain_eventfd(fd: RawFd) {
+    let mut buf = [0u8; 8];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                break;
+            }
+        }
+        break;
+    }
+}
+
+fn signal_user_cgroup_sigterm() {
+    let Ok(contents) = fs::read_to_string(USER_CGROUP_PROCS) else {
+        return;
+    };
+    for line in contents.lines() {
+        if let Ok(pid) = line.trim().parse::<libc::pid_t>()
+            && pid > 1
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
         }
     }
 }
@@ -537,6 +645,17 @@ fn handle_exec(
             }
         }
 
+        unsafe {
+            let cg_fd = libc::open(
+                USER_CGROUP_PROCS_CSTR.as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if cg_fd >= 0 {
+                let _ = libc::write(cg_fd, b"0\n".as_ptr().cast(), 2);
+                let _ = libc::close(cg_fd);
+            }
+        }
+
         let gid = cfg.gid as libc::gid_t;
         let uid = cfg.uid as libc::uid_t;
         if unsafe { libc::setgroups(1, &gid) } != 0 {
@@ -614,6 +733,7 @@ fn handle_exec(
                 command: params.command,
             },
         );
+        reg.notify_wake();
         cvar.notify_all();
         id
     };
@@ -740,7 +860,9 @@ fn handle_connection(cfg: &GuestLaunchConfig, registry: &SharedRegistry, raw_fd:
                     }
                 }
             }
+            signal_user_cgroup_sigterm();
             reg.shutdown_requested = true;
+            reg.notify_wake();
             cvar.notify_all();
         }
         GuestControl::Exec(params) => {
@@ -765,38 +887,126 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
     };
 
     let registry: SharedRegistry = Arc::new((Mutex::new(SessionRegistry::new()), Condvar::new()));
+    let has_wake = registry
+        .0
+        .lock()
+        .expect("session registry lock poisoned")
+        .wake_efd
+        .is_some();
+    let cgroup_events_fd = if has_wake { setup_user_cgroup() } else { None };
 
     let watcher_registry = Arc::clone(&registry);
     thread::spawn(move || {
         let (lock, cvar) = &*watcher_registry;
         let mut reg = lock.lock().expect("session registry lock poisoned");
-        while !should_auto_shutdown(
-            reg.ever_handled_exec,
-            reg.procs.len(),
-            reg.shutdown_requested,
-        ) {
-            reg = cvar.wait(reg).expect("session registry lock poisoned");
-        }
+        loop {
+            while !should_auto_shutdown(
+                reg.ever_handled_exec,
+                reg.procs.len(),
+                reg.shutdown_requested,
+            ) {
+                reg = cvar.wait(reg).expect("session registry lock poisoned");
+            }
 
-        if reg.shutdown_requested && !reg.procs.is_empty() {
-            let deadline = Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
-            while !reg.procs.is_empty() {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                if remaining.is_zero() {
-                    break;
+            if reg.shutdown_requested {
+                let deadline = Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+                while !reg.procs.is_empty() {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next_reg, timeout_res) = cvar
+                        .wait_timeout(reg, remaining)
+                        .expect("session registry lock poisoned");
+                    reg = next_reg;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
                 }
-                let (next_reg, timeout_res) = cvar
-                    .wait_timeout(reg, remaining)
-                    .expect("session registry lock poisoned");
-                reg = next_reg;
-                if timeout_res.timed_out() {
-                    break;
+                drop(reg);
+
+                if let Some(ref events_fd) = cgroup_events_fd {
+                    let events_raw = events_fd.as_raw_fd();
+                    loop {
+                        match is_cgroup_populated(events_raw) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => break,
+                        }
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let timeout_ms =
+                            remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                        let mut pfd = libc::pollfd {
+                            fd: events_raw,
+                            events: libc::POLLPRI | libc::POLLERR,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        if rc <= 0 {
+                            break;
+                        }
+                    }
                 }
+                break;
+            }
+
+            if let (Some(events_fd), Some(wake_fd)) =
+                (cgroup_events_fd.as_ref(), reg.wake_efd.as_ref())
+            {
+                let events_raw = events_fd.as_raw_fd();
+                let wake_raw = wake_fd.as_raw_fd();
+                drain_eventfd(wake_raw);
+
+                match is_cgroup_populated(events_raw) {
+                    Ok(true) => {
+                        drop(reg);
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: events_raw,
+                                events: libc::POLLPRI | libc::POLLERR,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_raw,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let poll_ok = loop {
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+                            if rc < 0 {
+                                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break false;
+                            }
+                            break true;
+                        };
+                        if !poll_ok {
+                            break;
+                        }
+                        reg = lock.lock().expect("session registry lock poisoned");
+                    }
+                    Ok(false) | Err(_) => {
+                        drop(reg);
+                        break;
+                    }
+                }
+            } else {
+                drop(reg);
+                break;
             }
         }
-        drop(reg);
 
         shutdown(Some(exit_code_fd), 0);
     });
@@ -939,5 +1149,39 @@ mod tests {
 
         drain_vsock_peer_before_shutdown(conn.raw_fd());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn parse_cgroup_populated_handles_populated_and_empty() {
+        assert!(parse_cgroup_populated("populated 1\nfrozen 0\n"));
+        assert!(!parse_cgroup_populated("populated 0\nfrozen 0\n"));
+        assert!(!parse_cgroup_populated(""));
+        assert!(!parse_cgroup_populated("frozen 1\n"));
+        assert!(!parse_cgroup_populated("populated 10\n"));
+        assert!(!parse_cgroup_populated("unpopulated 1\n"));
+    }
+
+    #[test]
+    fn is_cgroup_populated_reads_from_offset_zero_repeatedly() {
+        struct TempFile(PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "microbox-init-cgroup-events-test-{}.txt",
+            std::process::id()
+        ));
+        let guard = TempFile(path.clone());
+        fs::write(&guard.0, b"populated 1\nfrozen 0\n").unwrap();
+
+        let file = fs::File::open(&guard.0).unwrap();
+        assert!(is_cgroup_populated(file.as_raw_fd()).unwrap());
+        assert!(is_cgroup_populated(file.as_raw_fd()).unwrap());
+
+        fs::write(&guard.0, b"populated 0\nfrozen 0\n").unwrap();
+        assert!(!is_cgroup_populated(file.as_raw_fd()).unwrap());
     }
 }

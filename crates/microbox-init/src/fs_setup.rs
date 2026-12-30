@@ -516,7 +516,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
     Ok(())
 }
 
-/// Mounts `/proc`, `/sys`, `/dev` (with `tmpfs` fallback), `/dev/pts`, `/tmp`, and `/run` under `/newroot`.
+/// Mounts `/proc`, `/sys`, `/sys/fs/cgroup` (best-effort `cgroup2`), `/dev` (with `tmpfs` fallback), `/dev/pts`, `/tmp`, and `/run` under `/newroot`.
 pub fn mount_virtual_filesystems() -> io::Result<()> {
     mount_fs(
         "proc",
@@ -532,6 +532,13 @@ pub fn mount_virtual_filesystems() -> io::Result<()> {
         libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
         None,
     )?;
+    let _ = mount_fs(
+        "cgroup2",
+        Path::new("/newroot/sys/fs/cgroup"),
+        "cgroup2",
+        libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+        None,
+    );
 
     if mount_fs("devtmpfs", Path::new("/newroot/dev"), "devtmpfs", 0, None).is_err() {
         mount_fs(
