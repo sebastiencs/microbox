@@ -1,0 +1,1542 @@
+use std::collections::HashMap;
+
+use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
+    PropMode, Window, WindowClass,
+};
+use x11rb::wrapper::ConnectionExt as _;
+
+use crate::wl_proxy::WlProxyState;
+
+/// X11 atoms interned at startup by [`X11Wm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X11Atoms {
+    pub wl_surface_serial: Atom,
+    pub wl_surface_id: Atom,
+    pub wm_protocols: Atom,
+    pub wm_delete_window: Atom,
+    pub net_wm_name: Atom,
+    pub utf8_string: Atom,
+    pub wm_name: Atom,
+    pub wm_class: Atom,
+    pub wm_transient_for: Atom,
+    pub net_supported: Atom,
+    pub net_supporting_wm_check: Atom,
+    pub net_active_window: Atom,
+}
+
+impl X11Atoms {
+    fn intern<C: Connection>(conn: &C) -> Result<Self, String> {
+        let map_send = |e| format!("X11 intern_atom send failed: {e}");
+        let map_reply = |name: &str, e| format!("X11 intern_atom({name}) reply failed: {e}");
+
+        let wl_surface_serial = conn.intern_atom(false, b"WL_SURFACE_SERIAL").map_err(map_send)?;
+        let wl_surface_id = conn.intern_atom(false, b"WL_SURFACE_ID").map_err(map_send)?;
+        let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").map_err(map_send)?;
+        let wm_delete_window = conn.intern_atom(false, b"WM_DELETE_WINDOW").map_err(map_send)?;
+        let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME").map_err(map_send)?;
+        let utf8_string = conn.intern_atom(false, b"UTF8_STRING").map_err(map_send)?;
+        let wm_name = conn.intern_atom(false, b"WM_NAME").map_err(map_send)?;
+        let wm_class = conn.intern_atom(false, b"WM_CLASS").map_err(map_send)?;
+        let wm_transient_for = conn.intern_atom(false, b"WM_TRANSIENT_FOR").map_err(map_send)?;
+        let net_supported = conn.intern_atom(false, b"_NET_SUPPORTED").map_err(map_send)?;
+        let net_supporting_wm_check = conn
+            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+            .map_err(map_send)?;
+        let net_active_window = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map_err(map_send)?;
+
+        Ok(Self {
+            wl_surface_serial: wl_surface_serial
+                .reply()
+                .map_err(|e| map_reply("WL_SURFACE_SERIAL", e))?
+                .atom,
+            wl_surface_id: wl_surface_id
+                .reply()
+                .map_err(|e| map_reply("WL_SURFACE_ID", e))?
+                .atom,
+            wm_protocols: wm_protocols
+                .reply()
+                .map_err(|e| map_reply("WM_PROTOCOLS", e))?
+                .atom,
+            wm_delete_window: wm_delete_window
+                .reply()
+                .map_err(|e| map_reply("WM_DELETE_WINDOW", e))?
+                .atom,
+            net_wm_name: net_wm_name
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_NAME", e))?
+                .atom,
+            utf8_string: utf8_string
+                .reply()
+                .map_err(|e| map_reply("UTF8_STRING", e))?
+                .atom,
+            wm_name: wm_name.reply().map_err(|e| map_reply("WM_NAME", e))?.atom,
+            wm_class: wm_class
+                .reply()
+                .map_err(|e| map_reply("WM_CLASS", e))?
+                .atom,
+            wm_transient_for: wm_transient_for
+                .reply()
+                .map_err(|e| map_reply("WM_TRANSIENT_FOR", e))?
+                .atom,
+            net_supported: net_supported
+                .reply()
+                .map_err(|e| map_reply("_NET_SUPPORTED", e))?
+                .atom,
+            net_supporting_wm_check: net_supporting_wm_check
+                .reply()
+                .map_err(|e| map_reply("_NET_SUPPORTING_WM_CHECK", e))?
+                .atom,
+            net_active_window: net_active_window
+                .reply()
+                .map_err(|e| map_reply("_NET_ACTIVE_WINDOW", e))?
+                .atom,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct X11WindowState {
+    mapped: bool,
+    wl_surface_id: Option<u32>,
+    pending_serial: Option<u64>,
+    title: String,
+    app_id: String,
+    transient_for: Option<Window>,
+    supports_delete_window: bool,
+    toplevel_created: bool,
+}
+
+/// Rootless X11 window manager state machine bridging Xwayland windows to
+/// [`WlProxyState`] `xdg_toplevel` surfaces.
+pub struct X11Wm<C: Connection> {
+    conn: C,
+    root: Window,
+    wm_check_window: Window,
+    atoms: X11Atoms,
+    windows: HashMap<Window, X11WindowState>,
+    surface_to_window: HashMap<u32, Window>,
+    pending_wayland_serials: HashMap<u64, u32>,
+    pending_x11_serials: HashMap<u64, Window>,
+}
+
+impl<C: Connection> X11Wm<C> {
+    /// Interns required atoms, selects `SubstructureRedirect` on the root window,
+    /// publishes EWMH `_NET_SUPPORTING_WM_CHECK` and `_NET_SUPPORTED`, and flushes.
+    pub fn init(conn: C, screen_num: usize) -> Result<Self, String> {
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| format!("missing X11 screen {screen_num}"))?
+            .root;
+
+        let atoms = X11Atoms::intern(&conn)?;
+
+        let root_mask = EventMask::SUBSTRUCTURE_REDIRECT
+            | EventMask::SUBSTRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE;
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(root_mask),
+        )
+        .map_err(|e| format!("X11 root change_window_attributes failed: {e}"))?
+        .check()
+        .map_err(|e| format!("failed to acquire X11 root SubstructureRedirect: {e}"))?;
+
+        let wm_check_window = conn
+            .generate_id()
+            .map_err(|e| format!("X11 generate_id failed: {e}"))?;
+        conn.create_window(
+            0,
+            wm_check_window,
+            root,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .map_err(|e| format!("X11 create_window for EWMH check failed: {e}"))?;
+
+        conn.change_property32(
+            PropMode::REPLACE,
+            wm_check_window,
+            atoms.net_supporting_wm_check,
+            AtomEnum::WINDOW,
+            &[wm_check_window],
+        )
+        .map_err(|e| format!("X11 set _NET_SUPPORTING_WM_CHECK on check window failed: {e}"))?;
+
+        conn.change_property8(
+            PropMode::REPLACE,
+            wm_check_window,
+            atoms.net_wm_name,
+            atoms.utf8_string,
+            b"microbox-xwm",
+        )
+        .map_err(|e| format!("X11 set _NET_WM_NAME on check window failed: {e}"))?;
+
+        conn.change_property8(
+            PropMode::REPLACE,
+            wm_check_window,
+            atoms.wm_name,
+            AtomEnum::STRING,
+            b"microbox-xwm",
+        )
+        .map_err(|e| format!("X11 set WM_NAME on check window failed: {e}"))?;
+
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms.net_supporting_wm_check,
+            AtomEnum::WINDOW,
+            &[wm_check_window],
+        )
+        .map_err(|e| format!("X11 set _NET_SUPPORTING_WM_CHECK on root failed: {e}"))?;
+
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms.net_supported,
+            AtomEnum::ATOM,
+            &[
+                atoms.net_supported,
+                atoms.net_supporting_wm_check,
+                atoms.net_wm_name,
+                atoms.net_active_window,
+            ],
+        )
+        .map_err(|e| format!("X11 set _NET_SUPPORTED on root failed: {e}"))?;
+
+        conn.flush()
+            .map_err(|e| format!("X11 flush failed during init: {e}"))?;
+
+        Ok(Self {
+            conn,
+            root,
+            wm_check_window,
+            atoms,
+            windows: HashMap::new(),
+            surface_to_window: HashMap::new(),
+            pending_wayland_serials: HashMap::new(),
+            pending_x11_serials: HashMap::new(),
+        })
+    }
+
+    pub fn atoms(&self) -> &X11Atoms {
+        &self.atoms
+    }
+
+    pub fn conn(&self) -> &C {
+        &self.conn
+    }
+
+    /// Pairs a Wayland `xwayland_surface_v1.set_serial` with its X11 window if
+    /// `WL_SURFACE_SERIAL` already arrived, or stores it until X11 `ClientMessage`
+    /// arrives. Returns upstream Wayland bytes if a toplevel is created.
+    pub fn on_wl_surface_serial(
+        &mut self,
+        wl_surface_id: u32,
+        serial: u64,
+        wl_proxy: &mut WlProxyState,
+    ) -> Vec<u8> {
+        if let Some(win) = self.pending_x11_serials.remove(&serial) {
+            self.pair_window_surface(win, wl_surface_id, wl_proxy)
+        } else {
+            self.pending_wayland_serials.insert(serial, wl_surface_id);
+            Vec::new()
+        }
+    }
+
+    /// Forwards an upstream `xdg_toplevel.configure` size to the paired X11 window.
+    pub fn on_toplevel_configure(&mut self, wl_surface_id: u32, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return;
+        };
+        let aux = ConfigureWindowAux::new()
+            .width(width as u32)
+            .height(height as u32);
+        let _ = self.conn.configure_window(win, &aux);
+        let _ = self.conn.flush();
+    }
+
+    /// Forwards an upstream `xdg_toplevel.close` to the paired X11 window via
+    /// `WM_DELETE_WINDOW` if advertised in `WM_PROTOCOLS`, or `kill_client`.
+    pub fn on_toplevel_close(&mut self, wl_surface_id: u32) {
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return;
+        };
+        let supports_delete = self
+            .windows
+            .get(&win)
+            .is_some_and(|w| w.supports_delete_window);
+        if supports_delete {
+            let event = ClientMessageEvent::new(
+                32,
+                win,
+                self.atoms.wm_protocols,
+                [
+                    self.atoms.wm_delete_window,
+                    x11rb::CURRENT_TIME,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            let _ = self
+                .conn
+                .send_event(false, win, EventMask::NO_EVENT, event);
+        } else {
+            let _ = self.conn.kill_client(win);
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Drains all pending X11 events from the connection, updating window state
+    /// and returning any resulting upstream Wayland requests.
+    pub fn drain_events(&mut self, wl_proxy: &mut WlProxyState) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut sent_x11_request = false;
+
+        while let Some(event) = self
+            .conn
+            .poll_for_event()
+            .map_err(|e| format!("X11 poll_for_event failed: {e}"))?
+        {
+            match event {
+                Event::MapRequest(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    let title = self.read_title(e.window)?;
+                    let app_id = self.read_wm_class(e.window)?;
+                    let transient_for = self.read_transient_for(e.window)?;
+                    let supports_delete_window = self.read_supports_delete_window(e.window)?;
+
+                    let state = self.windows.entry(e.window).or_default();
+                    state.mapped = true;
+                    state.title = title;
+                    state.app_id = app_id;
+                    state.transient_for = transient_for;
+                    state.supports_delete_window = supports_delete_window;
+
+                    self.conn
+                        .change_window_attributes(
+                            e.window,
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        )
+                        .map_err(|err| format!("X11 change_window_attributes failed: {err}"))?;
+                    self.conn
+                        .map_window(e.window)
+                        .map_err(|err| format!("X11 map_window failed: {err}"))?;
+                    sent_x11_request = true;
+
+                    out.extend_from_slice(&self.maybe_create_toplevel(e.window, wl_proxy));
+                }
+                Event::ConfigureRequest(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    let mask = u16::from(e.value_mask);
+                    let mut aux = ConfigureWindowAux::new();
+                    if mask & u16::from(ConfigWindow::X) != 0 {
+                        aux = aux.x(i32::from(e.x));
+                    }
+                    if mask & u16::from(ConfigWindow::Y) != 0 {
+                        aux = aux.y(i32::from(e.y));
+                    }
+                    if mask & u16::from(ConfigWindow::WIDTH) != 0 {
+                        aux = aux.width(u32::from(e.width));
+                    }
+                    if mask & u16::from(ConfigWindow::HEIGHT) != 0 {
+                        aux = aux.height(u32::from(e.height));
+                    }
+                    if mask & u16::from(ConfigWindow::BORDER_WIDTH) != 0 {
+                        aux = aux.border_width(u32::from(e.border_width));
+                    }
+                    if mask & u16::from(ConfigWindow::SIBLING) != 0 {
+                        aux = aux.sibling(e.sibling);
+                    }
+                    if mask & u16::from(ConfigWindow::STACK_MODE) != 0 {
+                        aux = aux.stack_mode(e.stack_mode);
+                    }
+                    self.conn
+                        .configure_window(e.window, &aux)
+                        .map_err(|err| format!("X11 configure_window failed: {err}"))?;
+                    sent_x11_request = true;
+                }
+                Event::ClientMessage(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    let data32 = e.data.as_data32();
+                    if e.type_ == self.atoms.wl_surface_serial {
+                        let serial = u64::from(data32[0]) | (u64::from(data32[1]) << 32);
+                        if let Some(wl_surface_id) = self.pending_wayland_serials.remove(&serial) {
+                            out.extend_from_slice(&self.pair_window_surface(
+                                e.window,
+                                wl_surface_id,
+                                wl_proxy,
+                            ));
+                        } else {
+                            let state = self.windows.entry(e.window).or_default();
+                            if let Some(prev) = state.pending_serial.replace(serial) {
+                                self.pending_x11_serials.remove(&prev);
+                            }
+                            self.pending_x11_serials.insert(serial, e.window);
+                        }
+                    } else if e.type_ == self.atoms.wl_surface_id {
+                        let wl_surface_id = data32[0];
+                        if wl_surface_id != 0 {
+                            out.extend_from_slice(&self.pair_window_surface(
+                                e.window,
+                                wl_surface_id,
+                                wl_proxy,
+                            ));
+                        }
+                    }
+                }
+                Event::PropertyNotify(e) => {
+                    if e.window == self.root
+                        || e.window == self.wm_check_window
+                        || !self.windows.contains_key(&e.window)
+                    {
+                        continue;
+                    }
+                    if e.atom == self.atoms.net_wm_name || e.atom == self.atoms.wm_name {
+                        let title = self.read_title(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.title = title.clone();
+                            if state.toplevel_created
+                                && let Some(wl_surface_id) = state.wl_surface_id
+                            {
+                                out.extend_from_slice(
+                                    &wl_proxy.update_toplevel_title(wl_surface_id, &title),
+                                );
+                            }
+                        }
+                    } else if e.atom == self.atoms.wm_class {
+                        let app_id = self.read_wm_class(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.app_id = app_id.clone();
+                            if state.toplevel_created
+                                && let Some(wl_surface_id) = state.wl_surface_id
+                            {
+                                out.extend_from_slice(
+                                    &wl_proxy.update_toplevel_app_id(wl_surface_id, &app_id),
+                                );
+                            }
+                        }
+                    } else if e.atom == self.atoms.wm_protocols {
+                        let supports_delete = self.read_supports_delete_window(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.supports_delete_window = supports_delete;
+                        }
+                    } else if e.atom == self.atoms.wm_transient_for {
+                        let transient_for = self.read_transient_for(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.transient_for = transient_for;
+                        }
+                    }
+                }
+                Event::UnmapNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    if let Some(state) = self.windows.get_mut(&e.window) {
+                        state.mapped = false;
+                        state.toplevel_created = false;
+                        if let Some(serial) = state.pending_serial.take() {
+                            self.pending_x11_serials.remove(&serial);
+                        }
+                        if let Some(wl_surface_id) = state.wl_surface_id.take() {
+                            self.surface_to_window.remove(&wl_surface_id);
+                            out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                        }
+                    }
+                }
+                Event::DestroyNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    if let Some(state) = self.windows.remove(&e.window) {
+                        if let Some(serial) = state.pending_serial {
+                            self.pending_x11_serials.remove(&serial);
+                        }
+                        if let Some(wl_surface_id) = state.wl_surface_id {
+                            self.surface_to_window.remove(&wl_surface_id);
+                            out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                        }
+                    }
+                }
+                // Per-window async X11 errors (e.g., BadWindow for an already-closed window)
+                // and unhandled X11 events are ignored so they never tear down the session.
+                _ => {}
+            }
+        }
+
+        if sent_x11_request {
+            self.conn
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+        }
+
+        Ok(out)
+    }
+
+    fn pair_window_surface(
+        &mut self,
+        win: Window,
+        wl_surface_id: u32,
+        wl_proxy: &mut WlProxyState,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(old_win) = self.surface_to_window.insert(wl_surface_id, win)
+            && old_win != win
+            && let Some(old_state) = self.windows.get_mut(&old_win)
+            && old_state.wl_surface_id == Some(wl_surface_id)
+        {
+            old_state.wl_surface_id = None;
+            old_state.toplevel_created = false;
+        }
+
+        let state = self.windows.entry(win).or_default();
+        if let Some(serial) = state.pending_serial.take() {
+            self.pending_x11_serials.remove(&serial);
+        }
+        if let Some(prev_surface) = state.wl_surface_id.replace(wl_surface_id)
+            && prev_surface != wl_surface_id
+        {
+            self.surface_to_window.remove(&prev_surface);
+            if state.toplevel_created {
+                out.extend_from_slice(&wl_proxy.destroy_toplevel(prev_surface));
+                state.toplevel_created = false;
+            }
+        }
+
+        out.extend_from_slice(&self.maybe_create_toplevel(win, wl_proxy));
+        out
+    }
+
+    fn maybe_create_toplevel(&mut self, win: Window, wl_proxy: &mut WlProxyState) -> Vec<u8> {
+        let Some(state) = self.windows.get(&win) else {
+            return Vec::new();
+        };
+        if !state.mapped || state.toplevel_created {
+            return Vec::new();
+        }
+        let Some(wl_surface_id) = state.wl_surface_id else {
+            return Vec::new();
+        };
+        let parent_surface_id = state
+            .transient_for
+            .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
+        let title = state.title.clone();
+        let app_id = state.app_id.clone();
+
+        let bytes = wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
+        if !bytes.is_empty()
+            && let Some(state) = self.windows.get_mut(&win)
+        {
+            state.toplevel_created = true;
+        }
+        bytes
+    }
+
+    fn get_property_best_effort(
+        &self,
+        window: Window,
+        property: Atom,
+        type_: Atom,
+        long_length: u32,
+    ) -> Result<Option<GetPropertyReply>, String> {
+        let cookie = self
+            .conn
+            .get_property(false, window, property, type_, 0, long_length)
+            .map_err(|e| format!("X11 get_property send failed: {e}"))?;
+        match cookie.reply() {
+            Ok(reply) if reply.type_ == 0 => Ok(None),
+            Ok(reply) => Ok(Some(reply)),
+            Err(ReplyError::X11Error(_)) => Ok(None),
+            Err(ReplyError::ConnectionError(e)) => {
+                Err(format!("X11 get_property connection error: {e}"))
+            }
+        }
+    }
+
+    fn read_title(&self, window: Window) -> Result<String, String> {
+        if let Some(reply) =
+            self.get_property_best_effort(window, self.atoms.net_wm_name, AtomEnum::ANY.into(), 1024)?
+            && !reply.value.is_empty()
+        {
+            return Ok(decode_text_property(&reply.value));
+        }
+        if let Some(reply) =
+            self.get_property_best_effort(window, self.atoms.wm_name, AtomEnum::ANY.into(), 1024)?
+            && !reply.value.is_empty()
+        {
+            return Ok(decode_text_property(&reply.value));
+        }
+        Ok(String::new())
+    }
+
+    fn read_wm_class(&self, window: Window) -> Result<String, String> {
+        if let Some(reply) =
+            self.get_property_best_effort(window, self.atoms.wm_class, AtomEnum::ANY.into(), 256)?
+        {
+            return Ok(decode_wm_class(&reply.value));
+        }
+        Ok(String::new())
+    }
+
+    fn read_transient_for(&self, window: Window) -> Result<Option<Window>, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.wm_transient_for,
+            AtomEnum::WINDOW.into(),
+            1,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(reply
+            .value32()
+            .and_then(|mut it| it.next())
+            .filter(|&w| w != 0))
+    }
+
+    fn read_supports_delete_window(&self, window: Window) -> Result<bool, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.wm_protocols,
+            AtomEnum::ATOM.into(),
+            64,
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(reply
+            .value32()
+            .is_some_and(|mut it| it.any(|atom| atom == self.atoms.wm_delete_window)))
+    }
+}
+
+fn decode_text_property(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+fn decode_wm_class(bytes: &[u8]) -> String {
+    let mut parts = bytes
+        .split(|&b| b == 0)
+        .filter(|segment| !segment.is_empty());
+    let instance = parts.next();
+    let class = parts.next();
+    match class.or(instance) {
+        Some(raw) => String::from_utf8_lossy(raw).into_owned(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::IoSlice;
+
+    use x11rb::connection::{
+        BufWithFds, Connection, DiscardMode, RawEventAndSeqNumber, ReplyOrError,
+        RequestConnection, RequestKind, SequenceNumber,
+    };
+    use x11rb::cookie::{Cookie, CookieWithFds, VoidCookie};
+    use x11rb::errors::{ConnectionError, ParseError, ReplyOrIdError};
+    use x11rb::extension_manager::ExtensionManager;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        Atom, ClientMessageData, ClientMessageEvent, ConfigWindow, ConfigureRequestEvent,
+        DestroyNotifyEvent, MapRequestEvent, Property, PropertyNotifyEvent, Screen, Setup,
+        StackMode, UnmapNotifyEvent, Window,
+    };
+    use x11rb::utils::RawFdContainer;
+    use x11rb::x11_utils::{ExtensionInformation, TryParse, TryParseFd, X11Error};
+
+    use super::*;
+    use crate::wire::{WlMsg, encode_wl_message, parse_wl_messages, put_string, put_u32, read_string, read_u32};
+    use crate::wl_proxy::{
+        WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, WL_REGISTRY_EVT_GLOBAL,
+        XDG_TOPLEVEL_REQ_DESTROY, XDG_TOPLEVEL_REQ_SET_APP_ID, XDG_TOPLEVEL_REQ_SET_PARENT,
+        XDG_TOPLEVEL_REQ_SET_TITLE, XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+    };
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        opcode: u8,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockProp {
+        format: u8,
+        type_: Atom,
+        value: Vec<u8>,
+    }
+
+    struct MockState {
+        next_seq: SequenceNumber,
+        next_id: u32,
+        next_atom: Atom,
+        atoms: HashMap<String, Atom>,
+        props: HashMap<(Window, Atom), MockProp>,
+        error_props: HashMap<(Window, Atom), u8>,
+        replies: HashMap<SequenceNumber, ReplyOrError<Vec<u8>, Vec<u8>>>,
+        events: VecDeque<Vec<u8>>,
+        requests: Vec<RecordedRequest>,
+        flushes: usize,
+        reject_root_mask: bool,
+    }
+
+    struct MockX11Connection {
+        setup: Setup,
+        state: RefCell<MockState>,
+    }
+
+    impl MockX11Connection {
+        fn new(root: Window) -> Self {
+            let screen = Screen {
+                root,
+                default_colormap: 1,
+                white_pixel: 0x00FF_FFFF,
+                black_pixel: 0,
+                current_input_masks: EventMask::NO_EVENT,
+                width_in_pixels: 1920,
+                height_in_pixels: 1080,
+                width_in_millimeters: 500,
+                height_in_millimeters: 280,
+                min_installed_maps: 1,
+                max_installed_maps: 1,
+                root_visual: 1,
+                backing_stores: x11rb::protocol::xproto::BackingStore::NOT_USEFUL,
+                save_unders: false,
+                root_depth: 24,
+                allowed_depths: vec![],
+            };
+            let setup = Setup {
+                status: 1,
+                protocol_major_version: 11,
+                protocol_minor_version: 0,
+                length: 0,
+                release_number: 0,
+                resource_id_base: 0x0020_0000,
+                resource_id_mask: 0x001F_FFFF,
+                motion_buffer_size: 0,
+                maximum_request_length: u16::MAX,
+                image_byte_order: x11rb::protocol::xproto::ImageOrder::LSB_FIRST,
+                bitmap_format_bit_order: x11rb::protocol::xproto::ImageOrder::LSB_FIRST,
+                bitmap_format_scanline_unit: 32,
+                bitmap_format_scanline_pad: 32,
+                min_keycode: 8,
+                max_keycode: 255,
+                vendor: b"mock".to_vec(),
+                pixmap_formats: vec![],
+                roots: vec![screen],
+            };
+            Self {
+                setup,
+                state: RefCell::new(MockState {
+                    next_seq: 1,
+                    next_id: 0x0020_0001,
+                    next_atom: 100,
+                    atoms: HashMap::new(),
+                    props: HashMap::new(),
+                    error_props: HashMap::new(),
+                    replies: HashMap::new(),
+                    events: VecDeque::new(),
+                    requests: Vec::new(),
+                    flushes: 0,
+                    reject_root_mask: false,
+                }),
+            }
+        }
+
+        fn push_event(&self, bytes: [u8; 32]) {
+            self.state.borrow_mut().events.push_back(bytes.to_vec());
+        }
+
+        fn set_prop_bytes(&self, win: Window, prop: Atom, type_: Atom, data: &[u8]) {
+            self.state.borrow_mut().props.insert(
+                (win, prop),
+                MockProp {
+                    format: 8,
+                    type_,
+                    value: data.to_vec(),
+                },
+            );
+        }
+
+        fn set_prop_u32(&self, win: Window, prop: Atom, type_: Atom, vals: &[u32]) {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_ne_bytes());
+            }
+            self.state.borrow_mut().props.insert(
+                (win, prop),
+                MockProp {
+                    format: 32,
+                    type_,
+                    value: bytes,
+                },
+            );
+        }
+
+        fn set_prop_error(&self, win: Window, prop: Atom, error_code: u8) {
+            self.state
+                .borrow_mut()
+                .error_props
+                .insert((win, prop), error_code);
+        }
+
+        fn take_requests(&self) -> Vec<RecordedRequest> {
+            std::mem::take(&mut self.state.borrow_mut().requests)
+        }
+
+        fn flushes(&self) -> usize {
+            self.state.borrow().flushes
+        }
+
+        fn encode_error(error_code: u8, seq: SequenceNumber) -> Vec<u8> {
+            let mut raw = vec![0u8; 32];
+            raw[0] = 0; // Error response
+            raw[1] = error_code;
+            raw[2..4].copy_from_slice(&(seq as u16).to_ne_bytes());
+            raw
+        }
+
+        fn encode_intern_atom_reply(atom: Atom, seq: SequenceNumber) -> Vec<u8> {
+            let mut raw = vec![0u8; 32];
+            raw[0] = 1; // Reply
+            raw[2..4].copy_from_slice(&(seq as u16).to_ne_bytes());
+            raw[8..12].copy_from_slice(&atom.to_ne_bytes());
+            raw
+        }
+
+        fn encode_get_property_reply(prop: Option<&MockProp>, seq: SequenceNumber) -> Vec<u8> {
+            let (format, type_, value) = match prop {
+                Some(p) => (p.format, p.type_, p.value.as_slice()),
+                None => (0, 0, &[][..]),
+            };
+            let value_len = match format {
+                8 => value.len() as u32,
+                16 => (value.len() / 2) as u32,
+                32 => (value.len() / 4) as u32,
+                _ => 0,
+            };
+            let padded_len = (value.len() + 3) & !3;
+            let reply_words = (padded_len / 4) as u32;
+            let mut raw = vec![0u8; 32 + padded_len];
+            raw[0] = 1; // Reply
+            raw[1] = format;
+            raw[2..4].copy_from_slice(&(seq as u16).to_ne_bytes());
+            raw[4..8].copy_from_slice(&reply_words.to_ne_bytes());
+            raw[8..12].copy_from_slice(&type_.to_ne_bytes());
+            raw[12..16].copy_from_slice(&0u32.to_ne_bytes()); // bytes_after
+            raw[16..20].copy_from_slice(&value_len.to_ne_bytes());
+            raw[32..32 + value.len()].copy_from_slice(value);
+            raw
+        }
+    }
+
+    impl RequestConnection for MockX11Connection {
+        type Buf = Vec<u8>;
+
+        fn send_request_with_reply<R>(
+            &self,
+            bufs: &[IoSlice<'_>],
+            _fds: Vec<RawFdContainer>,
+        ) -> Result<Cookie<'_, Self, R>, ConnectionError>
+        where
+            R: TryParse,
+        {
+            let mut bytes = Vec::new();
+            for s in bufs {
+                bytes.extend_from_slice(s);
+            }
+            let mut st = self.state.borrow_mut();
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            let opcode = bytes[0];
+            st.requests.push(RecordedRequest {
+                opcode,
+                bytes: bytes.clone(),
+            });
+
+            let reply = match opcode {
+                // InternAtom = 16
+                16 => {
+                    let name_len = u16::from_ne_bytes([bytes[4], bytes[5]]) as usize;
+                    let name = String::from_utf8_lossy(&bytes[8..8 + name_len]).into_owned();
+                    let atom = if let Some(&existing) = st.atoms.get(&name) {
+                        existing
+                    } else {
+                        let a = st.next_atom;
+                        st.next_atom += 1;
+                        st.atoms.insert(name, a);
+                        a
+                    };
+                    ReplyOrError::Reply(Self::encode_intern_atom_reply(atom, seq))
+                }
+                // GetProperty = 20
+                20 => {
+                    let window = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+                    let property = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+                    if let Some(&err_code) = st.error_props.get(&(window, property)) {
+                        ReplyOrError::Error(Self::encode_error(err_code, seq))
+                    } else {
+                        let prop = st.props.get(&(window, property)).cloned();
+                        ReplyOrError::Reply(Self::encode_get_property_reply(prop.as_ref(), seq))
+                    }
+                }
+                _ => ReplyOrError::Reply(vec![1u8; 32]),
+            };
+            st.replies.insert(seq, reply);
+            Ok(Cookie::new(self, seq))
+        }
+
+        fn send_request_with_reply_with_fds<R>(
+            &self,
+            _bufs: &[IoSlice<'_>],
+            _fds: Vec<RawFdContainer>,
+        ) -> Result<CookieWithFds<'_, Self, R>, ConnectionError>
+        where
+            R: TryParseFd,
+        {
+            Err(ConnectionError::UnsupportedExtension)
+        }
+
+        fn send_request_without_reply(
+            &self,
+            bufs: &[IoSlice<'_>],
+            _fds: Vec<RawFdContainer>,
+        ) -> Result<VoidCookie<'_, Self>, ConnectionError> {
+            let mut bytes = Vec::new();
+            for s in bufs {
+                bytes.extend_from_slice(s);
+            }
+            let mut st = self.state.borrow_mut();
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            let opcode = bytes[0];
+            if opcode == 2 && st.reject_root_mask {
+                st.replies
+                    .insert(seq, ReplyOrError::Error(Self::encode_error(10, seq)));
+            }
+            st.requests.push(RecordedRequest { opcode, bytes });
+            Ok(VoidCookie::new(self, seq))
+        }
+
+        fn discard_reply(&self, sequence: SequenceNumber, _kind: RequestKind, _mode: DiscardMode) {
+            self.state.borrow_mut().replies.remove(&sequence);
+        }
+
+        fn prefetch_extension_information(
+            &self,
+            _extension_name: &'static str,
+        ) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+
+        fn extension_information(
+            &self,
+            _extension_name: &'static str,
+        ) -> Result<Option<ExtensionInformation>, ConnectionError> {
+            Ok(None)
+        }
+
+        fn wait_for_reply_or_raw_error(
+            &self,
+            sequence: SequenceNumber,
+        ) -> Result<ReplyOrError<Self::Buf>, ConnectionError> {
+            Ok(self
+                .state
+                .borrow_mut()
+                .replies
+                .remove(&sequence)
+                .unwrap_or_else(|| ReplyOrError::Reply(vec![1u8; 32])))
+        }
+
+        fn wait_for_reply(
+            &self,
+            sequence: SequenceNumber,
+        ) -> Result<Option<Self::Buf>, ConnectionError> {
+            match self.wait_for_reply_or_raw_error(sequence)? {
+                ReplyOrError::Reply(r) => Ok(Some(r)),
+                ReplyOrError::Error(_) => Ok(None),
+            }
+        }
+
+        fn wait_for_reply_with_fds_raw(
+            &self,
+            _sequence: SequenceNumber,
+        ) -> Result<ReplyOrError<BufWithFds<Self::Buf>, Self::Buf>, ConnectionError> {
+            Err(ConnectionError::UnsupportedExtension)
+        }
+
+        fn check_for_raw_error(
+            &self,
+            sequence: SequenceNumber,
+        ) -> Result<Option<Self::Buf>, ConnectionError> {
+            match self.state.borrow_mut().replies.remove(&sequence) {
+                Some(ReplyOrError::Error(e)) => Ok(Some(e)),
+                _ => Ok(None),
+            }
+        }
+
+        fn prefetch_maximum_request_bytes(&self) {}
+
+        fn maximum_request_bytes(&self) -> usize {
+            262_144
+        }
+
+        fn parse_error(&self, error: &[u8]) -> Result<X11Error, ParseError> {
+            X11Error::try_parse(error, &ExtensionManager::default())
+        }
+
+        fn parse_event(&self, event: &[u8]) -> Result<Event, ParseError> {
+            Event::parse(event, &ExtensionManager::default())
+        }
+    }
+
+    impl Connection for MockX11Connection {
+        fn wait_for_raw_event_with_sequence(
+            &self,
+        ) -> Result<RawEventAndSeqNumber<Self::Buf>, ConnectionError> {
+            Err(ConnectionError::UnknownError)
+        }
+
+        fn poll_for_raw_event_with_sequence(
+            &self,
+        ) -> Result<Option<RawEventAndSeqNumber<Self::Buf>>, ConnectionError> {
+            let mut st = self.state.borrow_mut();
+            Ok(st.events.pop_front().map(|ev| (ev, 0)))
+        }
+
+        fn flush(&self) -> Result<(), ConnectionError> {
+            self.state.borrow_mut().flushes += 1;
+            Ok(())
+        }
+
+        fn setup(&self) -> &Setup {
+            &self.setup
+        }
+
+        fn generate_id(&self) -> Result<u32, ReplyOrIdError> {
+            let mut st = self.state.borrow_mut();
+            let id = st.next_id;
+            st.next_id += 1;
+            Ok(id)
+        }
+    }
+
+    fn setup_wl_proxy() -> WlProxyState {
+        let mut proxy = WlProxyState::new();
+        let mut req = Vec::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        let mut g = Vec::new();
+        put_u32(&mut g, 1);
+        put_string(&mut g, "xdg_wm_base");
+        put_u32(&mut g, 5);
+        encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        proxy.process_upstream(&up).unwrap();
+        proxy
+    }
+
+    fn parse_all_wl(bytes: &[u8]) -> Vec<WlMsg> {
+        let mut buf = bytes.to_vec();
+        let msgs = parse_wl_messages(&mut buf).unwrap();
+        assert!(buf.is_empty());
+        msgs
+    }
+
+    #[test]
+    fn init_interns_atoms_sets_root_mask_and_ewmh_properties() {
+        let conn = MockX11Connection::new(0x100);
+        let wm = X11Wm::init(conn, 0).expect("X11Wm::init should succeed");
+        assert!(wm.conn().flushes() >= 1);
+
+        let reqs = wm.conn().take_requests();
+        // 12 InternAtom + ChangeWindowAttributes(root) + CreateWindow(check) + 5 ChangeProperty
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 12);
+        let root_cwa = reqs.iter().find(|r| r.opcode == 2).unwrap();
+        assert_eq!(u32::from_ne_bytes(root_cwa.bytes[4..8].try_into().unwrap()), 0x100);
+        let expected_mask = u32::from(
+            EventMask::SUBSTRUCTURE_REDIRECT
+                | EventMask::SUBSTRUCTURE_NOTIFY
+                | EventMask::PROPERTY_CHANGE,
+        );
+        assert_eq!(
+            u32::from_ne_bytes(root_cwa.bytes[12..16].try_into().unwrap()),
+            expected_mask
+        );
+        assert!(reqs.iter().any(|r| r.opcode == 1)); // CreateWindow
+        let prop_reqs: Vec<_> = reqs.iter().filter(|r| r.opcode == 18).collect();
+        assert_eq!(prop_reqs.len(), 5); // ChangeProperty
+        assert!(
+            prop_reqs
+                .iter()
+                .any(|r| r.bytes.windows(12).any(|w| w == b"microbox-xwm"))
+        );
+    }
+
+    #[test]
+    fn pairs_wl_surface_serial_wayland_first_and_x11_first() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // Parent window 0x200: Wayland-first ordering
+        // 1. Wayland xwayland_surface_v1.set_serial arrives before X11 events
+        let serial1: u64 = 0x1122_3344_5566_7788;
+        assert!(wm.on_wl_surface_serial(20, serial1, &mut wl_proxy).is_empty());
+
+        // 2. X11 ClientMessage(WL_SURFACE_SERIAL) + MapRequest arrive
+        wm.conn()
+            .set_prop_bytes(0x200, atoms.net_wm_name, atoms.utf8_string, b"Main Window\0");
+        wm.conn().set_prop_bytes(
+            0x200,
+            atoms.wm_class,
+            u32::from(AtomEnum::STRING),
+            b"xterm\0XTerm\0",
+        );
+        wm.conn()
+            .set_prop_u32(0x200, atoms.wm_protocols, u32::from(AtomEnum::ATOM), &[atoms.wm_delete_window]);
+
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x200,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([
+                    (serial1 & 0xFFFF_FFFF) as u32,
+                    (serial1 >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                ]),
+            )
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x200,
+            }
+            .into(),
+        );
+
+        let wl_bytes = wm.drain_events(&mut wl_proxy).unwrap();
+        let msgs = parse_all_wl(&wl_bytes);
+        assert_eq!(msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&msgs[0].payload, 4).unwrap(), 20);
+        let toplevel_id = read_u32(&msgs[1].payload, 0).unwrap();
+        let title_msg = msgs
+            .iter()
+            .find(|m| m.obj_id == toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_TITLE)
+            .unwrap();
+        assert_eq!(read_string(&title_msg.payload, 0).unwrap().0, "Main Window");
+        let app_msg = msgs
+            .iter()
+            .find(|m| m.obj_id == toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_APP_ID)
+            .unwrap();
+        assert_eq!(read_string(&app_msg.payload, 0).unwrap().0, "XTerm");
+
+        // Child window 0x201: X11-first ordering (with WM_TRANSIENT_FOR -> 0x200)
+        let serial2: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        wm.conn()
+            .set_prop_bytes(0x201, atoms.wm_name, u32::from(AtomEnum::STRING), b"Find");
+        wm.conn()
+            .set_prop_u32(0x201, atoms.wm_transient_for, u32::from(AtomEnum::WINDOW), &[0x200]);
+
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x201,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x201,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([
+                    (serial2 & 0xFFFF_FFFF) as u32,
+                    (serial2 >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                ]),
+            )
+            .into(),
+        );
+        // Not paired with Wayland yet -> drain_events emits no toplevel
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+
+        // Now Wayland set_serial arrives -> immediately creates child toplevel with set_parent
+        let child_bytes = wm.on_wl_surface_serial(21, serial2, &mut wl_proxy);
+        let child_msgs = parse_all_wl(&child_bytes);
+        assert_eq!(child_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&child_msgs[0].payload, 4).unwrap(), 21);
+        let child_toplevel_id = read_u32(&child_msgs[1].payload, 0).unwrap();
+        assert!(
+            child_msgs
+                .iter()
+                .any(|m| m.obj_id == child_toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_PARENT)
+        );
+        let child_title = child_msgs
+            .iter()
+            .find(|m| m.obj_id == child_toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_TITLE)
+            .unwrap();
+        assert_eq!(read_string(&child_title.payload, 0).unwrap().0, "Find");
+
+        // Legacy WL_SURFACE_ID fallback on window 0x202
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x202,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x202,
+                atoms.wl_surface_id,
+                ClientMessageData::from([22, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let legacy_bytes = wm.drain_events(&mut wl_proxy).unwrap();
+        let legacy_msgs = parse_all_wl(&legacy_bytes);
+        assert_eq!(legacy_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&legacy_msgs[0].payload, 4).unwrap(), 22);
+    }
+
+    #[test]
+    fn decodes_titles_wm_class_and_updates_on_property_notify() {
+        assert_eq!(decode_wm_class(b"geany\0Geany\0"), "Geany");
+        assert_eq!(decode_wm_class(b"xeyes\0"), "xeyes");
+        assert_eq!(decode_wm_class(b"\0\0"), "");
+        assert_eq!(decode_text_property(b"Hello \xE2\x9C\x93\0"), "Hello ✓");
+
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        wm.on_wl_surface_serial(30, 7, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x300,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x300,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([7, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        assert!(!wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+
+        // Update _NET_WM_NAME and WM_CLASS via PropertyNotify
+        wm.conn()
+            .set_prop_bytes(0x300, atoms.net_wm_name, atoms.utf8_string, b"New Title");
+        wm.conn().set_prop_bytes(
+            0x300,
+            atoms.wm_class,
+            u32::from(AtomEnum::STRING),
+            b"inst\0MyApp\0",
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x300,
+                atom: atoms.net_wm_name,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x300,
+                atom: atoms.wm_class,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+
+        let upd = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(upd.len(), 2);
+        assert_eq!(upd[0].opcode, XDG_TOPLEVEL_REQ_SET_TITLE);
+        assert_eq!(read_string(&upd[0].payload, 0).unwrap().0, "New Title");
+        assert_eq!(upd[1].opcode, XDG_TOPLEVEL_REQ_SET_APP_ID);
+        assert_eq!(read_string(&upd[1].payload, 0).unwrap().0, "MyApp");
+    }
+
+    #[test]
+    fn handles_configure_request_toplevel_configure_and_close() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // Map window 0x400 with WM_DELETE_WINDOW, and window 0x401 without
+        wm.conn()
+            .set_prop_u32(0x400, atoms.wm_protocols, u32::from(AtomEnum::ATOM), &[atoms.wm_delete_window]);
+        wm.on_wl_surface_serial(40, 10, &mut wl_proxy);
+        wm.on_wl_surface_serial(41, 11, &mut wl_proxy);
+
+        for (win, serial) in [(0x400, 10u32), (0x401, 11u32)] {
+            wm.conn().push_event(
+                MapRequestEvent {
+                    response_type: 20,
+                    sequence: 0,
+                    parent: 0x100,
+                    window: win,
+                }
+                .into(),
+            );
+            wm.conn().push_event(
+                ClientMessageEvent::new(
+                    32,
+                    win,
+                    atoms.wl_surface_serial,
+                    ClientMessageData::from([serial, 0, 0, 0, 0]),
+                )
+                .into(),
+            );
+        }
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().take_requests();
+
+        // ConfigureRequest
+        wm.conn().push_event(
+            ConfigureRequestEvent {
+                response_type: 23,
+                stack_mode: StackMode::ABOVE,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x400,
+                sibling: 0,
+                x: 10,
+                y: 20,
+                width: 640,
+                height: 480,
+                border_width: 0,
+                value_mask: ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT
+                    | ConfigWindow::STACK_MODE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let cfg_req = reqs.iter().find(|r| r.opcode == 12).unwrap(); // ConfigureWindow
+        assert_eq!(u32::from_ne_bytes(cfg_req.bytes[4..8].try_into().unwrap()), 0x400);
+        assert_eq!(
+            u16::from_ne_bytes(cfg_req.bytes[8..10].try_into().unwrap()),
+            u16::from(
+                ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT
+                    | ConfigWindow::STACK_MODE
+            )
+        );
+
+        // on_toplevel_configure ignores 0x0 and forwards 800x600
+        let flushes_before = wm.conn().flushes();
+        wm.on_toplevel_configure(40, 0, 0);
+        assert_eq!(wm.conn().flushes(), flushes_before);
+        wm.on_toplevel_configure(40, 800, 600);
+        assert_eq!(wm.conn().flushes(), flushes_before + 1);
+        let cfg_reqs = wm.conn().take_requests();
+        let toplevel_cfg = cfg_reqs.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(u32::from_ne_bytes(toplevel_cfg.bytes[4..8].try_into().unwrap()), 0x400);
+        assert_eq!(
+            u16::from_ne_bytes(toplevel_cfg.bytes[8..10].try_into().unwrap()),
+            u16::from(ConfigWindow::WIDTH | ConfigWindow::HEIGHT)
+        );
+        assert_eq!(u32::from_ne_bytes(toplevel_cfg.bytes[12..16].try_into().unwrap()), 800);
+        assert_eq!(u32::from_ne_bytes(toplevel_cfg.bytes[16..20].try_into().unwrap()), 600);
+
+        // on_toplevel_close sends SendEvent(25) for 0x400 and KillClient(113) for 0x401
+        wm.on_toplevel_close(40);
+        let close0 = wm.conn().take_requests();
+        let send_ev = close0.iter().find(|r| r.opcode == 25).unwrap(); // SendEvent
+        assert_eq!(u32::from_ne_bytes(send_ev.bytes[4..8].try_into().unwrap()), 0x400);
+        assert_eq!(
+            u32::from_ne_bytes(send_ev.bytes[24..28].try_into().unwrap()),
+            atoms.wm_delete_window
+        );
+
+        wm.on_toplevel_close(41);
+        let close1 = wm.conn().take_requests();
+        let kill_req = close1.iter().find(|r| r.opcode == 113).unwrap(); // KillClient
+        assert_eq!(u32::from_ne_bytes(kill_req.bytes[4..8].try_into().unwrap()), 0x401);
+    }
+
+    #[test]
+    fn unmap_clears_wl_surface_pairing_and_destroy_cleans_up_state() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        wm.on_wl_surface_serial(50, 100, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x500,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([100, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        assert!(!wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+
+        // UnmapNotify destroys xdg_toplevel and clears wl_surface_id association
+        wm.conn().push_event(
+            UnmapNotifyEvent {
+                response_type: 18,
+                sequence: 0,
+                event: 0x100,
+                window: 0x500,
+                from_configure: false,
+            }
+            .into(),
+        );
+        let unmap_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert!(unmap_msgs.iter().any(|m| m.opcode == XDG_TOPLEVEL_REQ_DESTROY));
+        assert!(!wm.surface_to_window.contains_key(&50));
+        assert_eq!(wm.windows.get(&0x500).unwrap().wl_surface_id, None);
+        assert!(!wm.windows.get(&0x500).unwrap().mapped);
+
+        // Remap the same X11 window with a new WL_SURFACE_SERIAL -> pairs with new surface#51
+        wm.on_wl_surface_serial(51, 101, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x500,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([101, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let remap_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(remap_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&remap_msgs[0].payload, 4).unwrap(), 51);
+
+        // DestroyNotify destroys xdg_toplevel and removes all state for 0x500
+        wm.conn().push_event(
+            DestroyNotifyEvent {
+                response_type: 17,
+                sequence: 0,
+                event: 0x100,
+                window: 0x500,
+            }
+            .into(),
+        );
+        let destroy_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert!(destroy_msgs.iter().any(|m| m.opcode == XDG_TOPLEVEL_REQ_DESTROY));
+        assert!(!wm.surface_to_window.contains_key(&51));
+        assert!(!wm.windows.contains_key(&0x500));
+    }
+
+    #[test]
+    fn drain_events_treats_per_window_x11_errors_as_best_effort() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // Simulate BadWindow (3) when querying properties and async X11 error event
+        wm.conn().set_prop_error(0x600, atoms.net_wm_name, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_name, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_class, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_transient_for, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_protocols, 3);
+
+        let mut err_ev = [0u8; 32];
+        err_ev[0] = 0; // X11 Error
+        err_ev[1] = 3; // BadWindow
+        wm.conn().push_event(err_ev);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x600,
+            }
+            .into(),
+        );
+
+        let res = wm.drain_events(&mut wl_proxy);
+        assert!(res.is_ok(), "per-window X11 errors must not abort drain_events");
+    }
+}
