@@ -6,18 +6,17 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use microbox_core::{
-    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_READY_PATH, GUEST_PORTAL_SOCKET,
-    GUEST_PULSE_SOCKET, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR,
-    GpuBackend, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest,
-    PortalResponse, SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
-    write_json_frame,
+    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_SOCKET, GUEST_PULSE_SOCKET,
+    GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend,
+    GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
+    SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame, write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -285,20 +284,83 @@ fn ensure_xdg_runtime_dir(uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_guest_daemon_and_wait_socket(
-    name: &str,
+enum ReadyFdArg {
+    Separate(&'static str),
+    Equals(&'static str),
+}
+
+struct PendingDaemon {
+    name: &'static str,
+    pid: libc::pid_t,
+    ready_read_fd: OwnedFd,
+}
+
+fn reap_pid(pid: libc::pid_t) -> libc::c_int {
+    let mut status: libc::c_int = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    status
+}
+
+fn kill_and_reap_remaining(daemons: Vec<PendingDaemon>) {
+    for d in daemons {
+        if d.pid > 0 {
+            unsafe {
+                let _ = libc::kill(d.pid, libc::SIGKILL);
+            }
+            let _ = reap_pid(d.pid);
+        }
+    }
+}
+
+fn spawn_guest_daemon_with_ready_pipe(
+    name: &'static str,
     exe: &Path,
     args: &[&str],
     env_vars: &[(&str, &str)],
-    socket_path: &Path,
+    ready_arg: ReadyFdArg,
     uid: u32,
     gid: u32,
-) -> io::Result<()> {
+) -> io::Result<PendingDaemon> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let mut write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    if write_fd.as_raw_fd() < 3 {
+        let relocated = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if relocated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        write_fd = unsafe { OwnedFd::from_raw_fd(relocated) };
+    }
+    let write_raw = write_fd.as_raw_fd();
+
     let exe_cstr = path_to_cstring(exe)?;
-    let mut arg_cstrs = Vec::with_capacity(args.len() + 1);
+    let fd_str = write_raw.to_string();
+    let extra_capacity = match ready_arg {
+        ReadyFdArg::Separate(_) => 2,
+        ReadyFdArg::Equals(_) => 1,
+    };
+    let mut arg_cstrs = Vec::with_capacity(args.len() + 1 + extra_capacity);
     arg_cstrs.push(exe_cstr.clone());
     for arg in args {
         arg_cstrs.push(to_cstring(arg)?);
+    }
+    match ready_arg {
+        ReadyFdArg::Separate(flag) => {
+            arg_cstrs.push(to_cstring(flag)?);
+            arg_cstrs.push(to_cstring(&fd_str)?);
+        }
+        ReadyFdArg::Equals(prefix) => {
+            arg_cstrs.push(to_cstring(&format!("{prefix}{fd_str}"))?);
+        }
     }
     let argv_ptrs: Vec<*const libc::c_char> = arg_cstrs
         .iter()
@@ -322,6 +384,9 @@ fn spawn_guest_daemon_and_wait_socket(
 
     if child_pid == 0 {
         unsafe {
+            if libc::fcntl(write_raw, libc::F_SETFD, 0) < 0 {
+                libc::_exit(126);
+            }
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             if dev_null < 0 {
@@ -352,50 +417,106 @@ fn spawn_guest_daemon_and_wait_socket(
         }
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        if socket_path.exists() {
-            return Ok(());
-        }
-        let mut status: libc::c_int = 0;
-        let waited = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
-        if waited == child_pid {
-            return Err(io::Error::other(format!(
-                "{name} exited early ({})",
-                format_wait_status(status)
-            )));
-        }
-        if waited < 0 {
+    drop(write_fd);
+    Ok(PendingDaemon {
+        name,
+        pid: child_pid,
+        ready_read_fd: read_fd,
+    })
+}
+
+fn timed_out_error(daemons: Vec<PendingDaemon>) -> io::Error {
+    let names: Vec<&str> = daemons.iter().map(|d| d.name).collect();
+    kill_and_reap_remaining(daemons);
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("timed out waiting for guest daemons: {}", names.join(", ")),
+    )
+}
+
+fn wait_for_pending_daemons(mut daemons: Vec<PendingDaemon>, timeout: Duration) -> io::Result<()> {
+    if daemons.is_empty() {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + timeout;
+    while !daemons.is_empty() {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(timed_out_error(daemons));
+        };
+
+        let remaining_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfds: Vec<libc::pollfd> = daemons
+            .iter()
+            .map(|d| libc::pollfd {
+                fd: d.ready_read_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+
+        let rc =
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, remaining_ms) };
+        if rc < 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            kill_and_reap_remaining(daemons);
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(timed_out_error(daemons));
+        }
+
+        for i in (0..daemons.len()).rev() {
+            if pfds[i].revents == 0 {
+                continue;
+            }
+            let fd = daemons[i].ready_read_fd.as_raw_fd();
+            let mut buf = [0u8; 64];
+            let n = loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break n;
+            };
+            if n > 0 {
+                daemons.swap_remove(i);
+            } else if n == 0 {
+                let daemon = daemons.swap_remove(i);
+                let msg = if daemon.pid > 0 {
+                    let status = reap_pid(daemon.pid);
+                    format!(
+                        "{} exited early ({})",
+                        daemon.name,
+                        format_wait_status(status)
+                    )
+                } else {
+                    format!("{} exited early", daemon.name)
+                };
+                kill_and_reap_remaining(daemons);
+                return Err(io::Error::other(msg));
+            } else {
+                let err = io::Error::last_os_error();
+                kill_and_reap_remaining(daemons);
                 return Err(err);
             }
         }
-        if std::time::Instant::now() >= deadline {
-            unsafe {
-                let _ = libc::kill(child_pid, libc::SIGKILL);
-                loop {
-                    let mut kill_status: libc::c_int = 0;
-                    let rc = libc::waitpid(child_pid, &mut kill_status, 0);
-                    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for {name} socket {}",
-                    socket_path.display()
-                ),
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+
+    Ok(())
 }
 
-fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> io::Result<()> {
+fn spawn_guest_wayland_proxy(
+    uid: u32,
+    gid: u32,
+    clipboard: ClipboardPolicy,
+) -> io::Result<Option<PendingDaemon>> {
     const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
 
     let clipboard_arg = match clipboard {
@@ -408,26 +529,26 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
     let socket_str = socket_path.to_str().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid wayland socket path")
     })?;
-    spawn_guest_daemon_and_wait_socket(
+    spawn_guest_daemon_with_ready_pipe(
         "microbox-wl-proxy",
         Path::new(WL_PROXY_BIN),
         &["--socket", socket_str, "--clipboard", clipboard_arg],
         &[],
-        &socket_path,
+        ReadyFdArg::Separate("--ready-fd"),
         uid,
         gid,
     )
+    .map(Some)
 }
 
-fn start_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<()> {
+fn spawn_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<Option<PendingDaemon>> {
     const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
     const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
-    const X11_SOCKET_PATH: &str = "/tmp/.X11-unix/X0";
 
     let bin = Path::new(XWAYLAND_BIN);
     if !bin.is_file() {
         eprintln!("microbox-init: warning: {XWAYLAND_BIN} not found; skipping rootless Xwayland");
-        return Ok(());
+        return Ok(None);
     }
 
     let x11_dir = Path::new(X11_UNIX_DIR);
@@ -447,18 +568,19 @@ fn start_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<()> {
         }
     }
 
-    spawn_guest_daemon_and_wait_socket(
+    spawn_guest_daemon_with_ready_pipe(
         "Xwayland",
         bin,
         &[":0", "-rootless", "-noreset", "-nolisten", "tcp"],
         &env_vars,
-        Path::new(X11_SOCKET_PATH),
+        ReadyFdArg::Separate("-displayfd"),
         cfg.uid,
         cfg.gid,
     )
+    .map(Some)
 }
 
-fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<bool> {
+fn spawn_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<Option<PendingDaemon>> {
     const DBUS_DAEMON_BIN: &str = "/usr/bin/dbus-daemon";
     const DBUS_CONF_PATH: &str = "/run/microbox-dbus-session.conf";
 
@@ -467,26 +589,26 @@ fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<bool> {
         eprintln!(
             "microbox-init: warning: {DBUS_DAEMON_BIN} not found; skipping session D-Bus daemon"
         );
-        return Ok(false);
+        return Ok(None);
     }
 
     let conf_body = fs_setup::render_dbus_session_conf(GUEST_DBUS_SOCKET);
     fs_setup::write_mode(Path::new(DBUS_CONF_PATH), conf_body.as_bytes(), 0o644)?;
 
     let config_flag = format!("--config-file={DBUS_CONF_PATH}");
-    spawn_guest_daemon_and_wait_socket(
+    spawn_guest_daemon_with_ready_pipe(
         "dbus-daemon",
         bin,
         &[&config_flag, "--nofork"],
         &[],
-        Path::new(GUEST_DBUS_SOCKET),
+        ReadyFdArg::Equals("--print-address="),
         uid,
         gid,
-    )?;
-    Ok(true)
+    )
+    .map(Some)
 }
 
-fn start_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<()> {
+fn spawn_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<Option<PendingDaemon>> {
     const PORTAL_BIN: &str = "/run/microbox-portal";
 
     let mut args = vec![
@@ -494,8 +616,6 @@ fn start_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<()> {
         GUEST_DBUS_SOCKET,
         "--portal-sock",
         GUEST_PORTAL_SOCKET,
-        "--ready-file",
-        GUEST_PORTAL_READY_PATH,
     ];
     if cfg.theme.is_some() {
         args.push("--theme-json");
@@ -511,15 +631,16 @@ fn start_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<()> {
         args.push("--file-chooser");
     }
 
-    spawn_guest_daemon_and_wait_socket(
+    spawn_guest_daemon_with_ready_pipe(
         "microbox-portal",
         Path::new(PORTAL_BIN),
         &args,
         &[],
-        Path::new(GUEST_PORTAL_READY_PATH),
+        ReadyFdArg::Separate("--ready-fd"),
         cfg.uid,
         cfg.gid,
     )
+    .map(Some)
 }
 
 fn raise_nofile_limit() {
@@ -604,16 +725,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         ensure_xdg_runtime_dir(cfg.uid, cfg.gid)
             .map_err(|e| format!("ensure_xdg_runtime_dir: {e}"))?;
     }
-    if cfg.wayland {
-        start_guest_wayland_proxy(cfg.uid, cfg.gid, cfg.clipboard)
-            .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;
-    }
     if cfg.user_fonts {
         fs_setup::write_user_fonts_conf()
             .map_err(|e| format!("write_user_fonts_conf: {e}"))?;
-    }
-    if cfg.xwayland {
-        start_guest_xwayland(&cfg).map_err(|e| format!("start_guest_xwayland: {e}"))?;
     }
     if cfg.audio {
         fs_setup::write_pulse_client_conf().map_err(|e| format!("write_pulse_client_conf: {e}"))?;
@@ -638,13 +752,45 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         if let Some(ref theme) = cfg.theme {
             fs_setup::write_theme_json(theme).map_err(|e| format!("write_theme_json: {e}"))?;
         }
-        if start_guest_dbus_daemon(cfg.uid, cfg.gid)
-            .map_err(|e| format!("start_guest_dbus_daemon: {e}"))?
+    }
+
+    let mut wave1 = Vec::new();
+    if cfg.wayland {
+        if let Some(daemon) = spawn_guest_wayland_proxy(cfg.uid, cfg.gid, cfg.clipboard)
+            .map_err(|e| format!("spawn_guest_wayland_proxy: {e}"))?
         {
-            start_guest_portal_daemon(&cfg)
-                .map_err(|e| format!("start_guest_portal_daemon: {e}"))?;
+            wave1.push(daemon);
         }
     }
+    let mut dbus_started = false;
+    if dbus_portal_enabled {
+        if let Some(daemon) = spawn_guest_dbus_daemon(cfg.uid, cfg.gid)
+            .map_err(|e| format!("spawn_guest_dbus_daemon: {e}"))?
+        {
+            dbus_started = true;
+            wave1.push(daemon);
+        }
+    }
+    wait_for_pending_daemons(wave1, Duration::from_secs(2))
+        .map_err(|e| format!("wait for guest wave 1 daemons: {e}"))?;
+
+    let mut wave2 = Vec::new();
+    if cfg.xwayland {
+        if let Some(daemon) =
+            spawn_guest_xwayland(&cfg).map_err(|e| format!("spawn_guest_xwayland: {e}"))?
+        {
+            wave2.push(daemon);
+        }
+    }
+    if dbus_started {
+        if let Some(daemon) = spawn_guest_portal_daemon(&cfg)
+            .map_err(|e| format!("spawn_guest_portal_daemon: {e}"))?
+        {
+            wave2.push(daemon);
+        }
+    }
+    wait_for_pending_daemons(wave2, Duration::from_secs(2))
+        .map_err(|e| format!("wait for guest wave 2 daemons: {e}"))?;
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
     *stdio_wired = true;
@@ -1167,5 +1313,82 @@ mod tests {
 
         guest_handle.join().expect("guest thread");
         relay_handle.join().expect("relay thread");
+    }
+
+    #[test]
+    fn wait_for_pending_daemons_succeeds_in_parallel_and_detects_early_exit() {
+        fn make_pipe() -> (OwnedFd, OwnedFd) {
+            let mut fds = [0 as RawFd; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        }
+
+        // (a) Two pipes written from background threads complete in parallel.
+        let (r1, w1) = make_pipe();
+        let (r2, w2) = make_pipe();
+        let t1 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let mut f = fs::File::from(w1);
+            f.write_all(b"1\n").expect("write ready 1");
+        });
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let mut f = fs::File::from(w2);
+            f.write_all(b"0\n").expect("write ready 2");
+        });
+
+        wait_for_pending_daemons(
+            vec![
+                PendingDaemon {
+                    name: "daemon-1",
+                    pid: 0,
+                    ready_read_fd: r1,
+                },
+                PendingDaemon {
+                    name: "daemon-2",
+                    pid: 0,
+                    ready_read_fd: r2,
+                },
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("parallel daemons should become ready");
+        t1.join().expect("join t1");
+        t2.join().expect("join t2");
+
+        // (b) Early child exit closes write end and surfaces exit status.
+        let (r_early, w_early) = make_pipe();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .expect("spawn sh exit 7");
+        drop(w_early);
+
+        let err = wait_for_pending_daemons(
+            vec![PendingDaemon {
+                name: "sh-early",
+                pid: child.id() as libc::pid_t,
+                ready_read_fd: r_early,
+            }],
+            Duration::from_secs(2),
+        )
+        .expect_err("early exit should return error");
+        assert!(
+            err.to_string().contains("exit code 7"),
+            "unexpected error: {err}"
+        );
+
+        // (c) Silent writer times out cleanly without signaling non-positive test PIDs.
+        let (r_timeout, _w_timeout) = make_pipe();
+        let timeout_err = wait_for_pending_daemons(
+            vec![PendingDaemon {
+                name: "silent-daemon",
+                pid: 0,
+                ready_read_fd: r_timeout,
+            }],
+            Duration::from_millis(20),
+        )
+        .expect_err("silent daemon should time out");
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
     }
 }
