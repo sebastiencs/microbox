@@ -844,13 +844,17 @@ impl<C: Connection> X11Wm<C> {
                         continue;
                     }
                     let mask = u16::from(e.value_mask);
+                    let is_mapped_toplevel = self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|w| w.mapped && w.toplevel_created);
                     let state = self.windows.entry(e.window).or_default();
                     let mut aux = ConfigureWindowAux::new();
-                    if mask & u16::from(ConfigWindow::X) != 0 {
+                    if !is_mapped_toplevel && mask & u16::from(ConfigWindow::X) != 0 {
                         state.x = e.x;
                         aux = aux.x(i32::from(e.x));
                     }
-                    if mask & u16::from(ConfigWindow::Y) != 0 {
+                    if !is_mapped_toplevel && mask & u16::from(ConfigWindow::Y) != 0 {
                         state.y = e.y;
                         aux = aux.y(i32::from(e.y));
                     }
@@ -2629,13 +2633,7 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(cfg_req.bytes[4..8].try_into().unwrap()), 0x400);
         assert_eq!(
             u16::from_ne_bytes(cfg_req.bytes[8..10].try_into().unwrap()),
-            u16::from(
-                ConfigWindow::X
-                    | ConfigWindow::Y
-                    | ConfigWindow::WIDTH
-                    | ConfigWindow::HEIGHT
-                    | ConfigWindow::STACK_MODE
-            )
+            u16::from(ConfigWindow::WIDTH | ConfigWindow::HEIGHT | ConfigWindow::STACK_MODE)
         );
 
         // on_toplevel_configure ignores 0x0 and forwards 800x600
@@ -4054,5 +4052,152 @@ mod tests {
         );
         wm.drain_events(&mut wl_proxy).unwrap();
         assert!(!wm.windows.get(&0x711).unwrap().window_type_is_popup);
+    }
+
+    #[test]
+    fn configure_request_ignores_xy_on_mapped_toplevel_but_allows_unmapped_and_resize() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // Pre-map ConfigureRequest on 0x500 allows X/Y and WIDTH/HEIGHT (10, 20, 400, 300)
+        wm.conn().push_event(
+            ConfigureRequestEvent {
+                response_type: 23,
+                stack_mode: StackMode::ABOVE,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+                sibling: 0,
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+                border_width: 0,
+                value_mask: ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let pre_reqs = wm.conn().take_requests();
+        let pre_cfg = pre_reqs.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(
+            u16::from_ne_bytes(pre_cfg.bytes[8..10].try_into().unwrap()),
+            u16::from(
+                ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT
+            )
+        );
+        assert_eq!(
+            (
+                wm.windows.get(&0x500).unwrap().x,
+                wm.windows.get(&0x500).unwrap().y,
+            ),
+            (10, 20)
+        );
+
+        // Map toplevel 0x500
+        wm.on_wl_surface_serial(50, 500, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x500,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([500, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().take_requests();
+
+        // ConfigureRequest on mapped toplevel 0x500 strips X/Y while honoring WIDTH/HEIGHT/STACK_MODE
+        wm.conn().push_event(
+            ConfigureRequestEvent {
+                response_type: 23,
+                stack_mode: StackMode::ABOVE,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+                sibling: 0,
+                x: 250,
+                y: 350,
+                width: 800,
+                height: 600,
+                border_width: 0,
+                value_mask: ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT
+                    | ConfigWindow::STACK_MODE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let cfg = reqs.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[4..8].try_into().unwrap()), 0x500);
+        assert_eq!(
+            u16::from_ne_bytes(cfg.bytes[8..10].try_into().unwrap()),
+            u16::from(ConfigWindow::WIDTH | ConfigWindow::HEIGHT | ConfigWindow::STACK_MODE)
+        );
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[12..16].try_into().unwrap()), 800);
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[16..20].try_into().unwrap()), 600);
+        let st500 = wm.windows.get(&0x500).unwrap();
+        assert_eq!((st500.x, st500.y, st500.width, st500.height), (10, 20, 800, 600));
+
+        // ConfigureRequest on unmapped window 0x501 allows X/Y and WIDTH/HEIGHT
+        wm.conn().push_event(
+            ConfigureRequestEvent {
+                response_type: 23,
+                stack_mode: StackMode::ABOVE,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x501,
+                sibling: 0,
+                x: 40,
+                y: 60,
+                width: 320,
+                height: 240,
+                border_width: 0,
+                value_mask: ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs_unmapped = wm.conn().take_requests();
+        let cfg_unmapped = reqs_unmapped.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(cfg_unmapped.bytes[4..8].try_into().unwrap()),
+            0x501
+        );
+        assert_eq!(
+            u16::from_ne_bytes(cfg_unmapped.bytes[8..10].try_into().unwrap()),
+            u16::from(
+                ConfigWindow::X
+                    | ConfigWindow::Y
+                    | ConfigWindow::WIDTH
+                    | ConfigWindow::HEIGHT
+            )
+        );
+        let st501 = wm.windows.get(&0x501).unwrap();
+        assert_eq!((st501.x, st501.y, st501.width, st501.height), (40, 60, 320, 240));
     }
 }

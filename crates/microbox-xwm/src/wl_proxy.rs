@@ -82,7 +82,10 @@ pub const WL_SEAT_REQ_GET_POINTER: u16 = 0;
 pub const WL_SEAT_REQ_GET_KEYBOARD: u16 = 1;
 pub const WL_SEAT_REQ_GET_TOUCH: u16 = 2;
 pub const WL_POINTER_EVT_ENTER: u16 = 0;
+pub const WL_POINTER_EVT_LEAVE: u16 = 1;
+pub const WL_POINTER_EVT_MOTION: u16 = 2;
 pub const WL_POINTER_EVT_BUTTON: u16 = 3;
+pub const WL_POINTER_EVT_AXIS: u16 = 4;
 pub const WL_KEYBOARD_EVT_KEYMAP: u16 = 0;
 pub const WL_KEYBOARD_EVT_ENTER: u16 = 1;
 pub const WL_KEYBOARD_EVT_LEAVE: u16 = 2;
@@ -180,6 +183,8 @@ pub struct WlProxyState {
     xdg_toplevel_to_surface: HashMap<u32, u32>,
     xdg_popup_to_surface: HashMap<u32, u32>,
     popup_stack_by_parent: HashMap<u32, Vec<u32>>,
+    fresh_popups: HashSet<u32>,
+    pending_popup_enter: Option<(u32, Vec<u8>)>,
     downstream_seats: HashSet<u32>,
     downstream_pointers: HashSet<u32>,
     downstream_keyboards: HashSet<u32>,
@@ -226,6 +231,8 @@ impl WlProxyState {
             xdg_toplevel_to_surface: HashMap::new(),
             xdg_popup_to_surface: HashMap::new(),
             popup_stack_by_parent: HashMap::new(),
+            fresh_popups: HashSet::new(),
+            pending_popup_enter: None,
             downstream_seats: HashSet::new(),
             downstream_pointers: HashSet::new(),
             downstream_keyboards: HashSet::new(),
@@ -571,15 +578,62 @@ impl WlProxyState {
                 if matches!(msg.opcode, WL_POINTER_EVT_ENTER | WL_POINTER_EVT_BUTTON) {
                     self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
                 }
-                if msg.opcode == WL_POINTER_EVT_ENTER {
-                    let surface_id = read_u32(&msg.payload, 4)?;
-                    if surface_id != 0 {
-                        events.push(WlProxyEvent::PointerEnter {
-                            wl_surface_id: surface_id,
-                        });
+                match msg.opcode {
+                    WL_POINTER_EVT_ENTER => {
+                        let surface_id = read_u32(&msg.payload, 4)?;
+                        if surface_id != 0 {
+                            events.push(WlProxyEvent::PointerEnter {
+                                wl_surface_id: surface_id,
+                            });
+                        }
+                        if self.fresh_popups.contains(&surface_id) {
+                            let mut encoded_msg = Vec::new();
+                            encode_wl_message(
+                                &mut encoded_msg,
+                                msg.obj_id,
+                                msg.opcode,
+                                &msg.payload,
+                            );
+                            self.pending_popup_enter = Some((surface_id, encoded_msg));
+                        } else {
+                            self.pending_popup_enter = None;
+                            encode_wl_message(
+                                &mut to_downstream,
+                                msg.obj_id,
+                                msg.opcode,
+                                &msg.payload,
+                            );
+                        }
+                    }
+                    WL_POINTER_EVT_LEAVE => {
+                        let surface_id = read_u32(&msg.payload, 4)?;
+                        if self
+                            .pending_popup_enter
+                            .as_ref()
+                            .is_some_and(|(sid, _)| *sid == surface_id)
+                        {
+                            self.pending_popup_enter = None;
+                            self.fresh_popups.remove(&surface_id);
+                        } else {
+                            encode_wl_message(
+                                &mut to_downstream,
+                                msg.obj_id,
+                                msg.opcode,
+                                &msg.payload,
+                            );
+                        }
+                    }
+                    WL_POINTER_EVT_MOTION | WL_POINTER_EVT_BUTTON | WL_POINTER_EVT_AXIS => {
+                        if let Some((sid, enter_bytes)) = self.pending_popup_enter.take() {
+                            to_downstream.extend_from_slice(&enter_bytes);
+                            self.fresh_popups.remove(&sid);
+                        }
+                        encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                    }
+                    _ => {
+                        encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
                     }
                 }
-                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
                 continue;
             }
 
@@ -1170,6 +1224,7 @@ impl WlProxyState {
             .entry(parent_surface_id)
             .or_default()
             .push(wl_surface_id);
+        self.fresh_popups.insert(wl_surface_id);
 
         out
     }
@@ -1210,6 +1265,14 @@ impl WlProxyState {
 
     fn cleanup_popup_surface(&mut self, sid: u32, out: &mut Vec<u8>) {
         self.unconfigured_surfaces.remove(&sid);
+        self.fresh_popups.remove(&sid);
+        if self
+            .pending_popup_enter
+            .as_ref()
+            .is_some_and(|(pending_sid, _)| *pending_sid == sid)
+        {
+            self.pending_popup_enter = None;
+        }
         if let Some(popup) = self.popups_by_surface.remove(&sid) {
             self.xdg_surface_to_surface.remove(&popup.xdg_surface_id);
             self.xdg_popup_to_surface.remove(&popup.xdg_popup_id);
@@ -2711,6 +2774,178 @@ mod tests {
                 (parent_xdg_toplevel_id, XDG_TOPLEVEL_REQ_DESTROY),
                 (parent_xdg_surface_id, XDG_SURFACE_REQ_DESTROY),
             ]
+        );
+    }
+
+    #[test]
+    fn defers_pointer_enter_on_fresh_popup_until_motion_or_cancels_on_leave() {
+        let (mut proxy, _, _, _) = setup_proxy_with_toplevel(20);
+
+        let mut up_seat = Vec::new();
+        encode_global(&mut up_seat, 2, 10, "wl_seat", 7);
+        proxy.process_upstream(&up_seat, Vec::new()).unwrap();
+
+        let mut ds = Vec::new();
+        encode_bind(&mut ds, 2, 10, "wl_seat", 7, 50);
+        let mut p = Vec::new();
+        put_u32(&mut p, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        // Non-fresh toplevel surface 20 forwards pointer enter immediately.
+        let mut up_enter_toplevel = Vec::new();
+        p.clear();
+        put_u32(&mut p, 100);
+        put_u32(&mut p, 20);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_enter_toplevel, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, ev) = proxy.process_upstream(&up_enter_toplevel, Vec::new()).unwrap();
+        assert_eq!(
+            parse_all(&to_down)
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_ENTER)]
+        );
+        assert!(matches!(
+            ev.as_slice(),
+            [WlProxyEvent::PointerEnter { wl_surface_id: 20 }]
+        ));
+
+        // Fresh popup 21 defers pointer enter until motion/button/axis.
+        assert!(!proxy.create_popup(21, 20, 10, 10, 120, 160).is_empty());
+
+        let mut up_enter_21 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 101);
+        put_u32(&mut p, 21);
+        put_u32(&mut p, 5 << 8);
+        put_u32(&mut p, 5 << 8);
+        encode_wl_message(&mut up_enter_21, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, ev) = proxy.process_upstream(&up_enter_21, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        assert!(matches!(
+            ev.as_slice(),
+            [WlProxyEvent::PointerEnter { wl_surface_id: 21 }]
+        ));
+
+        // First motion flushes the deferred enter right before the motion event.
+        let mut up_motion = Vec::new();
+        p.clear();
+        put_u32(&mut p, 1000);
+        put_u32(&mut p, 10 << 8);
+        put_u32(&mut p, 12 << 8);
+        encode_wl_message(&mut up_motion, 52, WL_POINTER_EVT_MOTION, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_motion, Vec::new()).unwrap();
+        let down_msgs = parse_all(&to_down);
+        assert_eq!(
+            down_msgs
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_ENTER), (52, WL_POINTER_EVT_MOTION)]
+        );
+        assert_eq!(read_u32(&down_msgs[0].payload, 0).unwrap(), 101);
+        assert_eq!(read_u32(&down_msgs[0].payload, 4).unwrap(), 21);
+
+        // Subsequent enter on popup 21 is no longer fresh and forwards immediately.
+        let mut up_reenter_21 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 102);
+        put_u32(&mut p, 21);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_reenter_21, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_reenter_21, Vec::new()).unwrap();
+        assert_eq!(
+            parse_all(&to_down)
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_ENTER)]
+        );
+
+        // Fresh popup 22: enter is deferred, then leave cancels both enter and leave.
+        assert!(!proxy.create_popup(22, 20, 20, 20, 120, 160).is_empty());
+        let mut up_enter_22 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 103);
+        put_u32(&mut p, 22);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_enter_22, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, ev) = proxy.process_upstream(&up_enter_22, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        assert!(matches!(
+            ev.as_slice(),
+            [WlProxyEvent::PointerEnter { wl_surface_id: 22 }]
+        ));
+
+        let mut up_leave_22 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 104);
+        put_u32(&mut p, 22);
+        encode_wl_message(&mut up_leave_22, 52, WL_POINTER_EVT_LEAVE, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_leave_22, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+
+        // Re-entering 22 after leave cancellation forwards immediately (no longer fresh).
+        let (to_down, _, _, _) = proxy.process_upstream(&up_enter_22, Vec::new()).unwrap();
+        assert_eq!(
+            parse_all(&to_down)
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_ENTER)]
+        );
+
+        // Fresh popup 23: axis also flushes deferred enter; destroy cleans up pending enter on 24.
+        assert!(!proxy.create_popup(23, 20, 30, 30, 100, 100).is_empty());
+        let mut up_enter_23 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 105);
+        put_u32(&mut p, 23);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_enter_23, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_enter_23, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+
+        let mut up_axis = Vec::new();
+        p.clear();
+        put_u32(&mut p, 1001);
+        put_u32(&mut p, 0);
+        put_i32(&mut p, 10 << 8);
+        encode_wl_message(&mut up_axis, 52, WL_POINTER_EVT_AXIS, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_axis, Vec::new()).unwrap();
+        assert_eq!(
+            parse_all(&to_down)
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_ENTER), (52, WL_POINTER_EVT_AXIS)]
+        );
+
+        assert!(!proxy.create_popup(24, 20, 40, 40, 100, 100).is_empty());
+        let mut up_enter_24 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 106);
+        put_u32(&mut p, 24);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_enter_24, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down, _, _, _) = proxy.process_upstream(&up_enter_24, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+
+        assert!(!proxy.destroy_popup(24).is_empty());
+        let (to_down, _, _, _) = proxy.process_upstream(&up_motion, Vec::new()).unwrap();
+        assert_eq!(
+            parse_all(&to_down)
+                .iter()
+                .map(|m| (m.obj_id, m.opcode))
+                .collect::<Vec<_>>(),
+            vec![(52, WL_POINTER_EVT_MOTION)]
         );
     }
 }
