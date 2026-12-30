@@ -875,6 +875,7 @@ mod tests {
             session_mode: true,
             network: GuestNetworkConfig::None,
             wayland: false,
+            gpu: false,
         };
 
         let mut param_env = BTreeMap::new();

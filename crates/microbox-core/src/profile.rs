@@ -79,6 +79,7 @@ pub struct Profile {
     pub network: NetworkMode, // default: Internet
     pub allow_hosts: Vec<String>,
     pub wayland: bool, // default: false
+    pub gpu: bool,     // default: false
 }
 
 impl Profile {
@@ -97,6 +98,7 @@ impl Profile {
             network: NetworkMode::Internet,
             allow_hosts: Vec::new(),
             wayland: false,
+            gpu: false,
         }
     }
 }
@@ -662,7 +664,7 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "wayland" => {
+                | "wayland" | "gpu" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -735,6 +737,9 @@ mod kdl_parser {
                         "wayland" => {
                             profile.wayland = single_bool_arg(node, "wayland")?;
                         }
+                        "gpu" => {
+                            profile.gpu = single_bool_arg(node, "gpu")?;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -784,6 +789,7 @@ mod tests {
         assert_eq!(minimal.network, NetworkMode::Internet);
         assert!(minimal.allow_hosts.is_empty());
         assert!(!minimal.wayland);
+        assert!(!minimal.gpu);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -795,6 +801,7 @@ mod tests {
             network "allowlist"
             allow-hosts "api.anthropic.com" "*.github.com"
             wayland #true
+            gpu #true
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -821,6 +828,7 @@ mod tests {
             vec!["api.anthropic.com".to_string(), "*.github.com".to_string()]
         );
         assert!(full.wayland);
+        assert!(full.gpu);
         assert_eq!(
             full.mounts,
             vec![
@@ -869,6 +877,7 @@ mod tests {
             "home \"/tmp/h1\"\nhome \"/tmp/h2\"",
             "network \"none\"\nnetwork \"internet\"",
             "wayland #true\nwayland #false",
+            "gpu #true\ngpu #false",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -891,6 +900,11 @@ mod tests {
             "wayland",
             "wayland #true #false",
             "wayland #true { child 1; }",
+            "gpu \"true\"",
+            "gpu 1",
+            "gpu",
+            "gpu #true #false",
+            "gpu #true { child 1; }",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(

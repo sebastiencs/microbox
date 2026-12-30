@@ -73,6 +73,8 @@ pub struct GuestLaunchConfig {
     pub network: GuestNetworkConfig,
     #[serde(default)]
     pub wayland: bool,
+    #[serde(default)]
+    pub gpu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +105,8 @@ pub struct VmmLaunchSpec {
     pub wayland_socket: Option<PathBuf>,
     #[serde(default)]
     pub wl_proxy_binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub gpu_drm: bool,
 }
 
 #[cfg(test)]
@@ -143,6 +147,7 @@ mod tests {
             session_mode: false,
             network: GuestNetworkConfig::None,
             wayland: false,
+            gpu: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -176,6 +181,7 @@ mod tests {
             vsock_proxy_socket: None,
             wayland_socket: None,
             wl_proxy_binary_path: None,
+            gpu_drm: false,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -195,6 +201,17 @@ mod tests {
             serde_json::from_str(&wayland_vmm_json).expect("deserialize wayland VmmLaunchSpec");
         assert_eq!(wayland_vmm_decoded, wayland_vmm_spec);
 
+        let mut gpu_vmm_spec = wayland_vmm_spec.clone();
+        gpu_vmm_spec.guest_config.gpu = true;
+        gpu_vmm_spec.gpu_drm = true;
+        let gpu_vmm_json =
+            serde_json::to_string(&gpu_vmm_spec).expect("serialize gpu VmmLaunchSpec");
+        let gpu_vmm_decoded: VmmLaunchSpec =
+            serde_json::from_str(&gpu_vmm_json).expect("deserialize gpu VmmLaunchSpec");
+        assert_eq!(gpu_vmm_decoded, gpu_vmm_spec);
+        assert!(gpu_vmm_decoded.guest_config.gpu);
+        assert!(gpu_vmm_decoded.gpu_drm);
+
         let custom_guest = GuestLaunchConfig {
             rootfs_mode: RootfsMode::Custom(PathBuf::from("/var/lib/oci/alpine")),
             hostname: "custom".to_string(),
@@ -210,6 +227,7 @@ mod tests {
             session_mode: true,
             network: GuestNetworkConfig::None,
             wayland: false,
+            gpu: false,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -247,6 +265,7 @@ mod tests {
                 session_mode: true,
                 network: network.clone(),
                 wayland: false,
+                gpu: false,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -280,6 +299,7 @@ mod tests {
                     dns: GUEST_NET_GATEWAY,
                 },
                 wayland: false,
+                gpu: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -291,6 +311,7 @@ mod tests {
             vsock_proxy_socket: None,
             wayland_socket: None,
             wl_proxy_binary_path: None,
+            gpu_drm: false,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -321,6 +342,7 @@ mod tests {
                     vsock_port: VSOCK_PROXY_PORT,
                 },
                 wayland: false,
+                gpu: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -329,6 +351,7 @@ mod tests {
             vsock_proxy_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.proxy")),
             wayland_socket: None,
             wl_proxy_binary_path: None,
+            gpu_drm: false,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

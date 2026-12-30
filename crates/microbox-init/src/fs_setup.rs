@@ -442,6 +442,7 @@ mod tests {
             session_mode: false,
             network: GuestNetworkConfig::None,
             wayland: false,
+            gpu: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -492,6 +493,7 @@ mod tests {
                 vsock_port: 5001,
             },
             wayland: false,
+            gpu: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -541,6 +543,7 @@ mod tests {
             session_mode: true,
             network: GuestNetworkConfig::None,
             wayland: false,
+            gpu: false,
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

@@ -420,6 +420,7 @@ pub fn build_launch_spec(
         session_mode,
         network,
         wayland: profile.wayland,
+        gpu: false,
     };
 
     Ok(VmmLaunchSpec {
@@ -435,6 +436,7 @@ pub fn build_launch_spec(
         vsock_proxy_socket,
         wayland_socket,
         wl_proxy_binary_path,
+        gpu_drm: false,
     })
 }
 
@@ -625,6 +627,7 @@ mod tests {
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
             wayland: false,
+            gpu: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -750,6 +753,7 @@ mod tests {
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
             wayland: false,
+            gpu: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -862,6 +866,7 @@ mod tests {
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
             wayland: false,
+            gpu: false,
         };
         let spec = build_launch_spec(
             &profile,

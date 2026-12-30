@@ -304,6 +304,7 @@ mod tests {
                 session_mode: false,
                 network: GuestNetworkConfig::None,
                 wayland: false,
+                gpu: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -317,6 +318,7 @@ mod tests {
             vsock_proxy_socket: None,
             wayland_socket: None,
             wl_proxy_binary_path: None,
+            gpu_drm: false,
         }
     }
 
