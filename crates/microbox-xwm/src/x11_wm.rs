@@ -60,6 +60,9 @@ pub struct X11Atoms {
     pub multiple: Atom,
     pub save_targets: Atom,
     pub timestamp: Atom,
+    pub xsettings_settings: Atom,
+    pub resource_manager: Atom,
+    pub manager: Atom,
 }
 
 impl X11Atoms {
@@ -126,6 +129,13 @@ impl X11Atoms {
         let multiple = conn.intern_atom(false, b"MULTIPLE").map_err(map_send)?;
         let save_targets = conn.intern_atom(false, b"SAVE_TARGETS").map_err(map_send)?;
         let timestamp = conn.intern_atom(false, b"TIMESTAMP").map_err(map_send)?;
+        let xsettings_settings = conn
+            .intern_atom(false, b"_XSETTINGS_SETTINGS")
+            .map_err(map_send)?;
+        let resource_manager = conn
+            .intern_atom(false, b"RESOURCE_MANAGER")
+            .map_err(map_send)?;
+        let manager = conn.intern_atom(false, b"MANAGER").map_err(map_send)?;
 
         Ok(Self {
             wl_surface_serial: wl_surface_serial
@@ -278,6 +288,18 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("TIMESTAMP", e))?
                 .atom,
+            xsettings_settings: xsettings_settings
+                .reply()
+                .map_err(|e| map_reply("_XSETTINGS_SETTINGS", e))?
+                .atom,
+            resource_manager: resource_manager
+                .reply()
+                .map_err(|e| map_reply("RESOURCE_MANAGER", e))?
+                .atom,
+            manager: manager
+                .reply()
+                .map_err(|e| map_reply("MANAGER", e))?
+                .atom,
         })
     }
 }
@@ -375,6 +397,8 @@ pub struct X11Wm<C: Connection> {
     primary_sel: SelectionChannel,
     outgoing_incrs: HashMap<(Window, Atom), OutgoingIncr>,
     clipboard_actions: Vec<ClipboardIoAction>,
+    dpi_scale_120: u32,
+    xsettings_serial: u32,
 }
 
 impl<C: Connection> X11Wm<C> {
@@ -404,6 +428,13 @@ impl<C: Connection> X11Wm<C> {
             .reply()
             .map_err(|e| format!("X11 intern_atom({net_wm_cm_name}) reply failed: {e}"))?
             .atom;
+        let xsettings_sn_name = format!("_XSETTINGS_S{screen_num}");
+        let xsettings_sn_atom = conn
+            .intern_atom(false, xsettings_sn_name.as_bytes())
+            .map_err(|e| format!("X11 intern_atom send failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 intern_atom({xsettings_sn_name}) reply failed: {e}"))?
+            .atom;
 
         let root_mask = EventMask::SUBSTRUCTURE_REDIRECT
             | EventMask::SUBSTRUCTURE_NOTIFY
@@ -415,6 +446,26 @@ impl<C: Connection> X11Wm<C> {
         .map_err(|e| format!("X11 root change_window_attributes failed: {e}"))?
         .check()
         .map_err(|e| format!("failed to acquire X11 root SubstructureRedirect: {e}"))?;
+
+        if let (Ok(font_id), Ok(cursor_id)) = (conn.generate_id(), conn.generate_id()) {
+            let _ = conn.open_font(font_id, b"cursor");
+            let _ = conn.create_glyph_cursor(
+                cursor_id,
+                font_id,
+                font_id,
+                68,
+                69,
+                0,
+                0,
+                0,
+                0xFFFF,
+                0xFFFF,
+                0xFFFF,
+            );
+            let _ =
+                conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor_id));
+            let _ = conn.close_font(font_id);
+        }
 
         if let Ok(Some(_)) = conn.extension_information(composite::X11_EXTENSION_NAME) {
             composite::redirect_subwindows(&conn, root, composite::Redirect::MANUAL)
@@ -522,10 +573,24 @@ impl<C: Connection> X11Wm<C> {
         conn.set_selection_owner(wm_check_window, net_wm_cm_atom, x11rb::CURRENT_TIME)
             .map_err(|e| format!("X11 set_selection_owner({net_wm_cm_name}) failed: {e}"))?;
 
-        conn.flush()
-            .map_err(|e| format!("X11 flush failed during init: {e}"))?;
+        conn.set_selection_owner(wm_check_window, xsettings_sn_atom, x11rb::CURRENT_TIME)
+            .map_err(|e| format!("X11 set_selection_owner({xsettings_sn_name}) failed: {e}"))?;
 
-        Ok(Self {
+        let manager_event = ClientMessageEvent::new(
+            32,
+            root,
+            atoms.manager,
+            [
+                x11rb::CURRENT_TIME,
+                xsettings_sn_atom,
+                wm_check_window,
+                0,
+                0,
+            ],
+        );
+        let _ = conn.send_event(false, root, EventMask::STRUCTURE_NOTIFY, manager_event);
+
+        let wm = Self {
             conn,
             root,
             wm_check_window,
@@ -541,7 +606,55 @@ impl<C: Connection> X11Wm<C> {
             primary_sel: SelectionChannel::default(),
             outgoing_incrs: HashMap::new(),
             clipboard_actions: Vec::new(),
-        })
+            dpi_scale_120: 120,
+            xsettings_serial: 0,
+        };
+        wm.publish_dpi();
+        wm.conn
+            .flush()
+            .map_err(|e| format!("X11 flush failed during init: {e}"))?;
+
+        Ok(wm)
+    }
+
+    fn publish_dpi(&self) {
+        let blob = crate::xsettings::encode_xsettings(self.xsettings_serial, self.dpi_scale_120);
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            self.wm_check_window,
+            self.atoms.xsettings_settings,
+            self.atoms.xsettings_settings,
+            &blob,
+        );
+
+        let existing = match self.get_property_best_effort(
+            self.root,
+            self.atoms.resource_manager,
+            AtomEnum::STRING.into(),
+            16384,
+        ) {
+            Ok(Some(reply)) => String::from_utf8_lossy(&reply.value).into_owned(),
+            Ok(None) | Err(_) => String::new(),
+        };
+        let merged = crate::xsettings::format_xft_dpi_resource(&existing, self.dpi_scale_120);
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.resource_manager,
+            AtomEnum::STRING,
+            merged.as_bytes(),
+        );
+    }
+
+    pub fn set_dpi_scale(&mut self, scale_120: u32) {
+        let clamped = scale_120.max(60);
+        if clamped == self.dpi_scale_120 {
+            return;
+        }
+        self.dpi_scale_120 = clamped;
+        self.xsettings_serial = self.xsettings_serial.wrapping_add(1);
+        self.publish_dpi();
+        let _ = self.conn.flush();
     }
 
     pub fn atoms(&self) -> &X11Atoms {
@@ -2881,10 +2994,11 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 41 InternAtom (39 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
-        // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
-        // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 41);
+        // 45 InternAtom (42 X11Atoms + WM_S0 + _NET_WM_CM_S0 + _XSETTINGS_S0)
+        // + 2 ChangeWindowAttributes(root: EventMask, Cursor) + CreateWindow(check)
+        // + 7 ChangeProperty (5 EWMH/WM_NAME + _XSETTINGS_SETTINGS + RESOURCE_MANAGER)
+        // + SetSelectionOwner(WM_S0, _NET_WM_CM_S0, _XSETTINGS_S0)
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 45);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -2921,7 +3035,7 @@ mod tests {
             .position(|r| r.opcode == 1)
             .expect("CreateWindow should be sent");
         let prop_reqs: Vec<_> = reqs.iter().filter(|r| r.opcode == 18).collect();
-        assert_eq!(prop_reqs.len(), 5); // ChangeProperty
+        assert_eq!(prop_reqs.len(), 7); // ChangeProperty
         assert!(
             prop_reqs
                 .iter()
@@ -6123,5 +6237,158 @@ mod tests {
             .into(),
         );
         assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+    }
+
+    #[test]
+    fn init_publishes_xsettings_cursor_and_updates_dpi_on_scale_change() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).expect("X11Wm::init should succeed");
+        let atoms = *wm.atoms();
+        let xsettings_s0 = wm
+            .conn()
+            .atom("_XSETTINGS_S0")
+            .expect("_XSETTINGS_S0 should be interned during init");
+        let init_reqs = wm.conn().take_requests();
+
+        // Default root cursor: OpenFont("cursor"), CreateGlyphCursor(68, 69),
+        // ChangeWindowAttributes(root, cursor), CloseFont.
+        let open_font = init_reqs
+            .iter()
+            .find(|r| r.opcode == 45)
+            .expect("OpenFont should be sent");
+        let font_id = u32::from_ne_bytes(open_font.bytes[4..8].try_into().unwrap());
+        let font_name_len = u16::from_ne_bytes([open_font.bytes[8], open_font.bytes[9]]) as usize;
+        assert_eq!(&open_font.bytes[12..12 + font_name_len], b"cursor");
+
+        let create_cursor = init_reqs
+            .iter()
+            .find(|r| r.opcode == 94)
+            .expect("CreateGlyphCursor should be sent");
+        let cursor_id = u32::from_ne_bytes(create_cursor.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            u32::from_ne_bytes(create_cursor.bytes[8..12].try_into().unwrap()),
+            font_id
+        );
+        assert_eq!(
+            u16::from_ne_bytes(create_cursor.bytes[16..18].try_into().unwrap()),
+            68
+        );
+        assert_eq!(
+            u16::from_ne_bytes(create_cursor.bytes[18..20].try_into().unwrap()),
+            69
+        );
+
+        let root_cursor_cwa = init_reqs
+            .iter()
+            .filter(|r| r.opcode == 2)
+            .nth(1)
+            .expect("second root ChangeWindowAttributes should set cursor");
+        assert_eq!(
+            u32::from_ne_bytes(root_cursor_cwa.bytes[4..8].try_into().unwrap()),
+            0x100
+        );
+        assert_eq!(
+            u32::from_ne_bytes(root_cursor_cwa.bytes[8..12].try_into().unwrap()),
+            1 << 14 // CWCursor
+        );
+        assert_eq!(
+            u32::from_ne_bytes(root_cursor_cwa.bytes[12..16].try_into().unwrap()),
+            cursor_id
+        );
+        assert!(init_reqs.iter().any(|r| {
+            r.opcode == 46 && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == font_id
+        }));
+
+        // _XSETTINGS_S0 selection owner and MANAGER ClientMessage on root.
+        assert!(init_reqs.iter().any(|r| {
+            r.opcode == 22
+                && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == wm.wm_check_window
+                && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == xsettings_s0
+        }));
+        let manager_send = init_reqs
+            .iter()
+            .find(|r| r.opcode == 25)
+            .expect("MANAGER SendEvent should be sent");
+        assert_eq!(
+            u32::from_ne_bytes(manager_send.bytes[4..8].try_into().unwrap()),
+            0x100
+        );
+        assert_eq!(
+            u32::from_ne_bytes(manager_send.bytes[8..12].try_into().unwrap()),
+            u32::from(EventMask::STRUCTURE_NOTIFY)
+        );
+        let ev_bytes = &manager_send.bytes[12..44];
+        assert_eq!(ev_bytes[0], 33); // ClientMessage
+        assert_eq!(
+            u32::from_ne_bytes(ev_bytes[8..12].try_into().unwrap()),
+            atoms.manager
+        );
+        assert_eq!(
+            u32::from_ne_bytes(ev_bytes[16..20].try_into().unwrap()),
+            xsettings_s0
+        );
+        assert_eq!(
+            u32::from_ne_bytes(ev_bytes[20..24].try_into().unwrap()),
+            wm.wm_check_window
+        );
+
+        // Initial _XSETTINGS_SETTINGS and RESOURCE_MANAGER properties at 1x (scale_120 = 120).
+        let extract_prop_data = |reqs: &[RecordedRequest], win: Window, prop: Atom| -> Vec<u8> {
+            let req = reqs
+                .iter()
+                .find(|r| {
+                    r.opcode == 18
+                        && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == win
+                        && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == prop
+                })
+                .expect("ChangeProperty request should be present");
+            let data_len = u32::from_ne_bytes(req.bytes[20..24].try_into().unwrap()) as usize;
+            req.bytes[24..24 + data_len].to_vec()
+        };
+        assert_eq!(
+            extract_prop_data(&init_reqs, wm.wm_check_window, atoms.xsettings_settings),
+            crate::xsettings::encode_xsettings(0, 120)
+        );
+        assert_eq!(
+            extract_prop_data(&init_reqs, 0x100, atoms.resource_manager),
+            b"Xft.dpi:\t96\n"
+        );
+
+        // No-op when scale is unchanged.
+        let flushes_before_noop = wm.conn().flushes();
+        wm.set_dpi_scale(120);
+        assert!(wm.conn().take_requests().is_empty());
+        assert_eq!(wm.conn().flushes(), flushes_before_noop);
+
+        // Scale change merges existing RESOURCE_MANAGER and bumps XSETTINGS serial.
+        wm.conn().set_prop_bytes(
+            0x100,
+            atoms.resource_manager,
+            u32::from(AtomEnum::STRING),
+            b"*antialias:\t1\nXft.dpi:\t96\n",
+        );
+        wm.set_dpi_scale(180);
+        let update_reqs = wm.conn().take_requests();
+        assert_eq!(wm.conn().flushes(), flushes_before_noop + 1);
+        assert_eq!(
+            extract_prop_data(&update_reqs, wm.wm_check_window, atoms.xsettings_settings),
+            crate::xsettings::encode_xsettings(1, 180)
+        );
+        assert_eq!(
+            extract_prop_data(&update_reqs, 0x100, atoms.resource_manager),
+            b"*antialias:\t1\nXft.dpi:\t144\n"
+        );
+
+        // Clamps scales below 60 to 60 and bumps serial again.
+        wm.set_dpi_scale(30);
+        let clamped_reqs = wm.conn().take_requests();
+        assert_eq!(
+            extract_prop_data(&clamped_reqs, wm.wm_check_window, atoms.xsettings_settings),
+            crate::xsettings::encode_xsettings(2, 60)
+        );
+        assert_eq!(
+            extract_prop_data(&clamped_reqs, 0x100, atoms.resource_manager),
+            b"*antialias:\t1\nXft.dpi:\t48\n"
+        );
     }
 }
