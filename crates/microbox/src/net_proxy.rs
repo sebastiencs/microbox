@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::supervisor::{SupervisorError, io_err};
 
@@ -56,6 +56,8 @@ pub fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
             if let Some(prefix) = host_lower.strip_suffix(suffix)
                 && prefix.len() > 1
                 && prefix.ends_with('.')
+                && !prefix.starts_with('.')
+                && !prefix.contains("..")
             {
                 return true;
             }
@@ -159,6 +161,7 @@ fn send_http_error(stream: &mut UnixStream, status: u16, reason: &str) {
 }
 
 fn read_http_headers(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut chunk = [0u8; 4096];
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -170,8 +173,29 @@ fn read_http_headers(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<u
                 "header_too_large",
             ));
         }
+        let to_read = chunk
+            .len()
+            .min((MAX_HEADER_BYTES + 4).saturating_sub(buf.len()));
+        if to_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header_too_large",
+            ));
+        }
 
-        let n = stream.read(&mut chunk)?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "header_timeout"));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "header_timeout"));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+
+        let n = match stream.read(&mut chunk[..to_read]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             if buf.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty_eof"));
@@ -181,8 +205,7 @@ fn read_http_headers(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<u
                 "incomplete_headers",
             ));
         }
-        let max_append = (MAX_HEADER_BYTES + 4).saturating_sub(buf.len());
-        buf.extend_from_slice(&chunk[..n.min(max_append)]);
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -298,6 +321,9 @@ fn split_http_url(target: &str) -> Option<(&str, &str, u16, String)> {
         }
         None => (rest, "/".to_string()),
     };
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let (host, port) = parse_http_authority(authority)?;
     Some((authority, host, port, path))
 }
@@ -345,7 +371,6 @@ fn rewrite_plain_http_headers<'a>(
     header_lines: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
-    let mut has_host = false;
 
     for line in header_lines {
         let (name, _) = line.split_once(':')?;
@@ -353,25 +378,20 @@ fn rewrite_plain_http_headers<'a>(
         if trimmed.is_empty() {
             return None;
         }
-        if trimmed.eq_ignore_ascii_case("proxy-connection")
+        if trimmed.eq_ignore_ascii_case("host")
+            || trimmed.eq_ignore_ascii_case("proxy-connection")
             || trimmed.eq_ignore_ascii_case("proxy-authorization")
             || trimmed.eq_ignore_ascii_case("connection")
         {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
         out.push_str(line);
         out.push_str("\r\n");
     }
 
-    if !has_host {
-        out.push_str("Host: ");
-        out.push_str(authority);
-        out.push_str("\r\n");
-    }
-    out.push_str("Connection: close\r\n\r\n");
+    out.push_str("Host: ");
+    out.push_str(authority);
+    out.push_str("\r\nConnection: close\r\n\r\n");
     Some(out)
 }
 
@@ -633,6 +653,9 @@ mod tests {
         assert!(!host_matches_allowlist("github.com", &patterns));
         assert!(!host_matches_allowlist("evilgithub.com", &patterns));
         assert!(!host_matches_allowlist(".github.com", &patterns));
+        assert!(!host_matches_allowlist("..github.com", &patterns));
+        assert!(!host_matches_allowlist(".a.github.com", &patterns));
+        assert!(!host_matches_allowlist("a..github.com", &patterns));
     }
 
     #[test]
@@ -788,5 +811,68 @@ mod tests {
                  \r\n"
             )
         );
+    }
+
+    #[test]
+    fn rewrite_plain_http_headers_strips_mismatched_and_duplicate_host() {
+        let rewritten = rewrite_plain_http_headers(
+            "GET",
+            "/v1/models",
+            "api.anthropic.com",
+            [
+                "Host: evil.example",
+                "host: another-evil.example",
+                "X-Test: 1",
+                "Proxy-Connection: keep-alive",
+                "Connection: keep-alive",
+            ]
+            .into_iter(),
+        )
+        .expect("rewrite headers");
+
+        assert_eq!(
+            rewritten,
+            "GET /v1/models HTTP/1.1\r\n\
+             X-Test: 1\r\n\
+             Host: api.anthropic.com\r\n\
+             Connection: close\r\n\
+             \r\n"
+        );
+    }
+
+    #[test]
+    fn split_http_url_rejects_control_chars_in_path() {
+        assert!(split_http_url("http://allowed.example/ok?a=1").is_some());
+        assert!(split_http_url("http://allowed.example/bad\tpath").is_none());
+        assert!(split_http_url("http://allowed.example/bad\rpath").is_none());
+        assert!(split_http_url("http://allowed.example/bad\npath").is_none());
+        assert!(split_http_url("http://allowed.example/bad\x7fpath").is_none());
+    }
+
+    #[test]
+    fn read_http_headers_preserves_bytes_across_reads_and_rejects_oversized() {
+        let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+        let writer = thread::spawn(move || {
+            let padding = "a".repeat(5000);
+            let req = format!("GET / HTTP/1.1\r\nX-Pad: {padding}\r\n\r\nbody");
+            client.write_all(req.as_bytes()).expect("write request");
+        });
+
+        let mut buf = Vec::new();
+        let header_end = read_http_headers(&mut server, &mut buf).expect("read headers");
+        writer.join().expect("join writer");
+        assert_eq!(&buf[header_end + 4..], b"body");
+
+        let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+        let writer = thread::spawn(move || {
+            let mut oversized = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+            oversized.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES + 16));
+            let _ = client.write_all(&oversized);
+        });
+        let mut buf = Vec::new();
+        let err = read_http_headers(&mut server, &mut buf).expect_err("reject oversized");
+        writer.join().expect("join writer");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "header_too_large");
     }
 }

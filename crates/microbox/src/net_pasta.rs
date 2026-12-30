@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -39,11 +40,14 @@ pub struct PastaNetGuard {
 impl Drop for PastaNetGuard {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            if let Ok(pid) = libc::pid_t::try_from(self.child.id())
-                && pid > 0
-            {
+            let pid = libc::pid_t::try_from(self.child.id())
+                .ok()
+                .filter(|&pid| pid > 0);
+            if let Some(pid) = pid {
                 unsafe {
-                    libc::kill(pid, libc::SIGTERM);
+                    if libc::kill(-pid, libc::SIGTERM) != 0 {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
                 }
             }
 
@@ -64,6 +68,11 @@ impl Drop for PastaNetGuard {
             }
 
             if !exited {
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
@@ -125,6 +134,7 @@ pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, Super
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| io_err("spawn pasta network namespace", e))?;
 

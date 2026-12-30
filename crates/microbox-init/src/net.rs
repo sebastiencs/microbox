@@ -3,12 +3,14 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use microbox_core::GuestNetworkConfig;
 
 const RELAY_BUF_SIZE: usize = 32 * 1024;
+const MAX_CONCURRENT_RELAY_CONNS: usize = 64;
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -240,13 +242,47 @@ fn write_all_raw_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+struct RelayConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl RelayConnGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_RELAY_CONNS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for RelayConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn relay_tcp_to_vsock(tcp: TcpStream, vsock_port: u32) -> io::Result<()> {
     let vsock = Arc::new(connect_vsock(libc::VMADDR_CID_HOST, vsock_port)?);
     let mut tcp_reader = tcp.try_clone()?;
     let mut tcp_writer = tcp;
 
     let vsock_tx = Arc::clone(&vsock);
-    let tcp_to_vsock = thread::spawn(move || {
+    let tcp_to_vsock = thread::Builder::new().spawn(move || {
         let mut buf = [0u8; RELAY_BUF_SIZE];
         loop {
             match tcp_reader.read(&mut buf) {
@@ -263,7 +299,7 @@ fn relay_tcp_to_vsock(tcp: TcpStream, vsock_port: u32) -> io::Result<()> {
         unsafe {
             let _ = libc::shutdown(vsock_tx.as_raw_fd(), libc::SHUT_WR);
         }
-    });
+    })?;
 
     let mut buf = [0u8; RELAY_BUF_SIZE];
     loop {
@@ -286,26 +322,36 @@ fn relay_tcp_to_vsock(tcp: TcpStream, vsock_port: u32) -> io::Result<()> {
 fn start_allowlist_relay(listen_port: u16, vsock_port: u32) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", listen_port))
         .map_err(|e| format!("bind allowlist relay 127.0.0.1:{listen_port}: {e}"))?;
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let tcp = match stream {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("microbox-init: allowlist relay accept: {err}");
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        thread::sleep(Duration::from_millis(50));
+    thread::Builder::new()
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let tcp = match stream {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("microbox-init: allowlist relay accept: {err}");
+                        if err.kind() != io::ErrorKind::Interrupted {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        continue;
                     }
+                };
+                let Some(guard) = RelayConnGuard::try_acquire(&active_conns) else {
+                    drop(tcp);
                     continue;
+                };
+                if let Err(err) = thread::Builder::new().spawn(move || {
+                    let _guard = guard;
+                    if let Err(err) = relay_tcp_to_vsock(tcp, vsock_port) {
+                        eprintln!("microbox-init: allowlist relay: {err}");
+                    }
+                }) {
+                    eprintln!("microbox-init: allowlist relay spawn: {err}");
                 }
-            };
-            thread::spawn(move || {
-                if let Err(err) = relay_tcp_to_vsock(tcp, vsock_port) {
-                    eprintln!("microbox-init: allowlist relay: {err}");
-                }
-            });
-        }
-    });
+            }
+        })
+        .map_err(|e| format!("spawn allowlist relay listener: {e}"))?;
 
     Ok(())
 }
@@ -336,5 +382,28 @@ mod tests {
             }),
             "# Offline / proxy-only\n"
         );
+    }
+
+    #[test]
+    fn relay_conn_guard_bounds_concurrency_to_max() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::with_capacity(MAX_CONCURRENT_RELAY_CONNS);
+        for _ in 0..MAX_CONCURRENT_RELAY_CONNS {
+            guards.push(RelayConnGuard::try_acquire(&active).expect("acquire slot"));
+        }
+        assert_eq!(active.load(Ordering::Acquire), MAX_CONCURRENT_RELAY_CONNS);
+        assert!(RelayConnGuard::try_acquire(&active).is_none());
+
+        guards.pop();
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            MAX_CONCURRENT_RELAY_CONNS - 1
+        );
+        let replacement = RelayConnGuard::try_acquire(&active).expect("re-acquire after drop");
+        assert_eq!(active.load(Ordering::Acquire), MAX_CONCURRENT_RELAY_CONNS);
+
+        drop(replacement);
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }
