@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use microbox_core::{
-    GUEST_GRANTS_DIR, PortalRequest, PortalResponse, read_json_frame, write_json_frame,
+    GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, read_json_frame,
+    write_json_frame,
 };
 
 use crate::supervisor::{SupervisorError, io_err};
@@ -21,6 +22,8 @@ const MAX_CONCURRENT_PORTAL_CONNS: usize = 32;
 pub const MAX_CONCURRENT_OAUTH_RELAYS: usize = 4;
 const OAUTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OAUTH_RELAY_TIMEOUT: Duration = Duration::from_secs(120);
+const OAUTH_GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_FALLBACK_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nMicrobox OAuth callback received. You may close this tab.\n";
 
 /// Configuration for the host-side desktop portal bridge.
 #[derive(Debug, Clone)]
@@ -295,27 +298,65 @@ impl Drop for ActiveCountGuard {
     }
 }
 
-/// Binds a one-shot time-bounded localhost HTTP listener on `127.0.0.1:<port>` for OAuth callbacks.
-#[cfg(test)]
-pub fn spawn_one_shot_oauth_relay(
-    port: u16,
-    stop: Arc<AtomicBool>,
-    active_relays: Arc<AtomicUsize>,
-) -> Result<SocketAddr, SupervisorError> {
-    spawn_one_shot_oauth_relay_with_cancel(
-        port,
-        stop,
-        Arc::new(AtomicBool::new(false)),
-        active_relays,
-    )
+fn read_bounded_http_request(stream: &mut TcpStream, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut target_len: Option<usize> = None;
+
+    while buf.len() < max_bytes {
+        let to_read = (max_bytes - buf.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if target_len.is_none()
+                    && let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let header_end = idx + 4;
+                    let headers = String::from_utf8_lossy(&buf[..idx]);
+                    let mut content_len: Option<usize> = None;
+                    for line in headers.split("\r\n") {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = val.trim().parse::<usize>().ok();
+                            break;
+                        }
+                    }
+                    let desired = content_len
+                        .map_or(header_end, |cl| header_end.saturating_add(cl))
+                        .min(max_bytes);
+                    target_len = Some(desired);
+                }
+                if let Some(target) = target_len
+                    && buf.len() >= target
+                {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if buf.is_empty() {
+                    return Err(err);
+                }
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(buf)
 }
 
-fn spawn_one_shot_oauth_relay_with_cancel(
+fn bind_oauth_listener(
     port: u16,
-    stop: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    active_relays: Arc<AtomicUsize>,
-) -> Result<SocketAddr, SupervisorError> {
+    active_relays: &Arc<AtomicUsize>,
+) -> Result<(TcpListener, ActiveCountGuard), SupervisorError> {
     #[cfg(not(test))]
     if port < 1024 {
         return Err(SupervisorError::Protocol(format!(
@@ -329,7 +370,7 @@ fn spawn_one_shot_oauth_relay_with_cancel(
         )));
     }
 
-    let relay_guard = ActiveCountGuard::try_acquire(&active_relays, MAX_CONCURRENT_OAUTH_RELAYS)
+    let relay_guard = ActiveCountGuard::try_acquire(active_relays, MAX_CONCURRENT_OAUTH_RELAYS)
         .ok_or_else(|| {
             SupervisorError::Protocol(format!(
                 "maximum concurrent OAuth callback relays ({MAX_CONCURRENT_OAUTH_RELAYS}) reached"
@@ -338,51 +379,73 @@ fn spawn_one_shot_oauth_relay_with_cancel(
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| io_err(format!("bind OAuth relay 127.0.0.1:{port}"), e))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| io_err("query OAuth relay local address", e))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| io_err("set OAuth relay nonblocking", e))?;
 
-    thread::Builder::new()
-        .name("microbox-oauth-relay".to_string())
-        .spawn(move || {
-            let _guard = relay_guard;
-            let deadline = Instant::now() + OAUTH_RELAY_TIMEOUT;
-            loop {
-                if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                if remaining.is_zero() {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let mut req_buf = [0u8; 4096];
-                        let _ = stream.read(&mut req_buf);
-                        let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nMicrobox OAuth callback received. You may close this tab.\n";
-                        let _ = stream.write_all(response);
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(Shutdown::Both);
-                        break;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(remaining.min(OAUTH_POLL_INTERVAL));
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .map_err(|e| io_err("spawn OAuth relay thread", e))?;
+    Ok((listener, relay_guard))
+}
 
-    Ok(local_addr)
+fn relay_oauth_callback(stream: &mut UnixStream, listener: TcpListener, stop: &Arc<AtomicBool>) {
+    let deadline = Instant::now() + OAUTH_RELAY_TIMEOUT;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match listener.accept() {
+            Ok((mut browser_stream, _)) => {
+                let _ = browser_stream.set_nonblocking(false);
+                let _ = browser_stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = browser_stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let request = match read_bounded_http_request(
+                    &mut browser_stream,
+                    MAX_OAUTH_HTTP_BYTES,
+                ) {
+                    Ok(req) if !req.is_empty() => req,
+                    _ => {
+                        let _ = browser_stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                };
+
+                let _ = stream.set_write_timeout(Some(OAUTH_GUEST_REPLY_TIMEOUT));
+                let _ = stream.set_read_timeout(Some(OAUTH_GUEST_REPLY_TIMEOUT));
+
+                let guest_response =
+                    if write_json_frame(stream, &PortalResponse::OAuthCallback { request }).is_ok() {
+                        match read_json_frame::<_, PortalRequest>(stream) {
+                            Ok(Some(PortalRequest::OAuthResponse { response }))
+                                if !response.is_empty()
+                                    && response.len() <= MAX_OAUTH_HTTP_BYTES =>
+                            {
+                                Some(response)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                let reply_bytes = guest_response
+                    .as_deref()
+                    .unwrap_or(OAUTH_FALLBACK_HTTP_RESPONSE);
+                let _ = browser_stream.write_all(reply_bytes);
+                let _ = browser_stream.flush();
+                let _ = browser_stream.shutdown(Shutdown::Both);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(remaining.min(OAUTH_POLL_INTERVAL));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -496,27 +559,14 @@ fn handle_portal_request(
     req: PortalRequest,
     cfg: &PortalBridgeConfig,
     bins: &PortalBinaries,
-    stop: &Arc<AtomicBool>,
-    active_relays: &Arc<AtomicUsize>,
 ) -> PortalResponse {
     match req {
-        PortalRequest::OpenUri { uri, oauth_port } => {
+        PortalRequest::OpenUri { uri, oauth_port: _ } => {
             if !cfg.open_uri {
                 return err_resp("open-uri bridge is disabled");
             }
             if let Err(msg) = validate_open_uri(&uri) {
                 return err_resp(msg);
-            }
-            let relay_cancel = Arc::new(AtomicBool::new(false));
-            if let Some(port) = oauth_port
-                && let Err(err) = spawn_one_shot_oauth_relay_with_cancel(
-                    port,
-                    Arc::clone(stop),
-                    Arc::clone(&relay_cancel),
-                    Arc::clone(active_relays),
-                )
-            {
-                return err_resp(err.to_string());
             }
             match Command::new(&bins.xdg_open)
                 .arg(&uri)
@@ -533,10 +583,7 @@ fn handle_portal_request(
                         });
                     PortalResponse::Ok
                 }
-                Err(err) => {
-                    relay_cancel.store(true, Ordering::Relaxed);
-                    err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display()))
-                }
+                Err(err) => err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display())),
             }
         }
         PortalRequest::Notify {
@@ -712,8 +759,70 @@ fn handle_portal_connection(
 ) {
     loop {
         match read_json_frame::<_, PortalRequest>(&mut stream) {
+            Ok(Some(PortalRequest::OpenUri {
+                uri,
+                oauth_port: Some(port),
+            })) => {
+                if !cfg.open_uri {
+                    if write_json_frame(&mut stream, &err_resp("open-uri bridge is disabled"))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if let Err(msg) = validate_open_uri(&uri) {
+                    if write_json_frame(&mut stream, &err_resp(msg)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let (listener, relay_guard) = match bind_oauth_listener(port, active_relays) {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        if write_json_frame(&mut stream, &err_resp(err.to_string())).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                match Command::new(&bins.xdg_open)
+                    .arg(&uri)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        let _ = thread::Builder::new()
+                            .name("microbox-xdg-open-reap".to_string())
+                            .spawn(move || {
+                                let _ = child.wait();
+                            });
+                    }
+                    Err(err) => {
+                        drop(listener);
+                        drop(relay_guard);
+                        if write_json_frame(
+                            &mut stream,
+                            &err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display())),
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if write_json_frame(&mut stream, &PortalResponse::Ok).is_err() {
+                    break;
+                }
+                relay_oauth_callback(&mut stream, listener, stop);
+                drop(relay_guard);
+                break;
+            }
             Ok(Some(req)) => {
-                let resp = handle_portal_request(req, cfg, bins, stop, active_relays);
+                let resp = handle_portal_request(req, cfg, bins);
                 if write_json_frame(&mut stream, &resp).is_err() {
                     break;
                 }
@@ -817,7 +926,6 @@ fn start_portal_bridge_with_bins(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpStream;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::AtomicI32;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1171,40 +1279,147 @@ mod tests {
     }
 
     #[test]
-    fn oauth_relay_enforces_port_and_concurrency_limits_and_responds_once() {
+    fn oauth_relay_forwards_http_request_and_guest_response_end_to_end() {
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
+        let (mut host_stream, mut guest_stream) = UnixStream::pair().expect("UnixStream pair");
 
-        assert!(spawn_one_shot_oauth_relay(80, Arc::clone(&stop), Arc::clone(&active)).is_err());
+        let (listener, relay_guard) =
+            bind_oauth_listener(0, &active).expect("bind OAuth listener");
+        let addr = listener.local_addr().expect("listener local_addr");
+        assert_eq!(active.load(Ordering::Acquire), 1);
 
-        let mut addrs = Vec::new();
+        let relay_stop = Arc::clone(&stop);
+        let relay_thread = thread::spawn(move || {
+            let _guard = relay_guard;
+            relay_oauth_callback(&mut host_stream, listener, &relay_stop);
+        });
+
+        let expected_request =
+            b"GET /cb?code=secret123&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let expected_response = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<h1>Authenticated!</h1>";
+
+        let guest_thread = thread::spawn(move || {
+            guest_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let frame = read_json_frame::<_, PortalResponse>(&mut guest_stream)
+                .expect("read OAuthCallback")
+                .expect("expected OAuthCallback frame");
+            match frame {
+                PortalResponse::OAuthCallback { request } => {
+                    assert_eq!(request, expected_request);
+                }
+                other => panic!("expected OAuthCallback, got {other:?}"),
+            }
+            write_json_frame(
+                &mut guest_stream,
+                &PortalRequest::OAuthResponse {
+                    response: expected_response.to_vec(),
+                },
+            )
+            .expect("write OAuthResponse");
+        });
+
+        let mut browser = TcpStream::connect(addr).expect("connect browser to relay");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        browser.write_all(expected_request).unwrap();
+        browser.flush().unwrap();
+
+        let mut actual_response = Vec::new();
+        browser.read_to_end(&mut actual_response).unwrap();
+        assert_eq!(actual_response, expected_response);
+
+        guest_thread.join().expect("join guest thread");
+        relay_thread.join().expect("join relay thread");
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn oauth_relay_falls_back_to_static_200_when_guest_disconnects() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (mut host_stream, guest_stream) = UnixStream::pair().expect("UnixStream pair");
+
+        let (listener, relay_guard) =
+            bind_oauth_listener(0, &active).expect("bind OAuth listener");
+        let addr = listener.local_addr().expect("listener local_addr");
+
+        let relay_stop = Arc::clone(&stop);
+        let relay_thread = thread::spawn(move || {
+            let _guard = relay_guard;
+            relay_oauth_callback(&mut host_stream, listener, &relay_stop);
+        });
+
+        // Simulate guest closing the vsock connection without replying.
+        drop(guest_stream);
+
+        let mut browser = TcpStream::connect(addr).expect("connect browser to relay");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        browser
+            .write_all(b"GET /cb?code=xyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+
+        let mut resp = Vec::new();
+        browser.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, OAUTH_FALLBACK_HTTP_RESPONSE);
+
+        relay_thread.join().expect("join relay thread");
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn oauth_relay_enforces_port_and_concurrency_limits() {
+        let active = Arc::new(AtomicUsize::new(0));
+
+        assert!(bind_oauth_listener(80, &active).is_err());
+
+        let mut guards = Vec::new();
         for _ in 0..MAX_CONCURRENT_OAUTH_RELAYS {
-            let addr = spawn_one_shot_oauth_relay(0, Arc::clone(&stop), Arc::clone(&active))
-                .expect("spawn relay within limit");
-            addrs.push(addr);
+            guards.push(bind_oauth_listener(0, &active).expect("bind within limit"));
         }
         assert_eq!(active.load(Ordering::Acquire), MAX_CONCURRENT_OAUTH_RELAYS);
-        assert!(spawn_one_shot_oauth_relay(0, Arc::clone(&stop), Arc::clone(&active)).is_err());
+        assert!(bind_oauth_listener(0, &active).is_err());
 
-        // Complete one callback request and verify 200 OK response + exit.
-        let mut conn = TcpStream::connect(addrs[0]).expect("connect to oauth relay");
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        conn.write_all(b"GET /cb?code=xyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut resp = String::new();
-        conn.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(resp.contains("Microbox OAuth callback received."));
-
-        // Stop remaining relays and verify active count drains to 0.
-        stop.store(true, Ordering::Release);
-        for _ in 0..30 {
-            if active.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
+        drop(guards);
         assert_eq!(active.load(Ordering::Acquire), 0);
+
+        let (mut client, server) = UnixStream::pair().expect("UnixStream pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = PortalBridgeConfig {
+            profile: "oauth-test".to_string(),
+            open_uri: true,
+            notifications: false,
+            file_chooser: false,
+            grants_dir: None,
+        };
+        let bins = PortalBinaries::default();
+        let server_stop = Arc::clone(&stop);
+        let server_active = Arc::clone(&active);
+        let server_thread = thread::spawn(move || {
+            handle_portal_connection(server, &cfg, &bins, &server_stop, &server_active);
+        });
+
+        let resp = roundtrip_portal(
+            &mut client,
+            &PortalRequest::OpenUri {
+                uri: "https://example.com/auth".to_string(),
+                oauth_port: Some(80),
+            },
+        );
+        assert!(
+            matches!(resp, PortalResponse::Error { .. }),
+            "expected Error for privileged oauth_port 80, got {resp:?}"
+        );
+        drop(client);
+        server_thread.join().expect("join portal connection thread");
     }
 
     #[test]

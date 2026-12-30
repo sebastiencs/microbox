@@ -5,6 +5,7 @@ mod portal_bridge;
 mod session_client;
 mod session_daemon;
 mod supervisor;
+mod theme;
 mod wayland_ctx;
 
 use std::collections::BTreeMap;
@@ -524,6 +525,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let machine_id = ensure_machine_id(&state_dir)?;
     let host_etc = probe_host_etc();
     let host_tz = probe_host_timezone_link();
+    let host_theme = profile.wayland.then(theme::probe_host_theme);
 
     let vsock_path = profile_vsock_path(&runtime_dir, &profile.name)?;
     let log_path = profile_log_path(&runtime_dir, &profile.name)?;
@@ -574,6 +576,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         audio_socket,
         portal_socket,
         grants_dir,
+        host_theme,
     )?;
 
     spawn_detached_supervisor(

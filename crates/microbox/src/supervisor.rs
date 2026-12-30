@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use microbox_core::{
     GUEST_GRANTS_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
     GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
-    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
-    VmmLaunchSpec, VmmNetConfig,
+    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, ThemeSnapshot, VSOCK_PROXY_PORT,
+    VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -253,6 +253,7 @@ pub fn build_launch_spec(
     audio_socket: Option<PathBuf>,
     portal_socket: Option<PathBuf>,
     grants_dir: Option<PathBuf>,
+    host_theme: Option<ThemeSnapshot>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -470,7 +471,7 @@ pub fn build_launch_spec(
         open_uri: profile.open_uri,
         notifications: profile.notifications,
         file_chooser: profile.file_chooser,
-        theme: None,
+        theme: if profile.wayland { host_theme } else { None },
     };
 
     Ok(VmmLaunchSpec {
@@ -715,6 +716,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -851,6 +853,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -919,6 +922,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -962,6 +966,7 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
             None,
             None,
             None,
@@ -1029,6 +1034,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1044,6 +1050,7 @@ mod tests {
             Some(tmp.path().join("a.vsock")),
             None,
             Some(tmp.path().join("a.passt")),
+            None,
             None,
             None,
             None,
@@ -1093,6 +1100,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1109,6 +1117,7 @@ mod tests {
             None,
             None,
             Some(tmp.path().join("b.proxy")),
+            None,
             None,
             None,
             None,
@@ -1162,6 +1171,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1184,6 +1194,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1202,6 +1213,7 @@ mod tests {
             None,
             Some(wl_sock.clone()),
             Some(wl_proxy.clone()),
+            None,
             None,
             None,
             None,
@@ -1238,6 +1250,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
@@ -1267,6 +1280,7 @@ mod tests {
             None,
             Some(wl_sock),
             Some(wl_proxy),
+            None,
             None,
             None,
             None,
@@ -1325,6 +1339,7 @@ mod tests {
                 None,
                 Some(portal_sock.clone()),
                 Some(grants_dir.clone()),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1346,6 +1361,7 @@ mod tests {
                 Some(audio_sock.clone()),
                 None,
                 Some(grants_dir.clone()),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1366,6 +1382,7 @@ mod tests {
                 None,
                 Some(audio_sock.clone()),
                 Some(portal_sock.clone()),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1392,6 +1409,7 @@ mod tests {
                 Some(audio_sock.clone()),
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1412,6 +1430,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_sock.clone()),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1434,6 +1453,7 @@ mod tests {
                 None,
                 None,
                 Some(grants_dir.clone()),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1455,6 +1475,7 @@ mod tests {
             Some(audio_sock.clone()),
             Some(portal_sock.clone()),
             Some(grants_dir.clone()),
+            None,
         )
         .expect("desktop bridges spec");
 
@@ -1486,5 +1507,74 @@ mod tests {
         assert_eq!(grants_mount.target, PathBuf::from(GUEST_GRANTS_DIR));
         assert!(!grants_mount.read_only);
         assert!(grants_mount.nosuid);
+    }
+
+    #[test]
+    fn build_launch_spec_attaches_theme_only_when_wayland_enabled() {
+        let tmp = TempDir::new("theme-spec");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let sample_theme = ThemeSnapshot {
+            color_scheme: Some(1),
+            accent_color_rgb: Some([1000, 2000, 3000]),
+            contrast: Some(0),
+            prefer_dark: true,
+            gtk_theme: Some("Adwaita-dark".to_string()),
+            icon_theme: Some("Papirus-Dark".to_string()),
+            cursor_theme: Some("Adwaita".to_string()),
+            cursor_size: Some(24),
+            font_name: Some("Sans 11".to_string()),
+        };
+
+        let mut headless = Profile::with_defaults("headless-theme");
+        headless.network = NetworkMode::None;
+        headless.wayland = false;
+        let headless_spec = build_launch_spec(
+            &headless,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(sample_theme.clone()),
+        )
+        .expect("headless spec drops theme");
+        assert_eq!(headless_spec.guest_config.theme, None);
+
+        let mut wayland = Profile::with_defaults("wayland-theme");
+        wayland.network = NetworkMode::None;
+        wayland.wayland = true;
+        let wayland_spec = build_launch_spec(
+            &wayland,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("wl.vsock")),
+            None,
+            None,
+            None,
+            Some(tmp.path().join("wl.wayland")),
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy")),
+            None,
+            None,
+            None,
+            Some(sample_theme.clone()),
+        )
+        .expect("wayland spec attaches theme");
+        assert_eq!(wayland_spec.guest_config.theme, Some(sample_theme));
     }
 }
