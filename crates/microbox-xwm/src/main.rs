@@ -268,9 +268,10 @@ impl XwmModel {
                     wl_surface_id,
                     width,
                     height,
+                    activated,
                 } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
-                        x11_wm.on_toplevel_configure(wl_surface_id, width, height);
+                        x11_wm.on_toplevel_configure(wl_surface_id, width, height, activated);
                     }
                 }
                 WlProxyEvent::ToplevelClose { wl_surface_id } => {

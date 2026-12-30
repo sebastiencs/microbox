@@ -37,6 +37,7 @@ pub const XDG_TOPLEVEL_REQ_SET_TITLE: u16 = 2;
 pub const XDG_TOPLEVEL_REQ_SET_APP_ID: u16 = 3;
 pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0;
 pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1;
+pub const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
 
 pub const ZXDG_DECORATION_MANAGER_REQ_DESTROY: u16 = 0;
 pub const ZXDG_DECORATION_MANAGER_REQ_GET_TOPLEVEL_DECORATION: u16 = 1;
@@ -64,7 +65,12 @@ pub const XWM_ID_MAX: u32 = 0xFDFF_FFFF;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WlProxyEvent {
     SurfaceSerial { wl_surface_id: u32, serial: u64 },
-    ToplevelConfigure { wl_surface_id: u32, width: i32, height: i32 },
+    ToplevelConfigure {
+        wl_surface_id: u32,
+        width: i32,
+        height: i32,
+        activated: bool,
+    },
     ToplevelClose { wl_surface_id: u32 },
 }
 
@@ -75,6 +81,7 @@ struct ToplevelState {
     decoration_id: Option<u32>,
     pending_width: i32,
     pending_height: i32,
+    pending_activated: bool,
 }
 
 /// Transparent Wayland wire pass-through proxy between Xwayland and upstream
@@ -364,15 +371,16 @@ impl WlProxyState {
                         synthetic_to_upstream.extend_from_slice(&queued);
                     }
 
-                    let (width, height) = self
+                    let (width, height, activated) = self
                         .toplevels_by_surface
                         .get(&wl_surface_id)
-                        .map(|t| (t.pending_width, t.pending_height))
-                        .unwrap_or((0, 0));
+                        .map(|t| (t.pending_width, t.pending_height, t.pending_activated))
+                        .unwrap_or((0, 0, false));
                     events.push(WlProxyEvent::ToplevelConfigure {
                         wl_surface_id,
                         width,
                         height,
+                        activated,
                     });
                 }
                 continue;
@@ -383,10 +391,15 @@ impl WlProxyState {
                     XDG_TOPLEVEL_EVT_CONFIGURE => {
                         let width = read_i32(&msg.payload, 0)?;
                         let height = read_i32(&msg.payload, 4)?;
-                        let (_states, _) = read_array(&msg.payload, 8)?;
+                        let (states, _) = read_array(&msg.payload, 8)?;
+                        let activated = states.chunks_exact(4).any(|chunk| {
+                            u32::from_ne_bytes(chunk.try_into().unwrap())
+                                == XDG_TOPLEVEL_STATE_ACTIVATED
+                        });
                         if let Some(t) = self.toplevels_by_surface.get_mut(&wl_surface_id) {
                             t.pending_width = width;
                             t.pending_height = height;
+                            t.pending_activated = activated;
                         }
                     }
                     XDG_TOPLEVEL_EVT_CLOSE => {
@@ -508,6 +521,7 @@ impl WlProxyState {
                 decoration_id,
                 pending_width: 0,
                 pending_height: 0,
+                pending_activated: false,
             },
         );
         self.xdg_surface_to_surface
@@ -820,6 +834,7 @@ mod tests {
                     wl_surface_id: 20,
                     width: 800,
                     height: 600,
+                    activated: true,
                 },
                 WlProxyEvent::ToplevelClose { wl_surface_id: 20 },
             ]
@@ -948,6 +963,7 @@ mod tests {
                 wl_surface_id: 20,
                 width: 0,
                 height: 0,
+                activated: false,
             }]
         );
 
