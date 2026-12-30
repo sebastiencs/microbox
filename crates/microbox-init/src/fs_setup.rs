@@ -301,7 +301,9 @@ fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::
                 fs::create_dir_all(&gl_parent)?;
             }
             mount_fs("tmpfs", &gl_parent, "tmpfs", 0, Some("size=1M,mode=0755"))?;
-            let _ = unix_fs::symlink("default/lib", gl_parent.join("lib"));
+            for entry in ["lib", "glvnd", "share", "vulkan"] {
+                let _ = unix_fs::symlink(format!("default/{entry}"), gl_parent.join(entry));
+            }
             mounted_gl_tmpfs = true;
         }
         if !target.is_dir() {
