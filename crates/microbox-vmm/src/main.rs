@@ -136,6 +136,14 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    let dbus_portal_enabled = spec.guest_config.wayland || portal_enabled;
+    if dbus_portal_enabled != spec.portal_binary_path.is_some() {
+        return Err(
+            "portal_binary_path must be set if and only if wayland or a portal bridge is enabled"
+                .to_string(),
+        );
+    }
+
     if spec.guest_config.file_chooser != spec.grants_dir.is_some() {
         return Err(
             "grants_dir must be set if and only if guest_config.file_chooser is enabled"
@@ -216,6 +224,11 @@ fn run(args: Args) -> Result<(), VmmError> {
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
+    let portal_bytes = spec
+        .portal_binary_path
+        .as_deref()
+        .map(std::fs::read)
+        .transpose()?;
     let config_bytes = serde_json::to_vec(&spec.guest_config)?;
 
     let stdin = std::io::stdin();
@@ -244,6 +257,9 @@ fn run(args: Args) -> Result<(), VmmError> {
     }
     if let Some(ref proxy_bytes) = wl_proxy_bytes {
         overlay.add_file(b"microbox-wl-proxy", proxy_bytes, 0o755, true)?;
+    }
+    if let Some(ref bytes) = portal_bytes {
+        overlay.add_file(b"microbox-portal", bytes, 0o755, true)?;
     }
     overlay.set_exit_code_ioctl(true);
 
@@ -430,6 +446,7 @@ mod tests {
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
+            portal_binary_path: None,
         }
     }
 
@@ -584,6 +601,7 @@ mod tests {
         enabled_valid.guest_config.wayland = true;
         enabled_valid.wayland_socket = Some(wl_sock);
         enabled_valid.wl_proxy_binary_path = Some(wl_proxy);
+        enabled_valid.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
         assert!(validate_vmm_launch_spec(&enabled_valid).is_ok());
     }
 
@@ -607,6 +625,7 @@ mod tests {
         gpu_and_wayland.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
         gpu_and_wayland.wl_proxy_binary_path =
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        gpu_and_wayland.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
         gpu_and_wayland.guest_config.gpu = true;
         gpu_and_wayland.gpu_drm = true;
         assert!(validate_vmm_launch_spec(&gpu_and_wayland).is_ok());
@@ -635,6 +654,7 @@ mod tests {
     fn validate_vmm_launch_spec_enforces_desktop_bridge_invariants() {
         let audio_sock = PathBuf::from("/tmp/test.audio");
         let portal_sock = PathBuf::from("/tmp/test.portal");
+        let portal_bin = PathBuf::from("/usr/libexec/microbox-portal");
         let grants_dir = PathBuf::from("/tmp/test.grants");
 
         // Audio symmetry.
@@ -656,17 +676,42 @@ mod tests {
         portal_extra_sock.vsock_portal_socket = Some(portal_sock.clone());
         assert!(validate_vmm_launch_spec(&portal_extra_sock).is_err());
 
+        let mut portal_extra_bin = sample_spec();
+        portal_extra_bin.portal_binary_path = Some(portal_bin.clone());
+        assert!(validate_vmm_launch_spec(&portal_extra_bin).is_err());
+
         let mut open_uri_missing_sock = sample_spec();
         open_uri_missing_sock.guest_config.open_uri = true;
+        open_uri_missing_sock.portal_binary_path = Some(portal_bin.clone());
         assert!(validate_vmm_launch_spec(&open_uri_missing_sock).is_err());
+
+        let mut open_uri_missing_bin = sample_spec();
+        open_uri_missing_bin.guest_config.open_uri = true;
+        open_uri_missing_bin.vsock_portal_socket = Some(portal_sock.clone());
+        assert!(validate_vmm_launch_spec(&open_uri_missing_bin).is_err());
 
         let mut notifications_missing_sock = sample_spec();
         notifications_missing_sock.guest_config.notifications = true;
+        notifications_missing_sock.portal_binary_path = Some(portal_bin.clone());
         assert!(validate_vmm_launch_spec(&notifications_missing_sock).is_err());
+
+        let mut notifications_valid = sample_spec();
+        notifications_valid.guest_config.notifications = true;
+        notifications_valid.vsock_portal_socket = Some(portal_sock.clone());
+        notifications_valid.portal_binary_path = Some(portal_bin.clone());
+        assert!(validate_vmm_launch_spec(&notifications_valid).is_ok());
+
+        let mut wayland_missing_portal_bin = sample_spec();
+        wayland_missing_portal_bin.guest_config.wayland = true;
+        wayland_missing_portal_bin.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
+        wayland_missing_portal_bin.wl_proxy_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        assert!(validate_vmm_launch_spec(&wayland_missing_portal_bin).is_err());
 
         let mut open_uri_valid = sample_spec();
         open_uri_valid.guest_config.open_uri = true;
         open_uri_valid.vsock_portal_socket = Some(portal_sock.clone());
+        open_uri_valid.portal_binary_path = Some(portal_bin.clone());
         assert!(validate_vmm_launch_spec(&open_uri_valid).is_ok());
 
         // File chooser + zero-cache grants symmetry.
@@ -681,11 +726,13 @@ mod tests {
         let mut fc_missing_grants_dir = sample_spec();
         fc_missing_grants_dir.guest_config.file_chooser = true;
         fc_missing_grants_dir.vsock_portal_socket = Some(portal_sock.clone());
+        fc_missing_grants_dir.portal_binary_path = Some(portal_bin.clone());
         assert!(validate_vmm_launch_spec(&fc_missing_grants_dir).is_err());
 
         let mut fc_missing_grants_share = sample_spec();
         fc_missing_grants_share.guest_config.file_chooser = true;
         fc_missing_grants_share.vsock_portal_socket = Some(portal_sock.clone());
+        fc_missing_grants_share.portal_binary_path = Some(portal_bin);
         fc_missing_grants_share.grants_dir = Some(grants_dir.clone());
         assert!(validate_vmm_launch_spec(&fc_missing_grants_share).is_err());
 

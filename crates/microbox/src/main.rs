@@ -184,6 +184,10 @@ struct RunArgs {
     #[arg(long = "wl-proxy", value_name = "PATH")]
     wl_proxy: Option<PathBuf>,
 
+    /// Path to the static microbox-portal binary.
+    #[arg(long = "portal", value_name = "PATH")]
+    portal: Option<PathBuf>,
+
     /// Path to the static microbox-init binary.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
@@ -551,6 +555,10 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         .then(|| profile_audio_path(&runtime_dir, &profile.name))
         .transpose()?;
     let portal_enabled = profile.open_uri || profile.notifications || profile.file_chooser;
+    let dbus_portal_enabled = profile.wayland || portal_enabled;
+    let portal_bin = dbus_portal_enabled
+        .then(|| resolve_binary("microbox-portal", args.portal, "MICROBOX_PORTAL"))
+        .transpose()?;
     let portal_socket = portal_enabled
         .then(|| profile_portal_path(&runtime_dir, &profile.name))
         .transpose()?;
@@ -577,6 +585,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         portal_socket,
         grants_dir,
         host_theme,
+        portal_bin,
     )?;
 
     spawn_detached_supervisor(
@@ -735,6 +744,8 @@ mod tests {
             "--file-chooser",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
+            "--portal",
+            "/usr/libexec/microbox-portal",
             "--",
             "/usr/bin/sh",
             "-c",
@@ -772,6 +783,10 @@ mod tests {
         assert_eq!(
             args.wl_proxy,
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"))
+        );
+        assert_eq!(
+            args.portal,
+            Some(PathBuf::from("/usr/libexec/microbox-portal"))
         );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
     }

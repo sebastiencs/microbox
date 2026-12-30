@@ -254,6 +254,7 @@ pub fn build_launch_spec(
     portal_socket: Option<PathBuf>,
     grants_dir: Option<PathBuf>,
     host_theme: Option<ThemeSnapshot>,
+    portal_binary_path: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -367,6 +368,13 @@ pub fn build_launch_spec(
     if portal_enabled != portal_socket.is_some() {
         return Err(SupervisorError::Protocol(
             "portal_socket must be provided if and only if a portal bridge is enabled".to_string(),
+        ));
+    }
+    let dbus_portal_enabled = profile.wayland || portal_enabled;
+    if dbus_portal_enabled != portal_binary_path.is_some() {
+        return Err(SupervisorError::Protocol(
+            "portal_binary_path must be provided if and only if wayland or a portal bridge is enabled"
+                .to_string(),
         ));
     }
     if profile.file_chooser != grants_dir.is_some() {
@@ -492,6 +500,7 @@ pub fn build_launch_spec(
         vsock_audio_socket: audio_socket,
         vsock_portal_socket: portal_socket,
         grants_dir,
+        portal_binary_path,
     })
 }
 
@@ -717,6 +726,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -854,6 +864,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -923,6 +934,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -966,6 +978,7 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
             None,
             None,
             None,
@@ -1035,6 +1048,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1050,6 +1064,7 @@ mod tests {
             Some(tmp.path().join("a.vsock")),
             None,
             Some(tmp.path().join("a.passt")),
+            None,
             None,
             None,
             None,
@@ -1101,6 +1116,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1117,6 +1133,7 @@ mod tests {
             None,
             None,
             Some(tmp.path().join("b.proxy")),
+            None,
             None,
             None,
             None,
@@ -1152,6 +1169,7 @@ mod tests {
 
         let wl_sock = tmp.path().join("wl-box.wayland");
         let wl_proxy = PathBuf::from("/usr/libexec/microbox-wl-proxy");
+        let portal_bin = PathBuf::from("/opt/microbox/microbox-portal");
 
         assert!(matches!(
             build_launch_spec(
@@ -1172,6 +1190,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(portal_bin.clone()),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1190,6 +1209,31 @@ mod tests {
                 None,
                 None,
                 Some(wl_sock.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(portal_bin.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
                 None,
                 None,
                 None,
@@ -1217,11 +1261,13 @@ mod tests {
             None,
             None,
             None,
+            Some(portal_bin.clone()),
         )
         .expect("wayland enabled spec");
         assert!(enabled_spec.guest_config.wayland);
         assert_eq!(enabled_spec.wayland_socket, Some(wl_sock.clone()));
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
+        assert_eq!(enabled_spec.portal_binary_path, Some(portal_bin.clone()));
         assert!(!enabled_spec.guest_config.gpu);
         assert!(!enabled_spec.gpu_drm);
         assert_eq!(enabled_spec.guest_config.gpu_backend, GpuBackend::Venus);
@@ -1251,6 +1297,7 @@ mod tests {
             None,
             None,
             None,
+            Some(portal_bin),
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
@@ -1284,11 +1331,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("wayland disabled spec");
         assert!(!disabled_spec.guest_config.wayland);
         assert_eq!(disabled_spec.wayland_socket, None);
         assert_eq!(disabled_spec.wl_proxy_binary_path, None);
+        assert_eq!(disabled_spec.portal_binary_path, None);
         assert!(disabled_spec.guest_config.gpu);
         assert!(disabled_spec.gpu_drm);
         assert_eq!(disabled_spec.guest_config.gpu_backend, GpuBackend::Drm);
@@ -1307,6 +1356,7 @@ mod tests {
 
         let audio_sock = tmp.path().join("desk.audio");
         let portal_sock = tmp.path().join("desk.portal");
+        let portal_bin = PathBuf::from("/opt/microbox/microbox-portal");
         // Intentionally do NOT create `grants_dir` upfront: `build_launch_spec` must not require
         // it to exist on disk yet because `session_daemon` creates/cleans it under `flock`.
         let grants_dir = tmp.path().join("desk.grants");
@@ -1340,6 +1390,7 @@ mod tests {
                 Some(portal_sock.clone()),
                 Some(grants_dir.clone()),
                 None,
+                Some(portal_bin.clone()),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1362,6 +1413,7 @@ mod tests {
                 None,
                 Some(grants_dir.clone()),
                 None,
+                Some(portal_bin.clone()),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1382,6 +1434,30 @@ mod tests {
                 None,
                 Some(audio_sock.clone()),
                 Some(portal_sock.clone()),
+                None,
+                None,
+                Some(portal_bin.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(audio_sock.clone()),
+                Some(portal_sock.clone()),
+                Some(grants_dir.clone()),
                 None,
                 None,
             ),
@@ -1410,6 +1486,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1430,6 +1507,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_sock.clone()),
+                None,
                 None,
                 None,
             ),
@@ -1454,6 +1532,30 @@ mod tests {
                 None,
                 Some(grants_dir.clone()),
                 None,
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &disabled_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(portal_bin.clone()),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1476,6 +1578,7 @@ mod tests {
             Some(portal_sock.clone()),
             Some(grants_dir.clone()),
             None,
+            Some(portal_bin.clone()),
         )
         .expect("desktop bridges spec");
 
@@ -1487,6 +1590,7 @@ mod tests {
         assert_eq!(spec.vsock_audio_socket, Some(audio_sock));
         assert_eq!(spec.vsock_portal_socket, Some(portal_sock));
         assert_eq!(spec.grants_dir, Some(grants_dir.clone()));
+        assert_eq!(spec.portal_binary_path, Some(portal_bin));
 
         let grants_share = spec
             .fs_shares
@@ -1548,6 +1652,7 @@ mod tests {
             None,
             None,
             Some(sample_theme.clone()),
+            None,
         )
         .expect("headless spec drops theme");
         assert_eq!(headless_spec.guest_config.theme, None);
@@ -1573,6 +1678,7 @@ mod tests {
             None,
             None,
             Some(sample_theme.clone()),
+            Some(PathBuf::from("/opt/microbox/microbox-portal")),
         )
         .expect("wayland spec attaches theme");
         assert_eq!(wayland_spec.guest_config.theme, Some(sample_theme));

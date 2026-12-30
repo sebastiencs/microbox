@@ -30,6 +30,8 @@ pub const GUEST_DBUS_SOCKET: &str = "/run/user/1000/bus";
 pub const GUEST_PORTAL_SOCKET: &str = "/run/user/1000/microbox-portal.sock";
 pub const GUEST_GRANTS_DIR: &str = "/run/microbox-grants";
 pub const GUEST_SHIM_BIN_DIR: &str = "/run/microbox-bin";
+pub const GUEST_THEME_JSON_PATH: &str = "/run/microbox-theme.json";
+pub const GUEST_PORTAL_READY_PATH: &str = "/run/user/1000/microbox-portal.ready";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -161,6 +163,8 @@ pub struct VmmLaunchSpec {
     pub vsock_portal_socket: Option<PathBuf>,
     #[serde(default)]
     pub grants_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub portal_binary_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -249,6 +253,7 @@ mod tests {
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
+            portal_binary_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -262,6 +267,8 @@ mod tests {
             Some(PathBuf::from("/run/user/1000/microbox/dev.wayland"));
         wayland_vmm_spec.wl_proxy_binary_path =
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        wayland_vmm_spec.portal_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-portal"));
         let wayland_vmm_json =
             serde_json::to_string(&wayland_vmm_spec).expect("serialize wayland VmmLaunchSpec");
         let wayland_vmm_decoded: VmmLaunchSpec =
@@ -431,6 +438,7 @@ mod tests {
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
+            portal_binary_path: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -482,6 +490,7 @@ mod tests {
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
+            portal_binary_path: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");
