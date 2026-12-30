@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
+use x11rb::protocol::composite;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
@@ -169,6 +170,11 @@ impl<C: Connection> X11Wm<C> {
         .map_err(|e| format!("X11 root change_window_attributes failed: {e}"))?
         .check()
         .map_err(|e| format!("failed to acquire X11 root SubstructureRedirect: {e}"))?;
+
+        if let Ok(Some(_)) = conn.extension_information(composite::X11_EXTENSION_NAME) {
+            composite::redirect_subwindows(&conn, root, composite::Redirect::MANUAL)
+                .map_err(|e| format!("X11 composite::redirect_subwindows failed: {e}"))?;
+        }
 
         let wm_check_window = conn
             .generate_id()
@@ -907,7 +913,8 @@ mod tests {
     use x11rb::cookie::{Cookie, CookieWithFds, VoidCookie};
     use x11rb::errors::{ConnectionError, ParseError, ReplyOrIdError};
     use x11rb::extension_manager::ExtensionManager;
-    use x11rb::protocol::Event;
+    use x11rb::protocol::composite;
+use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{
         Atom, ClientMessageData, ClientMessageEvent, ConfigWindow, ConfigureNotifyEvent,
         ConfigureRequestEvent, CreateNotifyEvent, DestroyNotifyEvent, MapNotifyEvent,
@@ -957,6 +964,7 @@ mod tests {
         requests: Vec<RecordedRequest>,
         flushes: usize,
         reject_root_mask: bool,
+        composite_opcode: Option<u8>,
     }
 
     struct MockX11Connection {
@@ -1019,6 +1027,7 @@ mod tests {
                     requests: Vec::new(),
                     flushes: 0,
                     reject_root_mask: false,
+                    composite_opcode: None,
                 }),
             }
         }
@@ -1065,6 +1074,10 @@ mod tests {
                 .borrow_mut()
                 .geometries
                 .insert(win, (x, y, width, height));
+        }
+
+        fn set_composite_opcode(&self, opcode: Option<u8>) {
+            self.state.borrow_mut().composite_opcode = opcode;
         }
 
         fn take_requests(&self) -> Vec<RecordedRequest> {
@@ -1254,8 +1267,17 @@ mod tests {
 
         fn extension_information(
             &self,
-            _extension_name: &'static str,
+            extension_name: &'static str,
         ) -> Result<Option<ExtensionInformation>, ConnectionError> {
+            if extension_name == composite::X11_EXTENSION_NAME {
+                return Ok(self.state.borrow().composite_opcode.map(|major_opcode| {
+                    ExtensionInformation {
+                        major_opcode,
+                        first_event: 0,
+                        first_error: 0,
+                    }
+                }));
+            }
             Ok(None)
         }
 
@@ -1429,6 +1451,27 @@ mod tests {
             u32::from_ne_bytes(set_sel.bytes[12..16].try_into().unwrap()),
             x11rb::CURRENT_TIME
         );
+    }
+
+    #[test]
+    fn init_redirects_root_subwindows_when_composite_extension_present() {
+        const COMPOSITE_OPCODE: u8 = 140;
+        let conn = MockX11Connection::new(0x100);
+        conn.set_composite_opcode(Some(COMPOSITE_OPCODE));
+        let wm = X11Wm::init(conn, 0).expect("X11Wm::init should succeed");
+
+        let reqs = wm.conn().take_requests();
+        let redirect_req = reqs
+            .iter()
+            .find(|r| r.opcode == COMPOSITE_OPCODE)
+            .expect("Composite RedirectSubwindows request should be sent");
+        assert_eq!(redirect_req.bytes[1], 2); // minor opcode: RedirectSubwindows
+        assert_eq!(
+            u32::from_ne_bytes(redirect_req.bytes[4..8].try_into().unwrap()),
+            0x100
+        );
+        assert_eq!(redirect_req.bytes[8], u8::from(composite::Redirect::MANUAL));
+        assert_eq!(redirect_req.bytes[8], 1);
     }
 
     #[test]
