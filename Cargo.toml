@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/microbox-core"]
+members = ["crates/microbox-core", "crates/microbox-vmm"]
 exclude = ["crates/microbox-init"]
 resolver = "2"
 
