@@ -76,11 +76,12 @@ pub struct Profile {
     pub home: Option<PathBuf>,
     pub mounts: Vec<MountSpec>,
     pub env: BTreeMap<String, String>,
-    pub network: NetworkMode, // default: None in M1
+    pub network: NetworkMode, // default: Internet
+    pub allow_hosts: Vec<String>,
 }
 
 impl Profile {
-    /// Creates a new `Profile` with default resource limits, `HostFiltered` rootfs, and `NetworkMode::None`.
+    /// Creates a new `Profile` with default resource limits, `HostFiltered` rootfs, and `NetworkMode::Internet`.
     pub fn with_defaults(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -92,7 +93,8 @@ impl Profile {
             home: None,
             mounts: Vec::new(),
             env: BTreeMap::new(),
-            network: NetworkMode::None,
+            network: NetworkMode::Internet,
+            allow_hosts: Vec::new(),
         }
     }
 }
@@ -213,6 +215,30 @@ pub fn parse_mount_arg(raw: &str) -> Result<MountSpec, ProfileError> {
     })
 }
 
+/// Validates a lowercase host or wildcard-subdomain allowlist pattern (e.g. `api.anthropic.com` or `*.github.com`).
+pub fn validate_allow_host_pattern(pattern: &str) -> Result<(), ProfileError> {
+    let suffix = pattern.strip_prefix("*.").unwrap_or(pattern);
+    if suffix.is_empty()
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        || suffix
+            .split('.')
+            .any(|label| label.starts_with('-') || label.ends_with('-'))
+    {
+        return Err(ProfileError::InvalidValue {
+            field: "allow-hosts",
+            reason: format!(
+                "invalid host pattern `{pattern}` (expected RFC 1123 hostname or `*.domain`)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Validates a fully populated `Profile` before launching a VM.
 pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
     validate_profile_name(&profile.name)?;
@@ -262,6 +288,16 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         if !seen_targets.insert(mount.guest.clone()) {
             return Err(ProfileError::DuplicateMountTarget(mount.guest.clone()));
         }
+    }
+
+    for pattern in &profile.allow_hosts {
+        validate_allow_host_pattern(pattern)?;
+    }
+    if profile.network == NetworkMode::Allowlist && profile.allow_hosts.is_empty() {
+        return Err(ProfileError::InvalidValue {
+            field: "allow-hosts",
+            reason: "network \"allowlist\" requires at least one allow-hosts entry".into(),
+        });
     }
 
     Ok(())
@@ -348,6 +384,16 @@ pub fn profile_lock_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, Prof
 /// Returns the VM console log file path `<runtime_dir>/<name>.log`.
 pub fn profile_log_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
     profile_runtime_file(runtime_dir, name, "log")
+}
+
+/// Returns the `passt` Unix stream socket path `<runtime_dir>/<name>.passt`.
+pub fn profile_passt_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "passt")
+}
+
+/// Returns the host-side allowlist proxy Unix socket path `<runtime_dir>/<name>.proxy`.
+pub fn profile_proxy_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "proxy")
 }
 
 #[cfg(feature = "kdl")]
@@ -448,6 +494,33 @@ mod kdl_parser {
             });
         }
         Ok(cmd)
+    }
+
+    fn parse_allow_hosts_node(
+        node: &KdlNode,
+        allow_hosts: &mut Vec<String>,
+    ) -> Result<(), ProfileError> {
+        ensure_no_children(node, "allow-hosts")?;
+        let args = positional_entries(node, "allow-hosts")?;
+        if args.is_empty() {
+            return Err(ProfileError::InvalidValue {
+                field: "allow-hosts",
+                reason: "expected at least 1 host pattern argument".to_string(),
+            });
+        }
+        for entry in args {
+            let s = entry
+                .value()
+                .as_string()
+                .ok_or_else(|| ProfileError::InvalidValue {
+                    field: "allow-hosts",
+                    reason: "all allow-hosts patterns must be strings".to_string(),
+                })?;
+            let normalized = s.to_ascii_lowercase();
+            validate_allow_host_pattern(&normalized)?;
+            allow_hosts.push(normalized);
+        }
+        Ok(())
     }
 
     fn parse_mount_node(node: &KdlNode) -> Result<MountSpec, ProfileError> {
@@ -646,6 +719,9 @@ mod kdl_parser {
                 "env" => {
                     parse_env_node(node, &mut profile.env)?;
                 }
+                "allow-hosts" => {
+                    parse_allow_hosts_node(node, &mut profile.allow_hosts)?;
+                }
                 other => {
                     return Err(ProfileError::UnknownDirective(other.to_string()));
                 }
@@ -676,7 +752,8 @@ mod tests {
         assert_eq!(minimal.home, None);
         assert!(minimal.mounts.is_empty());
         assert!(minimal.env.is_empty());
-        assert_eq!(minimal.network, NetworkMode::None);
+        assert_eq!(minimal.network, NetworkMode::Internet);
+        assert!(minimal.allow_hosts.is_empty());
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -686,6 +763,7 @@ mod tests {
             rootfs "/var/lib/microbox/alpine"
             home "/tmp/fake-home"
             network "allowlist"
+            allow-hosts "api.anthropic.com" "*.github.com"
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -707,6 +785,10 @@ mod tests {
         );
         assert_eq!(full.home, Some(PathBuf::from("/tmp/fake-home")));
         assert_eq!(full.network, NetworkMode::Allowlist);
+        assert_eq!(
+            full.allow_hosts,
+            vec!["api.anthropic.com".to_string(), "*.github.com".to_string()]
+        );
         assert_eq!(
             full.mounts,
             vec![
@@ -912,12 +994,22 @@ mod tests {
             profile_log_path(runtime_dir, "dev-box").unwrap(),
             PathBuf::from("/run/user/1000/microbox/dev-box.log")
         );
+        assert_eq!(
+            profile_passt_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.passt")
+        );
+        assert_eq!(
+            profile_proxy_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.proxy")
+        );
 
         for invalid in ["", ".", "..", "../escape", "foo/bar"] {
             assert!(profile_socket_path(runtime_dir, invalid).is_err());
             assert!(profile_vsock_path(runtime_dir, invalid).is_err());
             assert!(profile_lock_path(runtime_dir, invalid).is_err());
             assert!(profile_log_path(runtime_dir, invalid).is_err());
+            assert!(profile_passt_path(runtime_dir, invalid).is_err());
+            assert!(profile_proxy_path(runtime_dir, invalid).is_err());
         }
 
         let fallback = default_runtime_dir(1000);
@@ -926,5 +1018,91 @@ mod tests {
         } else {
             assert_eq!(fallback, PathBuf::from("/tmp/microbox-1000"));
         }
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn parse_allow_hosts_and_validate_allowlist_requires_entries() {
+        let doc = r#"
+            command "/usr/bin/sh"
+            network "allowlist"
+            allow-hosts "API.Anthropic.COM"
+            allow-hosts "*.GitHub.com" "crates.io"
+        "#;
+        let profile = parse_profile_kdl("allow", doc).expect("repeatable allow-hosts parses");
+        assert_eq!(
+            profile.allow_hosts,
+            vec![
+                "api.anthropic.com".to_string(),
+                "*.github.com".to_string(),
+                "crates.io".to_string(),
+            ]
+        );
+        validate_profile(&profile).expect("allowlist with entries is valid");
+
+        for bad in [
+            "*.", ".", "..", ".a.com", "a.com.", "a..b", "-foo", "foo-", "host:443", "", "*",
+            "*.a..b", "a/b", "a b", "A.com",
+        ] {
+            let err = validate_allow_host_pattern(bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProfileError::InvalidValue {
+                        field: "allow-hosts",
+                        ..
+                    }
+                ),
+                "expected allow-hosts InvalidValue for `{bad}`, got {err:?}"
+            );
+        }
+
+        for bad_kdl in [
+            "allow-hosts",
+            "allow-hosts 123",
+            "allow-hosts \"*.\"",
+            "allow-hosts \".a.com\"",
+            "allow-hosts \"a.com.\"",
+            "allow-hosts \"a..b\"",
+            "allow-hosts \"-foo\"",
+            "allow-hosts \"foo-\"",
+            "allow-hosts \"host:443\"",
+            "allow-hosts \"api.anthropic.com\" { child 1; }",
+            "allow-hosts key=\"api.anthropic.com\"",
+        ] {
+            let err = parse_profile_kdl("p", bad_kdl).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProfileError::InvalidValue {
+                        field: "allow-hosts",
+                        ..
+                    }
+                ),
+                "expected allow-hosts InvalidValue for `{bad_kdl}`, got {err:?}"
+            );
+        }
+
+        let mut empty_allowlist = Profile::with_defaults("empty-allow");
+        empty_allowlist.command = vec!["/usr/bin/sh".to_string()];
+        empty_allowlist.network = NetworkMode::Allowlist;
+        assert!(matches!(
+            validate_profile(&empty_allowlist),
+            Err(ProfileError::InvalidValue {
+                field: "allow-hosts",
+                ..
+            })
+        ));
+
+        let mut bad_pattern_profile = Profile::with_defaults("bad-pat");
+        bad_pattern_profile.command = vec!["/usr/bin/sh".to_string()];
+        bad_pattern_profile.allow_hosts = vec!["host:443".to_string()];
+        assert!(matches!(
+            validate_profile(&bad_pattern_profile),
+            Err(ProfileError::InvalidValue {
+                field: "allow-hosts",
+                ..
+            })
+        ));
     }
 }

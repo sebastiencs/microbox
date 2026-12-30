@@ -11,9 +11,38 @@ pub const SANDBOX_USER: &str = "sandbox";
 pub const SANDBOX_HOME: &str = "/home/sandbox";
 pub const KRUN_EXIT_CODE_IOCTL: u32 = 0x7602;
 pub const VSOCK_EXEC_PORT: u32 = 5000;
+pub const VSOCK_PROXY_PORT: u32 = 5001;
 pub const VSOCK_GUEST_CID: u64 = 3;
 pub const VSOCK_PROXY_LIMIT: u32 = 64;
 pub const VSOCK_SEND_QUEUE_BUDGET: u64 = 16 * 1024 * 1024;
+pub const GUEST_PROXY_PORT: u16 = 3128;
+pub const GUEST_NET_IP: [u8; 4] = [192, 0, 2, 2];
+pub const GUEST_NET_MASK: [u8; 4] = [255, 255, 255, 0];
+pub const GUEST_NET_GATEWAY: [u8; 4] = [192, 0, 2, 1];
+pub const PASTA_DNS_FORWARD_IP: &str = "169.254.53.1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum GuestNetworkConfig {
+    #[default]
+    None,
+    StaticIpv4 {
+        ip: [u8; 4],
+        netmask: [u8; 4],
+        gateway: [u8; 4],
+        dns: [u8; 4],
+    },
+    AllowlistProxy {
+        listen_port: u16,
+        vsock_port: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmmNetConfig {
+    pub passt_socket: PathBuf,
+    pub mac: [u8; 6],
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMount {
@@ -38,6 +67,8 @@ pub struct GuestLaunchConfig {
     pub has_ld_so_cache: bool,
     #[serde(default)]
     pub session_mode: bool,
+    #[serde(default)]
+    pub network: GuestNetworkConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +91,10 @@ pub struct VmmLaunchSpec {
     pub vsock_exec_socket: Option<PathBuf>,
     #[serde(default)]
     pub console_log_path: Option<PathBuf>,
+    #[serde(default)]
+    pub net: Option<VmmNetConfig>,
+    #[serde(default)]
+    pub vsock_proxy_socket: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -98,6 +133,7 @@ mod tests {
             timezone_link: Some("/usr/share/zoneinfo/Europe/Paris".to_string()),
             has_ld_so_cache: true,
             session_mode: false,
+            network: GuestNetworkConfig::None,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -127,6 +163,8 @@ mod tests {
             ],
             vsock_exec_socket: None,
             console_log_path: None,
+            net: None,
+            vsock_proxy_socket: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -147,10 +185,124 @@ mod tests {
             timezone_link: None,
             has_ld_so_cache: false,
             session_mode: true,
+            network: GuestNetworkConfig::None,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
             serde_json::from_str(&custom_json).expect("deserialize custom guest");
         assert_eq!(custom_decoded, custom_guest);
+    }
+
+    #[test]
+    fn guest_and_vmm_network_specs_roundtrip() {
+        for network in [
+            GuestNetworkConfig::None,
+            GuestNetworkConfig::StaticIpv4 {
+                ip: GUEST_NET_IP,
+                netmask: GUEST_NET_MASK,
+                gateway: GUEST_NET_GATEWAY,
+                dns: GUEST_NET_GATEWAY,
+            },
+            GuestNetworkConfig::AllowlistProxy {
+                listen_port: GUEST_PROXY_PORT,
+                vsock_port: VSOCK_PROXY_PORT,
+            },
+        ] {
+            let guest = GuestLaunchConfig {
+                rootfs_mode: RootfsMode::HostFiltered,
+                hostname: "net-test".to_string(),
+                machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+                command: vec!["/usr/bin/sh".to_string()],
+                workdir: PathBuf::from(SANDBOX_HOME),
+                env: BTreeMap::new(),
+                uid: SANDBOX_UID,
+                gid: SANDBOX_GID,
+                mounts: vec![],
+                timezone_link: None,
+                has_ld_so_cache: false,
+                session_mode: true,
+                network: network.clone(),
+            };
+
+            let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
+            let decoded: GuestLaunchConfig =
+                serde_json::from_str(&json).expect("deserialize GuestLaunchConfig");
+            assert_eq!(decoded, guest);
+        }
+
+        let vmm_internet = VmmLaunchSpec {
+            vcpus: 2,
+            memory_mib: 2048,
+            init_binary_path: PathBuf::from("/usr/libexec/microbox-init"),
+            ld_so_cache_path: None,
+            guest_config: GuestLaunchConfig {
+                rootfs_mode: RootfsMode::HostFiltered,
+                hostname: "net-internet".to_string(),
+                machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+                command: vec!["/usr/bin/sh".to_string()],
+                workdir: PathBuf::from(SANDBOX_HOME),
+                env: BTreeMap::new(),
+                uid: SANDBOX_UID,
+                gid: SANDBOX_GID,
+                mounts: vec![],
+                timezone_link: None,
+                has_ld_so_cache: false,
+                session_mode: true,
+                network: GuestNetworkConfig::StaticIpv4 {
+                    ip: GUEST_NET_IP,
+                    netmask: GUEST_NET_MASK,
+                    gateway: GUEST_NET_GATEWAY,
+                    dns: GUEST_NET_GATEWAY,
+                },
+            },
+            fs_shares: vec![],
+            vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
+            console_log_path: None,
+            net: Some(VmmNetConfig {
+                passt_socket: PathBuf::from("/run/user/1000/microbox/dev.passt"),
+                mac: [0x02, 0x12, 0x34, 0x56, 0x78, 0x9a],
+            }),
+            vsock_proxy_socket: None,
+        };
+        let vmm_internet_json =
+            serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
+        let vmm_internet_decoded: VmmLaunchSpec =
+            serde_json::from_str(&vmm_internet_json).expect("deserialize internet VmmLaunchSpec");
+        assert_eq!(vmm_internet_decoded, vmm_internet);
+
+        let vmm_allowlist = VmmLaunchSpec {
+            vcpus: 2,
+            memory_mib: 2048,
+            init_binary_path: PathBuf::from("/usr/libexec/microbox-init"),
+            ld_so_cache_path: None,
+            guest_config: GuestLaunchConfig {
+                rootfs_mode: RootfsMode::HostFiltered,
+                hostname: "net-allowlist".to_string(),
+                machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+                command: vec!["/usr/bin/sh".to_string()],
+                workdir: PathBuf::from(SANDBOX_HOME),
+                env: BTreeMap::new(),
+                uid: SANDBOX_UID,
+                gid: SANDBOX_GID,
+                mounts: vec![],
+                timezone_link: None,
+                has_ld_so_cache: false,
+                session_mode: true,
+                network: GuestNetworkConfig::AllowlistProxy {
+                    listen_port: GUEST_PROXY_PORT,
+                    vsock_port: VSOCK_PROXY_PORT,
+                },
+            },
+            fs_shares: vec![],
+            vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
+            console_log_path: None,
+            net: None,
+            vsock_proxy_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.proxy")),
+        };
+        let vmm_allowlist_json =
+            serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");
+        let vmm_allowlist_decoded: VmmLaunchSpec =
+            serde_json::from_str(&vmm_allowlist_json).expect("deserialize allowlist VmmLaunchSpec");
+        assert_eq!(vmm_allowlist_decoded, vmm_allowlist);
     }
 }
