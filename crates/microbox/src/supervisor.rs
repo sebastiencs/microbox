@@ -464,7 +464,7 @@ pub fn build_launch_spec(
         network,
         wayland: profile.wayland,
         gpu: profile.gpu,
-        gpu_backend: microbox_core::GpuBackend::Venus,
+        gpu_backend: profile.gpu_backend,
         clipboard: profile.clipboard,
         audio: profile.audio,
         open_uri: profile.open_uri,
@@ -486,7 +486,7 @@ pub fn build_launch_spec(
         wayland_socket,
         wl_proxy_binary_path,
         gpu_drm: profile.gpu,
-        gpu_backend: microbox_core::GpuBackend::Venus,
+        gpu_backend: profile.gpu_backend,
         vsock_audio_socket: audio_socket,
         vsock_portal_socket: portal_socket,
         grants_dir,
@@ -1211,6 +1211,8 @@ mod tests {
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
         assert!(!enabled_spec.guest_config.gpu);
         assert!(!enabled_spec.gpu_drm);
+        assert_eq!(enabled_spec.guest_config.gpu_backend, GpuBackend::Venus);
+        assert_eq!(enabled_spec.gpu_backend, GpuBackend::Venus);
         assert_eq!(
             enabled_spec.guest_config.clipboard,
             ClipboardPolicy::FocusedPaste
@@ -1240,12 +1242,15 @@ mod tests {
         assert!(gpu_wayland_spec.guest_config.wayland);
         assert!(gpu_wayland_spec.guest_config.gpu);
         assert!(gpu_wayland_spec.gpu_drm);
+        assert_eq!(gpu_wayland_spec.guest_config.gpu_backend, GpuBackend::Venus);
+        assert_eq!(gpu_wayland_spec.gpu_backend, GpuBackend::Venus);
         assert_eq!(
             gpu_wayland_spec.guest_config.clipboard,
             ClipboardPolicy::Bidirectional
         );
 
         profile.wayland = false;
+        profile.gpu_backend = GpuBackend::Drm;
         profile.clipboard = ClipboardPolicy::Disabled;
         let disabled_spec = build_launch_spec(
             &profile,
@@ -1271,6 +1276,8 @@ mod tests {
         assert_eq!(disabled_spec.wl_proxy_binary_path, None);
         assert!(disabled_spec.guest_config.gpu);
         assert!(disabled_spec.gpu_drm);
+        assert_eq!(disabled_spec.guest_config.gpu_backend, GpuBackend::Drm);
+        assert_eq!(disabled_spec.gpu_backend, GpuBackend::Drm);
         assert_eq!(
             disabled_spec.guest_config.clipboard,
             ClipboardPolicy::Disabled

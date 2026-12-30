@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    ClipboardPolicy, NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec,
-    default_home_dir, default_profile_path, default_runtime_dir, default_state_dir,
+    ClipboardPolicy, GpuBackend, NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo,
+    VmmLaunchSpec, default_home_dir, default_profile_path, default_runtime_dir, default_state_dir,
     parse_mount_arg, parse_profile_kdl, profile_audio_path, profile_grants_dir, profile_log_path,
     profile_passt_path, profile_portal_path, profile_proxy_path, profile_socket_path,
     profile_vsock_path, profile_wayland_path, validate_normalized_abs_path, validate_profile,
@@ -99,6 +99,21 @@ impl From<CliClipboardPolicy> for ClipboardPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliGpuBackend {
+    Venus,
+    Drm,
+}
+
+impl From<CliGpuBackend> for GpuBackend {
+    fn from(backend: CliGpuBackend) -> Self {
+        match backend {
+            CliGpuBackend::Venus => GpuBackend::Venus,
+            CliGpuBackend::Drm => GpuBackend::Drm,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Profile name (loads ~/.config/microbox/profiles/<profile>.kdl if present).
@@ -132,9 +147,13 @@ struct RunArgs {
     #[arg(long)]
     wayland: bool,
 
-    /// Enable DRM GPU native-context acceleration (virtio-gpu DRM capset).
+    /// Enable GPU acceleration (virtio-gpu Venus + Zink by default; see --gpu-backend).
     #[arg(long)]
     gpu: bool,
+
+    /// GPU acceleration backend (venus, drm).
+    #[arg(long = "gpu-backend", value_name = "BACKEND")]
+    gpu_backend: Option<CliGpuBackend>,
 
     /// Clipboard and drag-and-drop policy (focused-paste, bidirectional, disabled).
     #[arg(long, value_name = "MODE")]
@@ -411,6 +430,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || !args.allow_hosts.is_empty()
         || args.wayland
         || args.gpu
+        || args.gpu_backend.is_some()
         || args.clipboard.is_some()
         || args.audio
         || args.microphone
@@ -442,6 +462,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     }
     if args.gpu {
         profile.gpu = true;
+    }
+    if let Some(backend) = args.gpu_backend {
+        profile.gpu_backend = backend.into();
     }
     if let Some(cb) = args.clipboard {
         profile.clipboard = cb.into();
@@ -479,7 +502,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser apply only on initial VM boot",
                 profile.name
             );
         }
@@ -698,6 +721,8 @@ mod tests {
             "*.github.com",
             "--wayland",
             "--gpu",
+            "--gpu-backend",
+            "drm",
             "--clipboard",
             "bidirectional",
             "--audio",
@@ -726,6 +751,8 @@ mod tests {
         assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
         assert!(args.wayland);
         assert!(args.gpu);
+        assert!(matches!(args.gpu_backend, Some(CliGpuBackend::Drm)));
+        assert_eq!(GpuBackend::from(args.gpu_backend.unwrap()), GpuBackend::Drm);
         assert!(args.audio);
         assert!(args.microphone);
         assert!(args.open_uri);
