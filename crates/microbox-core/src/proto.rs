@@ -1,0 +1,327 @@
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_FRAME_LEN: usize = 1024 * 1024; // 1 MiB
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    ControlJson = 1,
+    StdinData = 2,
+    StdoutData = 3,
+    StderrData = 4,
+}
+
+impl TryFrom<u8> for FrameKind {
+    type Error = io::Error;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::ControlJson),
+            2 => Ok(Self::StdinData),
+            3 => Ok(Self::StdoutData),
+            4 => Ok(Self::StderrData),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown frame kind: {other}"),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecParams {
+    pub command: Vec<String>,
+    pub workdir: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub tty: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestProcInfo {
+    pub id: u64,
+    pub pid: i32,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum GuestControl {
+    // Host -> Guest
+    Exec(ExecParams),
+    StdinEof,
+    Resize { cols: u16, rows: u16 },
+    Signal { sig: i32 },
+    Status,
+    Shutdown,
+    // Guest -> Host
+    Started { id: u64, pid: i32 },
+    Exited { code: i32 },
+    StatusReply { active_procs: Vec<GuestProcInfo> },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub profile: String,
+    pub supervisor_pid: u32,
+    pub vmm_pid: u32,
+    pub active_procs: Vec<GuestProcInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum HostControl {
+    // CLI -> Supervisor
+    Exec(ExecParams),
+    StdinEof,
+    Resize { cols: u16, rows: u16 },
+    Signal { sig: i32 },
+    Status,
+    Stop { force: bool },
+    // Supervisor -> CLI
+    Started { id: u64, pid: i32 },
+    Exited { code: i32 },
+    StatusReply(SessionInfo),
+    Stopped,
+    Error { message: String },
+}
+
+/// Writes a binary-framed message (`[u8 kind][u32 be len][payload]`), rejecting payloads over `MAX_FRAME_LEN`.
+pub fn write_frame<W: Write>(w: &mut W, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "frame payload length {} exceeds maximum {MAX_FRAME_LEN}",
+                payload.len()
+            ),
+        ));
+    }
+
+    let len_bytes = (payload.len() as u32).to_be_bytes();
+    let header = [
+        kind as u8,
+        len_bytes[0],
+        len_bytes[1],
+        len_bytes[2],
+        len_bytes[3],
+    ];
+    w.write_all(&header)?;
+    w.write_all(payload)?;
+    Ok(())
+}
+
+/// Reads a single binary-framed message, returning `Ok(None)` only on clean EOF at header byte 0.
+pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(FrameKind, Vec<u8>)>> {
+    let mut kind_buf = [0u8; 1];
+    loop {
+        match r.read(&mut kind_buf) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+
+    let kind = FrameKind::try_from(kind_buf[0])?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {len} exceeds maximum {MAX_FRAME_LEN}"),
+        ));
+    }
+
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(Some((kind, payload)))
+}
+
+/// Serializes `msg` as JSON and writes it in a `FrameKind::ControlJson` frame.
+pub fn write_json_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
+    let payload =
+        serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_frame(w, FrameKind::ControlJson, &payload)
+}
+
+/// Reads a frame and deserializes it as JSON, rejecting non-`ControlJson` frames or invalid JSON.
+pub fn read_json_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
+    let Some((kind, payload)) = read_frame(r)? else {
+        return Ok(None);
+    };
+    if kind != FrameKind::ControlJson {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected ControlJson frame, got {kind:?}"),
+        ));
+    }
+    let msg = serde_json::from_slice(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn frame_roundtrip_eof_and_size_limit() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::StdinData, b"hello").expect("write stdin frame");
+        write_frame(&mut buf, FrameKind::StdoutData, b"").expect("write empty stdout frame");
+        write_frame(&mut buf, FrameKind::StderrData, b"err").expect("write stderr frame");
+
+        let mut cursor = Cursor::new(&buf);
+        assert_eq!(
+            read_frame(&mut cursor).expect("read stdin"),
+            Some((FrameKind::StdinData, b"hello".to_vec()))
+        );
+        assert_eq!(
+            read_frame(&mut cursor).expect("read empty stdout"),
+            Some((FrameKind::StdoutData, Vec::new()))
+        );
+        assert_eq!(
+            read_frame(&mut cursor).expect("read stderr"),
+            Some((FrameKind::StderrData, b"err".to_vec()))
+        );
+        assert_eq!(read_frame(&mut cursor).expect("clean EOF"), None);
+
+        // Oversized write rejected with InvalidInput
+        let oversized = vec![0u8; MAX_FRAME_LEN + 1];
+        let err = write_frame(&mut Vec::new(), FrameKind::StdinData, &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Oversized read rejected with InvalidData
+        let mut bad_len = vec![FrameKind::StdinData as u8];
+        bad_len.extend_from_slice(&((MAX_FRAME_LEN as u32) + 1).to_be_bytes());
+        let err = read_frame(&mut Cursor::new(&bad_len)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Unknown FrameKind rejected with InvalidData
+        let mut bad_kind = vec![99u8];
+        bad_kind.extend_from_slice(&0u32.to_be_bytes());
+        let err = read_frame(&mut Cursor::new(&bad_kind)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Partial header rejected with UnexpectedEof
+        let err = read_frame(&mut Cursor::new(&[FrameKind::StdinData as u8, 0, 0])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Partial body rejected with UnexpectedEof
+        let mut partial_body = vec![FrameKind::StdoutData as u8];
+        partial_body.extend_from_slice(&5u32.to_be_bytes());
+        partial_body.extend_from_slice(b"abc");
+        let err = read_frame(&mut Cursor::new(&partial_body)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Non-ControlJson frame rejected by read_json_frame
+        let mut data_frame = Vec::new();
+        write_frame(&mut data_frame, FrameKind::StdoutData, b"{}").unwrap();
+        let err = read_json_frame::<_, GuestControl>(&mut Cursor::new(&data_frame)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn guest_and_host_control_json_roundtrip() {
+        let mut env = BTreeMap::new();
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        let exec_params = ExecParams {
+            command: vec!["/bin/sh".to_string(), "-i".to_string()],
+            workdir: PathBuf::from("/workspace"),
+            env,
+            tty: true,
+            cols: 120,
+            rows: 40,
+        };
+
+        let guest_msgs = vec![
+            GuestControl::Exec(exec_params.clone()),
+            GuestControl::StdinEof,
+            GuestControl::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            GuestControl::Signal { sig: 15 },
+            GuestControl::Status,
+            GuestControl::Shutdown,
+            GuestControl::Started { id: 7, pid: 1234 },
+            GuestControl::Exited { code: 42 },
+            GuestControl::StatusReply {
+                active_procs: vec![GuestProcInfo {
+                    id: 7,
+                    pid: 1234,
+                    command: vec!["/bin/sh".to_string()],
+                }],
+            },
+            GuestControl::Error {
+                message: "boom".to_string(),
+            },
+        ];
+
+        let mut buf = Vec::new();
+        for msg in &guest_msgs {
+            write_json_frame(&mut buf, msg).expect("write GuestControl");
+        }
+        let mut cursor = Cursor::new(&buf);
+        for expected in &guest_msgs {
+            let decoded: Option<GuestControl> =
+                read_json_frame(&mut cursor).expect("read GuestControl");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, GuestControl>(&mut cursor).expect("EOF"),
+            None
+        );
+
+        let host_msgs = vec![
+            HostControl::Exec(exec_params),
+            HostControl::StdinEof,
+            HostControl::Resize { cols: 80, rows: 24 },
+            HostControl::Signal { sig: 2 },
+            HostControl::Status,
+            HostControl::Stop { force: true },
+            HostControl::Started { id: 1, pid: 55 },
+            HostControl::Exited { code: 0 },
+            HostControl::StatusReply(SessionInfo {
+                profile: "dev".to_string(),
+                supervisor_pid: 100,
+                vmm_pid: 101,
+                active_procs: vec![GuestProcInfo {
+                    id: 1,
+                    pid: 55,
+                    command: vec!["/bin/bash".to_string()],
+                }],
+            }),
+            HostControl::Stopped,
+            HostControl::Error {
+                message: "failed".to_string(),
+            },
+        ];
+
+        let mut buf = Vec::new();
+        for msg in &host_msgs {
+            write_json_frame(&mut buf, msg).expect("write HostControl");
+        }
+        let mut cursor = Cursor::new(&buf);
+        for expected in &host_msgs {
+            let decoded: Option<HostControl> =
+                read_json_frame(&mut cursor).expect("read HostControl");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, HostControl>(&mut cursor).expect("EOF"),
+            None
+        );
+    }
+}

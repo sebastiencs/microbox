@@ -10,6 +10,10 @@ pub const SANDBOX_GID: u32 = 1000;
 pub const SANDBOX_USER: &str = "sandbox";
 pub const SANDBOX_HOME: &str = "/home/sandbox";
 pub const KRUN_EXIT_CODE_IOCTL: u32 = 0x7602;
+pub const VSOCK_EXEC_PORT: u32 = 5000;
+pub const VSOCK_GUEST_CID: u64 = 3;
+pub const VSOCK_PROXY_LIMIT: u32 = 64;
+pub const VSOCK_SEND_QUEUE_BUDGET: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMount {
@@ -32,6 +36,8 @@ pub struct GuestLaunchConfig {
     pub mounts: Vec<GuestMount>,
     pub timezone_link: Option<String>, // normalized absolute path, e.g. "/usr/share/zoneinfo/Europe/Paris"
     pub has_ld_so_cache: bool,
+    #[serde(default)]
+    pub session_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +56,10 @@ pub struct VmmLaunchSpec {
     pub ld_so_cache_path: Option<PathBuf>,
     pub guest_config: GuestLaunchConfig,
     pub fs_shares: Vec<VmmFsShare>,
+    #[serde(default)]
+    pub vsock_exec_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub console_log_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -87,6 +97,7 @@ mod tests {
             ],
             timezone_link: Some("/usr/share/zoneinfo/Europe/Paris".to_string()),
             has_ld_so_cache: true,
+            session_mode: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -114,6 +125,8 @@ mod tests {
                     fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
                 },
             ],
+            vsock_exec_socket: None,
+            console_log_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -133,6 +146,7 @@ mod tests {
             mounts: vec![],
             timezone_link: None,
             has_ld_so_cache: false,
+            session_mode: true,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =

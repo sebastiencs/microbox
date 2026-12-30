@@ -123,7 +123,8 @@ pub fn validate_profile_name(name: &str) -> Result<(), ProfileError> {
     Ok(())
 }
 
-fn validate_normalized_abs_path(path: &Path, field: &'static str) -> Result<(), ProfileError> {
+/// Validates that `path` is absolute and contains no `.` or `..` components.
+pub fn validate_normalized_abs_path(path: &Path, field: &'static str) -> Result<(), ProfileError> {
     if !path.is_absolute() {
         return Err(ProfileError::InvalidValue {
             field,
@@ -310,6 +311,43 @@ pub fn default_home_dir(name: &str) -> Result<PathBuf, ProfileError> {
 pub fn default_state_dir(name: &str) -> Result<PathBuf, ProfileError> {
     validate_profile_name(name)?;
     Ok(xdg_data_root()?.join("microbox").join("state").join(name))
+}
+
+/// Returns the default runtime directory for Session VM sockets and locks.
+pub fn default_runtime_dir(uid: u32) -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("microbox"),
+        None => PathBuf::from(format!("/tmp/microbox-{uid}")),
+    }
+}
+
+fn profile_runtime_file(
+    runtime_dir: &Path,
+    name: &str,
+    extension: &str,
+) -> Result<PathBuf, ProfileError> {
+    validate_profile_name(name)?;
+    Ok(runtime_dir.join(format!("{name}.{extension}")))
+}
+
+/// Returns the supervisor Unix control socket path `<runtime_dir>/<name>.sock`.
+pub fn profile_socket_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "sock")
+}
+
+/// Returns the host-side vsock Unix listener path `<runtime_dir>/<name>.vsock`.
+pub fn profile_vsock_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "vsock")
+}
+
+/// Returns the supervisor exclusive lock file path `<runtime_dir>/<name>.lock`.
+pub fn profile_lock_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "lock")
+}
+
+/// Returns the VM console log file path `<runtime_dir>/<name>.log`.
+pub fn profile_log_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "log")
 }
 
 #[cfg(feature = "kdl")]
@@ -852,6 +890,41 @@ mod tests {
             assert!(h.ends_with("microbox/homes/dev"));
             let s = default_state_dir("dev").expect("default_state_dir");
             assert!(s.ends_with("microbox/state/dev"));
+        }
+    }
+
+    #[test]
+    fn runtime_paths_validate_profile_name() {
+        let runtime_dir = Path::new("/run/user/1000/microbox");
+        assert_eq!(
+            profile_socket_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.sock")
+        );
+        assert_eq!(
+            profile_vsock_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.vsock")
+        );
+        assert_eq!(
+            profile_lock_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.lock")
+        );
+        assert_eq!(
+            profile_log_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.log")
+        );
+
+        for invalid in ["", ".", "..", "../escape", "foo/bar"] {
+            assert!(profile_socket_path(runtime_dir, invalid).is_err());
+            assert!(profile_vsock_path(runtime_dir, invalid).is_err());
+            assert!(profile_lock_path(runtime_dir, invalid).is_err());
+            assert!(profile_log_path(runtime_dir, invalid).is_err());
+        }
+
+        let fallback = default_runtime_dir(1000);
+        if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|v| !v.is_empty()) {
+            assert!(fallback.ends_with("microbox"));
+        } else {
+            assert_eq!(fallback, PathBuf::from("/tmp/microbox-1000"));
         }
     }
 }
