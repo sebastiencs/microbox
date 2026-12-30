@@ -1,20 +1,37 @@
+mod session_client;
+mod session_daemon;
 mod supervisor;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    NetworkMode, Profile, default_home_dir, default_profile_path, default_state_dir,
-    parse_mount_arg, parse_profile_kdl, validate_profile, validate_profile_name,
+    NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, default_home_dir,
+    default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
+    parse_profile_kdl, profile_log_path, profile_socket_path, profile_vsock_path,
+    validate_normalized_abs_path, validate_profile, validate_profile_name,
 };
 
-use crate::supervisor::{
-    SupervisorError, build_launch_spec, ensure_machine_id, probe_host_etc,
-    probe_host_timezone_link, spawn_and_wait_vmm,
+use crate::session_client::{
+    build_exec_params, query_session_status, run_exec_over_socket, stop_session,
 };
+use crate::session_daemon::run_supervisor;
+use crate::supervisor::{
+    SupervisorError, build_launch_spec, create_spec_memfd, ensure_machine_id, io_err,
+    probe_host_etc, probe_host_timezone_link,
+};
+
+const SUPERVISOR_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,8 +45,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run a command inside a microVM profile.
+    /// Run a command inside a microVM profile (auto-attaches if already running).
     Run(RunArgs),
+    /// Execute a command inside an already-running Session VM.
+    Exec(ExecArgs),
+    /// List active Session VMs.
+    Ps,
+    /// Stop a running Session VM.
+    Stop(StopArgs),
+    /// Internal per-profile Session VM supervisor daemon.
+    #[command(name = "__supervisor", hide = true)]
+    Supervisor(SupervisorArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -85,6 +111,42 @@ struct RunArgs {
     /// Command and arguments to run inside the guest (after --).
     #[arg(last = true, value_name = "CMD")]
     cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ExecArgs {
+    /// Profile name of the running Session VM.
+    profile: String,
+
+    /// Guest working directory inside the sandbox.
+    #[arg(long, value_name = "PATH")]
+    workdir: Option<PathBuf>,
+
+    /// Command and arguments to run inside the guest (after --).
+    #[arg(last = true, required = true, value_name = "CMD")]
+    cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct StopArgs {
+    /// Profile name of the running Session VM.
+    profile: String,
+
+    /// Immediately kill microbox-vmm (SIGKILL) instead of requesting graceful shutdown.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct SupervisorArgs {
+    #[arg(long)]
+    profile: String,
+
+    #[arg(long)]
+    vmm: PathBuf,
+
+    #[arg(long)]
+    spec_fd: RawFd,
 }
 
 fn resolve_binary(
@@ -153,7 +215,103 @@ fn load_or_synthesize_profile(args: &RunArgs) -> Result<Profile, SupervisorError
     }
 }
 
+fn map_not_running(profile: &str, err: SupervisorError) -> SupervisorError {
+    match &err {
+        SupervisorError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            SupervisorError::SessionNotRunning(profile.to_string())
+        }
+        _ => err,
+    }
+}
+
+fn spawn_detached_supervisor(
+    profile_name: &str,
+    vmm_bin: &PathBuf,
+    spec: &microbox_core::VmmLaunchSpec,
+    sock_path: &PathBuf,
+) -> Result<(), SupervisorError> {
+    let memfd = create_spec_memfd(spec)?;
+    let current_exe =
+        std::env::current_exe().map_err(|e| io_err("resolve current executable", e))?;
+
+    let mut cmd = Command::new(&current_exe);
+    cmd.arg("__supervisor")
+        .arg("--profile")
+        .arg(profile_name)
+        .arg("--vmm")
+        .arg(vmm_bin)
+        .arg("--spec-fd")
+        .arg(memfd.as_raw_fd().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut supervisor_child = cmd
+        .spawn()
+        .map_err(|e| io_err(format!("spawn supervisor `{}`", current_exe.display()), e))?;
+    drop(memfd);
+
+    let deadline = Instant::now() + SUPERVISOR_WAIT_TIMEOUT;
+    let mut check_child = true;
+    loop {
+        if check_child
+            && let Some(status) = supervisor_child
+                .try_wait()
+                .map_err(|e| io_err("poll supervisor status", e))?
+        {
+            if !status.success() {
+                return Err(SupervisorError::Protocol(format!(
+                    "supervisor exited prematurely with {status}"
+                )));
+            }
+            // Exit 0 means a concurrent `run` won the flock race; continue waiting for `.sock`.
+            check_child = false;
+        }
+
+        match UnixStream::connect(sock_path) {
+            Ok(_probe) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(err) => {
+                return Err(io_err(format!("connect to `{}`", sock_path.display()), err));
+            }
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SupervisorError::SessionStartupTimeout(
+                profile_name.to_string(),
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(SupervisorError::SessionStartupTimeout(
+                profile_name.to_string(),
+            ));
+        }
+        thread::sleep(remaining.min(SUPERVISOR_POLL_INTERVAL));
+    }
+}
+
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
+    let passed_boot_overrides =
+        args.vcpus.is_some() || args.memory.is_some() || !args.mounts.is_empty();
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -179,8 +337,27 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
 
     if profile.network != NetworkMode::None {
         eprintln!(
-            "note: networking is disabled in M1 (offline mode); M2b adds isolated networking"
+            "note: networking is disabled in M2a (offline mode); M2b adds isolated networking"
         );
+    }
+
+    let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
+    let sock_path = profile_socket_path(&runtime_dir, &profile.name)?;
+
+    let exec_workdir = profile
+        .workdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(SANDBOX_HOME));
+    let exec_params = build_exec_params(profile.command.clone(), exec_workdir, profile.env.clone());
+
+    if UnixStream::connect(&sock_path).is_ok() {
+        if passed_boot_overrides {
+            eprintln!(
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount apply only on initial VM boot",
+                profile.name
+            );
+        }
+        return run_exec_over_socket(&sock_path, exec_params);
     }
 
     let vmm_bin = resolve_binary("microbox-vmm", args.vmm, "MICROBOX_VMM")?;
@@ -199,6 +376,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let host_etc = probe_host_etc();
     let host_tz = probe_host_timezone_link();
 
+    let vsock_path = profile_vsock_path(&runtime_dir, &profile.name)?;
+    let log_path = profile_log_path(&runtime_dir, &profile.name)?;
+
     let spec = build_launch_spec(
         &profile,
         &home_dir,
@@ -206,21 +386,115 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         init_bin,
         host_tz,
         &host_etc,
+        true,
+        Some(vsock_path),
+        Some(log_path),
     )?;
 
-    spawn_and_wait_vmm(&vmm_bin, &spec)
+    spawn_detached_supervisor(&profile.name, &vmm_bin, &spec, &sock_path)?;
+    run_exec_over_socket(&sock_path, exec_params)
+}
+
+fn exec_command(args: ExecArgs) -> Result<i32, SupervisorError> {
+    validate_profile_name(&args.profile)?;
+    if args.cmd.is_empty() || args.cmd[0].is_empty() {
+        return Err(ProfileError::InvalidValue {
+            field: "command",
+            reason: "command must not be empty".to_string(),
+        }
+        .into());
+    }
+    let workdir = match args.workdir {
+        Some(path) => {
+            validate_normalized_abs_path(&path, "workdir")?;
+            path
+        }
+        None => PathBuf::from(SANDBOX_HOME),
+    };
+
+    let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
+    let sock_path = profile_socket_path(&runtime_dir, &args.profile)?;
+    let params = build_exec_params(args.cmd, workdir, BTreeMap::new());
+    run_exec_over_socket(&sock_path, params).map_err(|err| map_not_running(&args.profile, err))
+}
+
+fn ps_command() -> Result<(), SupervisorError> {
+    println!(
+        "{:<16} {:<12} {:<10} {}",
+        "PROFILE", "SUPERVISOR", "VMM", "PROCS"
+    );
+
+    let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
+    let entries = match fs::read_dir(&runtime_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(io_err(
+                format!("read runtime directory `{}`", runtime_dir.display()),
+                err,
+            ));
+        }
+    };
+
+    let mut sessions: Vec<SessionInfo> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("read runtime directory entry", e))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        match query_session_status(&path) {
+            Ok(info) => sessions.push(info),
+            Err(SupervisorError::Io { ref source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(err) => {
+                eprintln!("warning: query `{}`: {err}", path.display());
+            }
+        }
+    }
+
+    sessions.sort_by(|a, b| a.profile.cmp(&b.profile));
+    for info in sessions {
+        println!(
+            "{:<16} {:<12} {:<10} {}",
+            info.profile,
+            info.supervisor_pid,
+            info.vmm_pid,
+            info.active_procs.len()
+        );
+    }
+
+    Ok(())
+}
+
+fn stop_command(args: StopArgs) -> Result<(), SupervisorError> {
+    validate_profile_name(&args.profile)?;
+    let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
+    let sock_path = profile_socket_path(&runtime_dir, &args.profile)?;
+    stop_session(&sock_path, args.force).map_err(|err| map_not_running(&args.profile, err))
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Run(args) => match run_command(args) {
-            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
-            Err(err) => {
-                eprintln!("microbox: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    let result = match cli.command {
+        Commands::Run(args) => run_command(args),
+        Commands::Exec(args) => exec_command(args),
+        Commands::Ps => ps_command().map(|()| 0),
+        Commands::Stop(args) => stop_command(args).map(|()| 0),
+        Commands::Supervisor(args) => {
+            run_supervisor(&args.profile, &args.vmm, args.spec_fd).map(|()| 0)
+        }
+    };
+
+    match result {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("microbox: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -251,7 +525,9 @@ mod tests {
         ])
         .expect("parse CLI");
 
-        let Commands::Run(args) = cli.command;
+        let Commands::Run(args) = cli.command else {
+            panic!("expected Commands::Run");
+        };
         assert_eq!(args.profile, "devbox");
         assert_eq!(args.mounts, vec!["/tmp/a:/workspace:ro"]);
         assert_eq!(args.workdir, Some(PathBuf::from("/workspace")));
@@ -259,5 +535,62 @@ mod tests {
         assert_eq!(args.memory, Some(4096));
         assert!(matches!(args.net, Some(CliNetworkMode::Internet)));
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
+    }
+
+    #[test]
+    fn cli_parses_exec_ps_and_stop_subcommands() {
+        let exec_cli = Cli::try_parse_from([
+            "microbox",
+            "exec",
+            "devbox",
+            "--workdir",
+            "/workspace",
+            "--",
+            "/usr/bin/id",
+            "-u",
+        ])
+        .expect("parse exec");
+        let Commands::Exec(exec_args) = exec_cli.command else {
+            panic!("expected Commands::Exec");
+        };
+        assert_eq!(exec_args.profile, "devbox");
+        assert_eq!(exec_args.workdir, Some(PathBuf::from("/workspace")));
+        assert_eq!(exec_args.cmd, vec!["/usr/bin/id", "-u"]);
+
+        let ps_cli = Cli::try_parse_from(["microbox", "ps"]).expect("parse ps");
+        assert!(matches!(ps_cli.command, Commands::Ps));
+
+        let stop_cli = Cli::try_parse_from(["microbox", "stop", "devbox"]).expect("parse stop");
+        let Commands::Stop(stop_args) = stop_cli.command else {
+            panic!("expected Commands::Stop");
+        };
+        assert_eq!(stop_args.profile, "devbox");
+        assert!(!stop_args.force);
+
+        let force_stop_cli = Cli::try_parse_from(["microbox", "stop", "devbox", "--force"])
+            .expect("parse stop --force");
+        let Commands::Stop(force_stop_args) = force_stop_cli.command else {
+            panic!("expected Commands::Stop");
+        };
+        assert_eq!(force_stop_args.profile, "devbox");
+        assert!(force_stop_args.force);
+
+        let sup_cli = Cli::try_parse_from([
+            "microbox",
+            "__supervisor",
+            "--profile",
+            "devbox",
+            "--vmm",
+            "/usr/bin/microbox-vmm",
+            "--spec-fd",
+            "5",
+        ])
+        .expect("parse __supervisor");
+        let Commands::Supervisor(sup_args) = sup_cli.command else {
+            panic!("expected Commands::Supervisor");
+        };
+        assert_eq!(sup_args.profile, "devbox");
+        assert_eq!(sup_args.vmm, PathBuf::from("/usr/bin/microbox-vmm"));
+        assert_eq!(sup_args.spec_fd, 5);
     }
 }

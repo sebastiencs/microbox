@@ -1,18 +1,13 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use microbox_core::{
     GuestLaunchConfig, GuestMount, MountAccess, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME,
     SANDBOX_UID, VmmFsShare, VmmLaunchSpec,
 };
-
-static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
@@ -28,6 +23,12 @@ pub enum SupervisorError {
     BinaryNotFound(String),
     #[error("invalid host path `{0}`: does not exist or is not a directory")]
     InvalidHostDir(PathBuf),
+    #[error("no running session for profile `{0}`")]
+    SessionNotRunning(String),
+    #[error("session protocol error: {0}")]
+    Protocol(String),
+    #[error("timed out waiting for session `{0}` to start")]
+    SessionStartupTimeout(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -38,7 +39,7 @@ pub struct HostEtcPaths {
     pub ld_so_cache: Option<PathBuf>,
 }
 
-fn io_err(context: impl Into<String>, source: io::Error) -> SupervisorError {
+pub(crate) fn io_err(context: impl Into<String>, source: io::Error) -> SupervisorError {
     SupervisorError::Io {
         context: context.into(),
         source,
@@ -211,6 +212,7 @@ pub fn ensure_machine_id(state_dir: &Path) -> Result<String, SupervisorError> {
 }
 
 /// Builds the complete [`VmmLaunchSpec`] for `microbox-vmm` from a validated [`Profile`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_launch_spec(
     profile: &Profile,
     home_dir: &Path,
@@ -218,6 +220,9 @@ pub fn build_launch_spec(
     init_path: PathBuf,
     host_timezone_link: Option<String>,
     host_etc: &HostEtcPaths,
+    session_mode: bool,
+    vsock_exec_socket: Option<PathBuf>,
+    console_log_path: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -332,6 +337,7 @@ pub fn build_launch_spec(
         mounts: guest_mounts,
         timezone_link,
         has_ld_so_cache: ld_so_cache_path.is_some(),
+        session_mode,
     };
 
     Ok(VmmLaunchSpec {
@@ -341,70 +347,12 @@ pub fn build_launch_spec(
         ld_so_cache_path,
         guest_config,
         fs_shares,
+        vsock_exec_socket,
+        console_log_path,
     })
 }
 
-extern "C" fn forward_signal(sig: libc::c_int) {
-    let pid = CHILD_PID.load(Ordering::Acquire);
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid, sig);
-        }
-    }
-}
-
-struct SignalForwardGuard {
-    prev_sigint: Option<libc::sigaction>,
-    prev_sigterm: Option<libc::sigaction>,
-}
-
-impl SignalForwardGuard {
-    fn install() -> Result<Self, SupervisorError> {
-        let mut new_action: libc::sigaction = unsafe { std::mem::zeroed() };
-        new_action.sa_sigaction = forward_signal as *const () as libc::sighandler_t;
-        new_action.sa_flags = libc::SA_RESTART;
-        unsafe {
-            libc::sigemptyset(&mut new_action.sa_mask);
-        }
-
-        let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sigaction(libc::SIGINT, &new_action, &mut prev_sigint) } < 0 {
-            return Err(io_err("install SIGINT handler", io::Error::last_os_error()));
-        }
-
-        let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sigaction(libc::SIGTERM, &new_action, &mut prev_sigterm) } < 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
-            }
-            return Err(io_err("install SIGTERM handler", err));
-        }
-
-        Ok(Self {
-            prev_sigint: Some(prev_sigint),
-            prev_sigterm: Some(prev_sigterm),
-        })
-    }
-}
-
-impl Drop for SignalForwardGuard {
-    fn drop(&mut self) {
-        CHILD_PID.store(0, Ordering::Release);
-        if let Some(prev) = self.prev_sigint.take() {
-            unsafe {
-                libc::sigaction(libc::SIGINT, &prev, std::ptr::null_mut());
-            }
-        }
-        if let Some(prev) = self.prev_sigterm.take() {
-            unsafe {
-                libc::sigaction(libc::SIGTERM, &prev, std::ptr::null_mut());
-            }
-        }
-    }
-}
-
-fn create_spec_memfd(spec: &VmmLaunchSpec) -> Result<OwnedFd, SupervisorError> {
+pub(crate) fn create_spec_memfd(spec: &VmmLaunchSpec) -> Result<OwnedFd, SupervisorError> {
     let spec_bytes = serde_json::to_vec(spec).map_err(|e| {
         io_err(
             "serialize VmmLaunchSpec",
@@ -428,48 +376,12 @@ fn create_spec_memfd(spec: &VmmLaunchSpec) -> Result<OwnedFd, SupervisorError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd_num) })
 }
 
-/// Spawns `microbox-vmm --spec-fd <fd>` with an inheritable `memfd`, forwards `SIGINT`/`SIGTERM`,
-/// reaps the child process, and returns its exit code (or `128 + signal`).
-pub fn spawn_and_wait_vmm(vmm_bin: &Path, spec: &VmmLaunchSpec) -> Result<i32, SupervisorError> {
-    let memfd = create_spec_memfd(spec)?;
-    let sig_guard = SignalForwardGuard::install()?;
-
-    let mut cmd = Command::new(vmm_bin);
-    cmd.arg("--spec-fd")
-        .arg(memfd.as_raw_fd().to_string())
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io_err(format!("spawn `{}`", vmm_bin.display()), e))?;
-
-    let child_pid = i32::try_from(child.id()).unwrap_or(0);
-    CHILD_PID.store(child_pid, Ordering::Release);
-
-    // Close the parent copy of the memfd now that the child inherited it.
-    drop(memfd);
-
-    let status = child
-        .wait()
-        .map_err(|e| io_err(format!("wait for `{}`", vmm_bin.display()), e))?;
-
-    drop(sig_guard);
-
-    if let Some(code) = status.code() {
-        Ok(code)
-    } else if let Some(sig) = status.signal() {
-        Ok(128 + sig)
-    } else {
-        Ok(1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use microbox_core::{MountSpec, NetworkMode};
@@ -641,6 +553,9 @@ mod tests {
             PathBuf::from("/opt/microbox/microbox-init"),
             Some("/usr/share/zoneinfo/Europe/Paris".to_string()),
             &host_etc,
+            false,
+            None,
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -757,8 +672,20 @@ mod tests {
             PathBuf::from("/opt/microbox/microbox-init"),
             Some("/usr/share/zoneinfo/UTC".to_string()),
             &host_etc,
+            true,
+            Some(PathBuf::from("/run/user/1000/microbox/alpine.vsock")),
+            Some(PathBuf::from("/run/user/1000/microbox/alpine.log")),
         )
         .expect("build Custom rootfs spec");
+        assert!(spec.guest_config.session_mode);
+        assert_eq!(
+            spec.vsock_exec_socket,
+            Some(PathBuf::from("/run/user/1000/microbox/alpine.vsock"))
+        );
+        assert_eq!(
+            spec.console_log_path,
+            Some(PathBuf::from("/run/user/1000/microbox/alpine.log"))
+        );
 
         let rootfs_share = spec
             .fs_shares
@@ -806,24 +733,19 @@ mod tests {
                 PathBuf::from("/opt/microbox/microbox-init"),
                 None,
                 &host_etc,
+                false,
+                None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
     }
 
     #[test]
-    fn spawn_and_wait_vmm_passes_spec_over_memfd_and_returns_exit_code() {
-        let tmp = TempDir::new("spawn-vmm");
+    fn create_spec_memfd_writes_inheritable_json_spec_at_offset_zero() {
+        let tmp = TempDir::new("spec-memfd");
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
-
-        let fake_vmm = tmp.path().join("fake-vmm.sh");
-        fs::write(
-            &fake_vmm,
-            "#!/usr/bin/env bash\nset -euo pipefail\n[[ \"$1\" == \"--spec-fd\" ]]\nfd=\"$2\"\neval \"cat <&${fd}\" | grep -q '\"hostname\":\"vmm-test\"'\nexit 42\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_vmm, Permissions::from_mode(0o755)).unwrap();
 
         let profile = Profile {
             name: "vmm-test".to_string(),
@@ -844,10 +766,23 @@ mod tests {
             PathBuf::from("/opt/microbox/microbox-init"),
             None,
             &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("vmm-test.vsock")),
+            Some(tmp.path().join("vmm-test.log")),
         )
         .unwrap();
 
-        let code = spawn_and_wait_vmm(&fake_vmm, &spec).expect("spawn fake vmm");
-        assert_eq!(code, 42);
+        let memfd = create_spec_memfd(&spec).expect("create spec memfd");
+        let flags = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "fcntl F_GETFD failed");
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "spec memfd must be inheritable"
+        );
+
+        let file = File::from(memfd);
+        let decoded: VmmLaunchSpec = serde_json::from_reader(file).expect("decode memfd spec");
+        assert_eq!(decoded, spec);
     }
 }
