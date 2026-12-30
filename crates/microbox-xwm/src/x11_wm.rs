@@ -14,7 +14,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::wl_proxy::{ToplevelParams, WlProxyState};
+use crate::wl_proxy::{SelectionKind, ToplevelParams, WlProxyState};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -54,6 +54,8 @@ pub struct X11Atoms {
     pub string: Atom,
     pub text: Atom,
     pub microbox_clip_prop: Atom,
+    pub primary: Atom,
+    pub microbox_primary_prop: Atom,
     pub incr: Atom,
     pub multiple: Atom,
     pub save_targets: Atom,
@@ -118,6 +120,8 @@ impl X11Atoms {
         let string = conn.intern_atom(false, b"STRING").map_err(map_send)?;
         let text = conn.intern_atom(false, b"TEXT").map_err(map_send)?;
         let microbox_clip_prop = conn.intern_atom(false, b"_MICROBOX_CLIPBOARD").map_err(map_send)?;
+        let primary = conn.intern_atom(false, b"PRIMARY").map_err(map_send)?;
+        let microbox_primary_prop = conn.intern_atom(false, b"_MICROBOX_PRIMARY").map_err(map_send)?;
         let incr = conn.intern_atom(false, b"INCR").map_err(map_send)?;
         let multiple = conn.intern_atom(false, b"MULTIPLE").map_err(map_send)?;
         let save_targets = conn.intern_atom(false, b"SAVE_TARGETS").map_err(map_send)?;
@@ -253,6 +257,14 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("_MICROBOX_CLIPBOARD", e))?
                 .atom,
+            primary: primary
+                .reply()
+                .map_err(|e| map_reply("PRIMARY", e))?
+                .atom,
+            microbox_primary_prop: microbox_primary_prop
+                .reply()
+                .map_err(|e| map_reply("_MICROBOX_PRIMARY", e))?
+                .atom,
             incr: incr.reply().map_err(|e| map_reply("INCR", e))?.atom,
             multiple: multiple
                 .reply()
@@ -310,16 +322,26 @@ pub struct PendingX11Paste {
 
 #[derive(Debug)]
 pub enum ClipboardIoAction {
-    /// Start a Wayland wl_data_offer.receive(mime_type, write_fd) and read into PendingX11Paste.
+    /// Start a Wayland data/primary offer receive(mime_type, write_fd) and read into PendingX11Paste.
     ReceiveFromWayland {
+        kind: SelectionKind,
         mime_type: String,
         paste: PendingX11Paste,
     },
-    /// Write bytes read from X11 selection into the Wayland wl_data_source.send FD and close it.
+    /// Write bytes read from X11 selection into the Wayland data/primary source send FD and close it.
     WriteToWayland {
         fd: OwnedFd,
         data: Vec<u8>,
     },
+}
+
+#[derive(Default)]
+struct SelectionChannel {
+    owns_x11: bool,
+    wayland_offer_mimes: Vec<String>,
+    x11_targets: Vec<Atom>,
+    active_x11_send: Option<ActiveX11Send>,
+    queued_x11_sends: VecDeque<(Atom, OwnedFd)>,
 }
 
 enum ActiveX11Send {
@@ -349,11 +371,8 @@ pub struct X11Wm<C: Connection> {
     active_window: Option<Window>,
     hovered_window: Option<Window>,
     focus_history: Vec<Window>,
-    owns_x11_clipboard: bool,
-    wayland_offer_mimes: Vec<String>,
-    x11_clipboard_targets: Vec<Atom>,
-    active_x11_send: Option<ActiveX11Send>,
-    queued_x11_sends: VecDeque<(Atom, OwnedFd)>,
+    clipboard_sel: SelectionChannel,
+    primary_sel: SelectionChannel,
     outgoing_incrs: HashMap<(Window, Atom), OutgoingIncr>,
     clipboard_actions: Vec<ClipboardIoAction>,
 }
@@ -410,6 +429,14 @@ impl<C: Connection> X11Wm<C> {
                 &conn,
                 root,
                 atoms.clipboard,
+                xfixes::SelectionEventMask::SET_SELECTION_OWNER
+                    | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
+            );
+            let _ = xfixes::select_selection_input(
+                &conn,
+                root,
+                atoms.primary,
                 xfixes::SelectionEventMask::SET_SELECTION_OWNER
                     | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
                     | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
@@ -510,11 +537,8 @@ impl<C: Connection> X11Wm<C> {
             active_window: None,
             hovered_window: None,
             focus_history: Vec::new(),
-            owns_x11_clipboard: false,
-            wayland_offer_mimes: Vec::new(),
-            x11_clipboard_targets: Vec::new(),
-            active_x11_send: None,
-            queued_x11_sends: VecDeque::new(),
+            clipboard_sel: SelectionChannel::default(),
+            primary_sel: SelectionChannel::default(),
             outgoing_incrs: HashMap::new(),
             clipboard_actions: Vec::new(),
         })
@@ -532,26 +556,67 @@ impl<C: Connection> X11Wm<C> {
         std::mem::take(&mut self.clipboard_actions)
     }
 
-    pub fn on_wayland_selection_offer(&mut self, mime_types: Vec<String>) {
-        self.wayland_offer_mimes = mime_types;
-        self.owns_x11_clipboard = true;
-        let _ = self.conn.set_selection_owner(
-            self.wm_check_window,
-            self.atoms.clipboard,
-            x11rb::CURRENT_TIME,
-        );
+    fn selection_atoms(&self, kind: SelectionKind) -> (Atom, Atom) {
+        match kind {
+            SelectionKind::Clipboard => (self.atoms.clipboard, self.atoms.microbox_clip_prop),
+            SelectionKind::Primary => (self.atoms.primary, self.atoms.microbox_primary_prop),
+        }
+    }
+
+    fn selection_kind_for_atom(&self, selection: Atom) -> Option<SelectionKind> {
+        if selection == self.atoms.clipboard {
+            Some(SelectionKind::Clipboard)
+        } else if selection == self.atoms.primary {
+            Some(SelectionKind::Primary)
+        } else {
+            None
+        }
+    }
+
+    fn selection_kind_for_prop(&self, prop: Atom) -> Option<SelectionKind> {
+        if prop == self.atoms.microbox_clip_prop {
+            Some(SelectionKind::Clipboard)
+        } else if prop == self.atoms.microbox_primary_prop {
+            Some(SelectionKind::Primary)
+        } else {
+            None
+        }
+    }
+
+    fn selection_channel(&self, kind: SelectionKind) -> &SelectionChannel {
+        match kind {
+            SelectionKind::Clipboard => &self.clipboard_sel,
+            SelectionKind::Primary => &self.primary_sel,
+        }
+    }
+
+    fn selection_channel_mut(&mut self, kind: SelectionKind) -> &mut SelectionChannel {
+        match kind {
+            SelectionKind::Clipboard => &mut self.clipboard_sel,
+            SelectionKind::Primary => &mut self.primary_sel,
+        }
+    }
+
+    pub fn on_wayland_selection_offer(&mut self, kind: SelectionKind, mime_types: Vec<String>) {
+        let (selection_atom, _) = self.selection_atoms(kind);
+        let ch = self.selection_channel_mut(kind);
+        ch.wayland_offer_mimes = mime_types;
+        ch.owns_x11 = true;
+        let _ =
+            self.conn
+                .set_selection_owner(self.wm_check_window, selection_atom, x11rb::CURRENT_TIME);
         let _ = self.conn.flush();
     }
 
-    pub fn on_wayland_selection_cleared(&mut self) {
-        self.wayland_offer_mimes.clear();
-        if self.owns_x11_clipboard {
-            self.owns_x11_clipboard = false;
-            let _ = self.conn.set_selection_owner(
-                x11rb::NONE,
-                self.atoms.clipboard,
-                x11rb::CURRENT_TIME,
-            );
+    pub fn on_wayland_selection_cleared(&mut self, kind: SelectionKind) {
+        let (selection_atom, _) = self.selection_atoms(kind);
+        let ch = self.selection_channel_mut(kind);
+        ch.wayland_offer_mimes.clear();
+        if ch.owns_x11 {
+            ch.owns_x11 = false;
+            let _ =
+                self.conn
+                    .set_selection_owner(x11rb::NONE, selection_atom, x11rb::CURRENT_TIME);
             let _ = self.conn.flush();
         }
     }
@@ -560,16 +625,21 @@ impl<C: Connection> X11Wm<C> {
         (self.conn.maximum_request_bytes().saturating_sub(64)).clamp(4096, 262_144)
     }
 
-    fn pump_x11_send_queue(&mut self) -> bool {
-        if self.active_x11_send.is_none()
-            && let Some((target, fd)) = self.queued_x11_sends.pop_front()
+    fn pump_x11_send_queue(&mut self, kind: SelectionKind) -> bool {
+        let (selection_atom, prop_atom) = self.selection_atoms(kind);
+        let ch = match kind {
+            SelectionKind::Clipboard => &mut self.clipboard_sel,
+            SelectionKind::Primary => &mut self.primary_sel,
+        };
+        if ch.active_x11_send.is_none()
+            && let Some((target, fd)) = ch.queued_x11_sends.pop_front()
         {
-            self.active_x11_send = Some(ActiveX11Send::WaitingNotify { target, fd });
+            ch.active_x11_send = Some(ActiveX11Send::WaitingNotify { target, fd });
             let _ = self.conn.convert_selection(
                 self.wm_check_window,
-                self.atoms.clipboard,
+                selection_atom,
                 target,
-                self.atoms.microbox_clip_prop,
+                prop_atom,
                 x11rb::CURRENT_TIME,
             );
             true
@@ -578,13 +648,19 @@ impl<C: Connection> X11Wm<C> {
         }
     }
 
-    pub fn on_wayland_data_source_send(&mut self, mime_type: &str, fd: OwnedFd) {
+    pub fn on_wayland_data_source_send(
+        &mut self,
+        kind: SelectionKind,
+        mime_type: &str,
+        fd: OwnedFd,
+    ) {
         let target_atom = match mime_type {
             "text/plain;charset=utf-8" => self.atoms.utf8_string,
             "text/plain" => {
-                if self.x11_clipboard_targets.contains(&self.atoms.utf8_string) {
+                let targets = &self.selection_channel(kind).x11_targets;
+                if targets.contains(&self.atoms.utf8_string) {
                     self.atoms.utf8_string
-                } else if self.x11_clipboard_targets.contains(&self.atoms.string) {
+                } else if targets.contains(&self.atoms.string) {
                     self.atoms.string
                 } else {
                     self.atoms.utf8_string
@@ -603,15 +679,18 @@ impl<C: Connection> X11Wm<C> {
                 reply.atom
             }
         };
-        self.queued_x11_sends.push_back((target_atom, fd));
-        if self.pump_x11_send_queue() {
+        self.selection_channel_mut(kind)
+            .queued_x11_sends
+            .push_back((target_atom, fd));
+        if self.pump_x11_send_queue(kind) {
             let _ = self.conn.flush();
         }
     }
 
-    pub fn on_wayland_data_source_cancelled(&mut self) {
-        self.active_x11_send = None;
-        self.queued_x11_sends.clear();
+    pub fn on_wayland_data_source_cancelled(&mut self, kind: SelectionKind) {
+        let ch = self.selection_channel_mut(kind);
+        ch.active_x11_send = None;
+        ch.queued_x11_sends.clear();
     }
 
     pub fn complete_x11_paste(&mut self, paste: PendingX11Paste, data: Option<&[u8]>) {
@@ -1123,9 +1202,12 @@ impl<C: Connection> X11Wm<C> {
                 }
                 Event::PropertyNotify(e) => {
                     if e.window == self.wm_check_window
-                        && e.atom == self.atoms.microbox_clip_prop
                         && e.state == Property::NEW_VALUE
-                        && matches!(self.active_x11_send, Some(ActiveX11Send::ReadingIncr { .. }))
+                        && let Some(kind) = self.selection_kind_for_prop(e.atom)
+                        && matches!(
+                            self.selection_channel(kind).active_x11_send,
+                            Some(ActiveX11Send::ReadingIncr { .. })
+                        )
                     {
                         let reply = self.get_property_best_effort(
                             self.wm_check_window,
@@ -1137,8 +1219,10 @@ impl<C: Connection> X11Wm<C> {
                         sent_x11_request = true;
                         match reply {
                             Some(reply) if !reply.value.is_empty() => {
-                                let exceeded = if let Some(ActiveX11Send::ReadingIncr { buf, .. }) =
-                                    self.active_x11_send.as_mut()
+                                let exceeded = if let Some(ActiveX11Send::ReadingIncr {
+                                    buf,
+                                    ..
+                                }) = self.selection_channel_mut(kind).active_x11_send.as_mut()
                                 {
                                     buf.extend_from_slice(&reply.value);
                                     buf.len() > MAX_CLIPBOARD_BYTES
@@ -1146,21 +1230,21 @@ impl<C: Connection> X11Wm<C> {
                                     false
                                 };
                                 if exceeded {
-                                    self.active_x11_send = None;
-                                    if self.pump_x11_send_queue() {
+                                    self.selection_channel_mut(kind).active_x11_send = None;
+                                    if self.pump_x11_send_queue(kind) {
                                         sent_x11_request = true;
                                     }
                                 }
                             }
                             other => {
                                 if let Some(ActiveX11Send::ReadingIncr { fd, buf }) =
-                                    self.active_x11_send.take()
+                                    self.selection_channel_mut(kind).active_x11_send.take()
                                     && other.is_some()
                                 {
                                     self.clipboard_actions
                                         .push(ClipboardIoAction::WriteToWayland { fd, data: buf });
                                 }
-                                if self.pump_x11_send_queue() {
+                                if self.pump_x11_send_queue(kind) {
                                     sent_x11_request = true;
                                 }
                             }
@@ -1338,25 +1422,36 @@ impl<C: Connection> X11Wm<C> {
                         }
                     }
                 }
-                Event::SelectionClear(e) if e.selection == self.atoms.clipboard => {
-                    self.owns_x11_clipboard = false;
+                Event::SelectionClear(e)
+                    if self.selection_kind_for_atom(e.selection).is_some() =>
+                {
+                    if let Some(kind) = self.selection_kind_for_atom(e.selection) {
+                        self.selection_channel_mut(kind).owns_x11 = false;
+                    }
                 }
-                Event::XfixesSelectionNotify(e) if e.selection == self.atoms.clipboard => {
+                Event::XfixesSelectionNotify(e)
+                    if self.selection_kind_for_atom(e.selection).is_some() =>
+                {
+                    let Some(kind) = self.selection_kind_for_atom(e.selection) else {
+                        continue;
+                    };
                     if e.owner == self.wm_check_window {
                         continue;
                     }
-                    self.owns_x11_clipboard = false;
-                    self.active_x11_send = None;
-                    self.queued_x11_sends.clear();
+                    let (selection_atom, prop_atom) = self.selection_atoms(kind);
+                    let ch = self.selection_channel_mut(kind);
+                    ch.owns_x11 = false;
+                    ch.active_x11_send = None;
+                    ch.queued_x11_sends.clear();
                     if e.owner == x11rb::NONE {
-                        self.x11_clipboard_targets.clear();
-                        out.extend_from_slice(&wl_proxy.clear_selection());
+                        ch.x11_targets.clear();
+                        out.extend_from_slice(&wl_proxy.clear_selection(kind));
                     } else {
                         let _ = self.conn.convert_selection(
                             self.wm_check_window,
-                            self.atoms.clipboard,
+                            selection_atom,
                             self.atoms.targets,
-                            self.atoms.microbox_clip_prop,
+                            prop_atom,
                             x11rb::CURRENT_TIME,
                         );
                         sent_x11_request = true;
@@ -1364,8 +1459,11 @@ impl<C: Connection> X11Wm<C> {
                 }
                 Event::SelectionNotify(e)
                     if e.requestor == self.wm_check_window
-                        && e.selection == self.atoms.clipboard =>
+                        && self.selection_kind_for_atom(e.selection).is_some() =>
                 {
+                    let Some(kind) = self.selection_kind_for_atom(e.selection) else {
+                        continue;
+                    };
                     if e.target == self.atoms.targets {
                         if e.property != x11rb::NONE {
                             let reply = self.get_property_best_effort(
@@ -1381,19 +1479,19 @@ impl<C: Connection> X11Wm<C> {
                                     .value32()
                                     .map(|it| it.collect())
                                     .unwrap_or_default();
-                                self.x11_clipboard_targets = targets.clone();
+                                self.selection_channel_mut(kind).x11_targets = targets.clone();
                                 let mimes = self.x11_targets_to_mimes(&targets)?;
                                 if !mimes.is_empty() {
-                                    out.extend_from_slice(&wl_proxy.set_selection(&mimes));
+                                    out.extend_from_slice(&wl_proxy.set_selection(kind, &mimes));
                                 }
                             }
                         }
                     } else if matches!(
-                        self.active_x11_send,
+                        self.selection_channel(kind).active_x11_send,
                         Some(ActiveX11Send::WaitingNotify { target, .. }) if target == e.target
                     ) {
                         let Some(ActiveX11Send::WaitingNotify { fd, .. }) =
-                            self.active_x11_send.take()
+                            self.selection_channel_mut(kind).active_x11_send.take()
                         else {
                             unreachable!();
                         };
@@ -1408,35 +1506,41 @@ impl<C: Connection> X11Wm<C> {
                             sent_x11_request = true;
                             if let Some(reply) = reply {
                                 if reply.type_ == self.atoms.incr {
-                                    self.active_x11_send = Some(ActiveX11Send::ReadingIncr {
-                                        fd,
-                                        buf: Vec::new(),
-                                    });
+                                    self.selection_channel_mut(kind).active_x11_send =
+                                        Some(ActiveX11Send::ReadingIncr {
+                                            fd,
+                                            buf: Vec::new(),
+                                        });
                                 } else {
                                     self.clipboard_actions
                                         .push(ClipboardIoAction::WriteToWayland {
                                             fd,
                                             data: reply.value,
                                         });
-                                    if self.pump_x11_send_queue() {
+                                    if self.pump_x11_send_queue(kind) {
                                         sent_x11_request = true;
                                     }
                                 }
-                            } else if self.pump_x11_send_queue() {
+                            } else if self.pump_x11_send_queue(kind) {
                                 sent_x11_request = true;
                             }
-                        } else if self.pump_x11_send_queue() {
+                        } else if self.pump_x11_send_queue(kind) {
                             sent_x11_request = true;
                         }
                     }
                 }
-                Event::SelectionRequest(e) if e.selection == self.atoms.clipboard => {
+                Event::SelectionRequest(e)
+                    if self.selection_kind_for_atom(e.selection).is_some() =>
+                {
+                    let Some(kind) = self.selection_kind_for_atom(e.selection) else {
+                        continue;
+                    };
                     let prop = if e.property == x11rb::NONE {
                         e.target
                     } else {
                         e.property
                     };
-                    if !self.owns_x11_clipboard {
+                    if !self.selection_channel(kind).owns_x11 {
                         self.send_selection_notify(
                             e.time,
                             e.requestor,
@@ -1446,7 +1550,7 @@ impl<C: Connection> X11Wm<C> {
                         );
                         sent_x11_request = true;
                     } else if e.target == self.atoms.targets {
-                        let target_atoms = self.wayland_mimes_to_x11_targets();
+                        let target_atoms = self.wayland_mimes_to_x11_targets(kind);
                         let reply_prop = if self
                             .conn
                             .change_property32(
@@ -1495,10 +1599,11 @@ impl<C: Connection> X11Wm<C> {
                         );
                         sent_x11_request = true;
                     } else if let Some(mime_type) =
-                        self.resolve_wayland_mime_for_target(e.target)?
+                        self.resolve_wayland_mime_for_target(kind, e.target)?
                     {
                         self.clipboard_actions
                             .push(ClipboardIoAction::ReceiveFromWayland {
+                                kind,
                                 mime_type,
                                 paste: PendingX11Paste {
                                     requestor: e.requestor,
@@ -1853,10 +1958,10 @@ impl<C: Connection> X11Wm<C> {
         Ok(mimes)
     }
 
-    fn wayland_mimes_to_x11_targets(&self) -> Vec<Atom> {
+    fn wayland_mimes_to_x11_targets(&self, kind: SelectionKind) -> Vec<Atom> {
+        let offer_mimes = &self.selection_channel(kind).wayland_offer_mimes;
         let mut target_atoms = vec![self.atoms.targets, self.atoms.timestamp];
-        let has_plain_text = self
-            .wayland_offer_mimes
+        let has_plain_text = offer_mimes
             .iter()
             .any(|m| m == "text/plain" || m == "text/plain;charset=utf-8");
         if has_plain_text {
@@ -1866,7 +1971,7 @@ impl<C: Connection> X11Wm<C> {
                 }
             }
         }
-        for mime in &self.wayland_offer_mimes {
+        for mime in offer_mimes {
             if mime == "text/plain" || mime == "text/plain;charset=utf-8" {
                 continue;
             }
@@ -1881,20 +1986,21 @@ impl<C: Connection> X11Wm<C> {
         target_atoms
     }
 
-    fn resolve_wayland_mime_for_target(&self, target: Atom) -> Result<Option<String>, String> {
+    fn resolve_wayland_mime_for_target(
+        &self,
+        kind: SelectionKind,
+        target: Atom,
+    ) -> Result<Option<String>, String> {
+        let offer_mimes = &self.selection_channel(kind).wayland_offer_mimes;
         if target == self.atoms.utf8_string
             || target == self.atoms.string
             || target == Atom::from(AtomEnum::STRING)
             || target == self.atoms.text
         {
-            if self
-                .wayland_offer_mimes
-                .iter()
-                .any(|m| m == "text/plain;charset=utf-8")
-            {
+            if offer_mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
                 return Ok(Some("text/plain;charset=utf-8".to_string()));
             }
-            if self.wayland_offer_mimes.iter().any(|m| m == "text/plain") {
+            if offer_mimes.iter().any(|m| m == "text/plain") {
                 return Ok(Some("text/plain".to_string()));
             }
             return Ok(None);
@@ -1902,7 +2008,7 @@ impl<C: Connection> X11Wm<C> {
         let Some(name) = self.get_atom_name_best_effort(target)? else {
             return Ok(None);
         };
-        Ok(self.wayland_offer_mimes.iter().find(|m| *m == &name).cloned())
+        Ok(offer_mimes.iter().find(|m| *m == &name).cloned())
     }
 
     fn get_geometry_best_effort(&self, window: Window) -> Result<Option<GetGeometryReply>, String> {
@@ -2230,6 +2336,8 @@ mod tests {
         XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN, XDG_WM_BASE_REQ_CREATE_POSITIONER,
         XDG_WM_BASE_REQ_GET_XDG_SURFACE, ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE,
         ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE,
+        ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE,
+        ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION,
     };
 
     #[derive(Debug, Clone)]
@@ -2773,10 +2881,10 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 39 InternAtom (37 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // 41 InternAtom (39 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
         // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
         // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 39);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 41);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -3709,10 +3817,13 @@ mod tests {
         wm.conn().take_requests();
 
         // Wayland announces an offer with UTF-8 text and HTML
-        wm.on_wayland_selection_offer(vec![
-            "text/plain;charset=utf-8".to_string(),
-            "text/html".to_string(),
-        ]);
+        wm.on_wayland_selection_offer(
+            SelectionKind::Clipboard,
+            vec![
+                "text/plain;charset=utf-8".to_string(),
+                "text/html".to_string(),
+            ],
+        );
         let reqs = wm.conn().take_requests();
         let set_owner = reqs.iter().find(|r| r.opcode == 22).unwrap();
         assert_eq!(
@@ -3790,7 +3901,11 @@ mod tests {
         let actions = wm.take_clipboard_actions();
         assert_eq!(actions.len(), 1);
         let paste = match actions.into_iter().next().unwrap() {
-            ClipboardIoAction::ReceiveFromWayland { mime_type, paste } => {
+            ClipboardIoAction::ReceiveFromWayland {
+                kind: SelectionKind::Clipboard,
+                mime_type,
+                paste,
+            } => {
                 assert_eq!(mime_type, "text/plain;charset=utf-8");
                 assert_eq!(paste.requestor, 0x800);
                 assert_eq!(paste.target, atoms.utf8_string);
@@ -3834,7 +3949,7 @@ mod tests {
         assert_eq!(notify.property, x11rb::NONE);
 
         // Wayland selection cleared releases X11 CLIPBOARD ownership
-        wm.on_wayland_selection_cleared();
+        wm.on_wayland_selection_cleared(SelectionKind::Clipboard);
         let reqs = wm.conn().take_requests();
         let clear_owner = reqs.iter().find(|r| r.opcode == 22).unwrap();
         assert_eq!(
@@ -3858,15 +3973,15 @@ mod tests {
         let mut wl_proxy = setup_wl_proxy_with_clipboard();
         let atoms = *wm.atoms();
 
-        // Verify XFixesQueryVersion (minor 0) and XFixesSelectSelectionInput (minor 2)
+        // Verify XFixesQueryVersion (minor 0) and XFixesSelectSelectionInput (minor 2) for CLIPBOARD and PRIMARY
         let init_reqs = wm.conn().take_requests();
         let xfixes_reqs: Vec<_> = init_reqs
             .iter()
             .filter(|r| r.opcode == XFIXES_OPCODE)
             .collect();
-        assert_eq!(xfixes_reqs.len(), 2);
+        assert_eq!(xfixes_reqs.len(), 3);
         assert_eq!(xfixes_reqs[0].bytes[1], 0); // QueryVersion
-        assert_eq!(xfixes_reqs[1].bytes[1], 2); // SelectSelectionInput
+        assert_eq!(xfixes_reqs[1].bytes[1], 2); // SelectSelectionInput(CLIPBOARD)
         assert_eq!(
             u32::from_ne_bytes(xfixes_reqs[1].bytes[4..8].try_into().unwrap()),
             0x100
@@ -3874,6 +3989,15 @@ mod tests {
         assert_eq!(
             u32::from_ne_bytes(xfixes_reqs[1].bytes[8..12].try_into().unwrap()),
             atoms.clipboard
+        );
+        assert_eq!(xfixes_reqs[2].bytes[1], 2); // SelectSelectionInput(PRIMARY)
+        assert_eq!(
+            u32::from_ne_bytes(xfixes_reqs[2].bytes[4..8].try_into().unwrap()),
+            0x100
+        );
+        assert_eq!(
+            u32::from_ne_bytes(xfixes_reqs[2].bytes[8..12].try_into().unwrap()),
+            atoms.primary
         );
 
         // Self-owned XfixesSelectionNotify (owner == wm_check_window) is ignored
@@ -3981,7 +4105,7 @@ mod tests {
 
         // Wayland requests wl_data_source.send("text/plain", fd) -> ConvertSelection(UTF8_STRING)
         let (sock, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        wm.on_wayland_data_source_send("text/plain", sock.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/plain", sock.into());
         let reqs = wm.conn().take_requests();
         let conv_data = reqs.iter().find(|r| r.opcode == 24).unwrap();
         assert_eq!(
@@ -4018,8 +4142,8 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        // SelectionClear clears owns_x11_clipboard
-        wm.owns_x11_clipboard = true;
+        // SelectionClear clears owns_x11
+        wm.clipboard_sel.owns_x11 = true;
         wm.conn().push_event(
             SelectionClearEvent {
                 response_type: SELECTION_CLEAR_EVENT,
@@ -4031,7 +4155,7 @@ mod tests {
             .into(),
         );
         wm.drain_events(&mut wl_proxy).unwrap();
-        assert!(!wm.owns_x11_clipboard);
+        assert!(!wm.clipboard_sel.owns_x11);
     }
 
     #[test]
@@ -4047,16 +4171,20 @@ mod tests {
             .reply()
             .unwrap()
             .atom;
-        wm.x11_clipboard_targets = vec![atoms.utf8_string, html_atom];
+        wm.clipboard_sel.x11_targets = vec![atoms.utf8_string, html_atom];
         wm.conn().take_requests();
 
         // Queue 3 concurrent wl_data_source.send requests: only the first issues ConvertSelection.
         let (s1, _p1) = std::os::unix::net::UnixStream::pair().unwrap();
         let (s2, _p2) = std::os::unix::net::UnixStream::pair().unwrap();
         let (s3, _p3) = std::os::unix::net::UnixStream::pair().unwrap();
-        wm.on_wayland_data_source_send("text/plain", s1.into());
-        wm.on_wayland_data_source_send("text/html", s2.into());
-        wm.on_wayland_data_source_send("text/plain;charset=utf-8", s3.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/plain", s1.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/html", s2.into());
+        wm.on_wayland_data_source_send(
+            SelectionKind::Clipboard,
+            "text/plain;charset=utf-8",
+            s3.into(),
+        );
 
         let reqs = wm.conn().take_requests();
         let convs: Vec<_> = reqs.iter().filter(|r| r.opcode == 24).collect();
@@ -4065,7 +4193,7 @@ mod tests {
             u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
             atoms.utf8_string
         );
-        assert_eq!(wm.queued_x11_sends.len(), 2);
+        assert_eq!(wm.clipboard_sel.queued_x11_sends.len(), 2);
 
         // First SelectionNotify delivers UTF8_STRING and pumps the second (text/html).
         wm.conn().set_prop_bytes(
@@ -4100,7 +4228,7 @@ mod tests {
             u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
             html_atom
         );
-        assert_eq!(wm.queued_x11_sends.len(), 1);
+        assert_eq!(wm.clipboard_sel.queued_x11_sends.len(), 1);
 
         // Second SelectionNotify fails with property == NONE -> drops FD and still pumps third!
         let flushes_before = wm.conn().flushes();
@@ -4126,7 +4254,7 @@ mod tests {
             u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
             atoms.utf8_string
         );
-        assert!(wm.queued_x11_sends.is_empty());
+        assert!(wm.clipboard_sel.queued_x11_sends.is_empty());
 
         // Third SelectionNotify finishes -> active_x11_send becomes None.
         wm.conn().set_prop_bytes(
@@ -4154,18 +4282,18 @@ mod tests {
             ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, b"third-payload"),
             other => panic!("unexpected action: {other:?}"),
         }
-        assert!(wm.active_x11_send.is_none());
+        assert!(wm.clipboard_sel.active_x11_send.is_none());
 
         // on_wayland_data_source_cancelled clears both active and queued sends.
         let (s4, _p4) = std::os::unix::net::UnixStream::pair().unwrap();
         let (s5, _p5) = std::os::unix::net::UnixStream::pair().unwrap();
-        wm.on_wayland_data_source_send("text/plain", s4.into());
-        wm.on_wayland_data_source_send("text/html", s5.into());
-        assert!(wm.active_x11_send.is_some());
-        assert_eq!(wm.queued_x11_sends.len(), 1);
-        wm.on_wayland_data_source_cancelled();
-        assert!(wm.active_x11_send.is_none());
-        assert!(wm.queued_x11_sends.is_empty());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/plain", s4.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/html", s5.into());
+        assert!(wm.clipboard_sel.active_x11_send.is_some());
+        assert_eq!(wm.clipboard_sel.queued_x11_sends.len(), 1);
+        wm.on_wayland_data_source_cancelled(SelectionKind::Clipboard);
+        assert!(wm.clipboard_sel.active_x11_send.is_none());
+        assert!(wm.clipboard_sel.queued_x11_sends.is_empty());
     }
 
     #[test]
@@ -4184,7 +4312,10 @@ mod tests {
         wm.conn().take_requests();
 
         // 1. Wayland -> X11: TIMESTAMP request and outgoing INCR for 5000-byte payload.
-        wm.on_wayland_selection_offer(vec!["text/plain;charset=utf-8".to_string()]);
+        wm.on_wayland_selection_offer(
+            SelectionKind::Clipboard,
+            vec!["text/plain;charset=utf-8".to_string()],
+        );
         wm.conn().take_requests();
 
         let ts_prop = 9001;
@@ -4383,8 +4514,8 @@ mod tests {
 
         let (s1, _p1) = std::os::unix::net::UnixStream::pair().unwrap();
         let (s2, _p2) = std::os::unix::net::UnixStream::pair().unwrap();
-        wm.on_wayland_data_source_send("text/plain", s1.into());
-        wm.on_wayland_data_source_send("image/png", s2.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/plain", s1.into());
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "image/png", s2.into());
         wm.conn().take_requests();
 
         // Owner responds with INCR sentinel
@@ -4409,7 +4540,7 @@ mod tests {
         wm.drain_events(&mut wl_proxy).unwrap();
         assert!(wm.take_clipboard_actions().is_empty());
         assert!(matches!(
-            wm.active_x11_send,
+            wm.clipboard_sel.active_x11_send,
             Some(ActiveX11Send::ReadingIncr { .. })
         ));
         let reqs = wm.conn().take_requests();
@@ -4492,7 +4623,7 @@ mod tests {
             image_atom
         );
         assert!(matches!(
-            wm.active_x11_send,
+            wm.clipboard_sel.active_x11_send,
             Some(ActiveX11Send::WaitingNotify { target, .. }) if target == image_atom
         ));
 
@@ -4511,8 +4642,326 @@ mod tests {
             .into(),
         );
         wm.drain_events(&mut wl_proxy).unwrap();
-        assert!(wm.active_x11_send.is_none());
-        assert!(wm.queued_x11_sends.is_empty());
+        assert!(wm.clipboard_sel.active_x11_send.is_none());
+        assert!(wm.clipboard_sel.queued_x11_sends.is_empty());
+    }
+
+    #[test]
+    fn primary_selection_bridges_both_directions() {
+        const XFIXES_OPCODE: u8 = 141;
+        const XFIXES_FIRST_EVENT: u8 = 80;
+
+        let conn = MockX11Connection::new(0x100);
+        conn.set_xfixes(XFIXES_OPCODE, XFIXES_FIRST_EVENT);
+        conn.set_max_request_bytes(4096 + 64);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let atoms = *wm.atoms();
+        wm.conn().take_requests();
+
+        // Set up WlProxyState with wl_seat, wl_data_device_manager, zwp_primary_selection_device_manager_v1,
+        // and a pointer button serial (NO keyboard focus!) to verify PRIMARY does not require keyboard focus.
+        let mut wl_proxy = WlProxyState::new();
+        let mut req = Vec::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        p.clear();
+        put_u32(&mut p, 1);
+        put_string(&mut p, "wl_seat");
+        put_u32(&mut p, 7);
+        put_u32(&mut p, 10);
+        encode_wl_message(&mut req, 2, WL_REGISTRY_REQ_BIND, &p);
+        p.clear();
+        put_u32(&mut p, 11);
+        encode_wl_message(&mut req, 10, WL_SEAT_REQ_GET_POINTER, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "wl_seat", 7),
+            (2, "wl_data_device_manager", 3),
+            (3, "zwp_primary_selection_device_manager_v1", 1),
+        ] {
+            let mut g = Vec::new();
+            put_u32(&mut g, name);
+            put_string(&mut g, iface);
+            put_u32(&mut g, ver);
+            encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        }
+        p.clear();
+        put_u32(&mut p, 77); // serial
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up, 11, WL_POINTER_EVT_BUTTON, &p);
+        let (_, syn_up, _, _) = wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_msgs = parse_all_wl(&syn_up);
+        let pm_id = read_u32(
+            &syn_msgs[3].payload,
+            read_string(&syn_msgs[3].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+        let pd_id = read_u32(&syn_msgs[4].payload, 0).unwrap();
+
+        // 1. Wayland -> X11 PRIMARY: offer, TARGETS, paste, and clear.
+        wm.on_wayland_selection_offer(
+            SelectionKind::Primary,
+            vec!["text/plain;charset=utf-8".to_string()],
+        );
+        let reqs = wm.conn().take_requests();
+        let set_owner = reqs.iter().find(|r| r.opcode == 22).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(set_owner.bytes[8..12].try_into().unwrap()),
+            atoms.primary
+        );
+
+        let paste_prop = 9100;
+        wm.conn().push_event(
+            SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: 0,
+                time: 50,
+                owner: wm.wm_check_window,
+                requestor: 0x801,
+                selection: atoms.primary,
+                target: atoms.utf8_string,
+                property: paste_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        let paste = match actions.into_iter().next().unwrap() {
+            ClipboardIoAction::ReceiveFromWayland {
+                kind: SelectionKind::Primary,
+                mime_type,
+                paste,
+            } => {
+                assert_eq!(mime_type, "text/plain;charset=utf-8");
+                assert_eq!(paste.selection, atoms.primary);
+                paste
+            }
+            other => panic!("unexpected action: {other:?}"),
+        };
+        wm.complete_x11_paste(paste, Some(b"middle-click paste"));
+        let reqs = wm.conn().take_requests();
+        let data_prop = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        let len = u32::from_ne_bytes(data_prop.bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(&data_prop.bytes[24..24 + len], b"middle-click paste");
+
+        wm.on_wayland_selection_cleared(SelectionKind::Primary);
+        assert!(!wm.primary_sel.owns_x11);
+        wm.conn().take_requests();
+
+        // 2. X11 -> Wayland PRIMARY: XFixesSelectionNotify -> ConvertSelection(_MICROBOX_PRIMARY) ->
+        //    zwp_primary_selection_device_v1.set_selection -> send + concurrent INCR isolation!
+        wm.conn().push_event(
+            xfixes::SelectionNotifyEvent {
+                response_type: XFIXES_FIRST_EVENT + xfixes::SELECTION_NOTIFY_EVENT,
+                subtype: xfixes::SelectionEvent::SET_SELECTION_OWNER,
+                sequence: 0,
+                window: 0x100,
+                owner: 0x501,
+                selection: atoms.primary,
+                timestamp: 51,
+                selection_timestamp: 51,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let conv = reqs.iter().find(|r| r.opcode == 24).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(conv.bytes[8..12].try_into().unwrap()),
+            atoms.primary
+        );
+        assert_eq!(
+            u32::from_ne_bytes(conv.bytes[16..20].try_into().unwrap()),
+            atoms.microbox_primary_prop
+        );
+
+        wm.conn().set_prop_u32(
+            wm.wm_check_window,
+            atoms.microbox_primary_prop,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.utf8_string],
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 52,
+                requestor: wm.wm_check_window,
+                selection: atoms.primary,
+                target: atoms.targets,
+                property: atoms.microbox_primary_prop,
+            }
+            .into(),
+        );
+        let wl_bytes = wm.drain_events(&mut wl_proxy).unwrap();
+        let wl_msgs = parse_all_wl(&wl_bytes);
+        let create_src = wl_msgs
+            .iter()
+            .find(|m| {
+                m.obj_id == pm_id
+                    && m.opcode == ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE
+            })
+            .expect("primary create_source should be emitted without keyboard focus");
+        let psrc_id = read_u32(&create_src.payload, 0).unwrap();
+        assert!(wl_msgs.iter().any(|m| {
+            m.obj_id == pd_id
+                && m.opcode == ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION
+                && read_u32(&m.payload, 0).unwrap() == psrc_id
+                && read_u32(&m.payload, 4).unwrap() == 77
+        }));
+        wm.conn().take_requests();
+
+        // Start concurrent ReadingIncr on BOTH CLIPBOARD and PRIMARY to verify property isolation.
+        let (s_clip, _p_clip) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s_prim, _p_prim) = std::os::unix::net::UnixStream::pair().unwrap();
+        wm.on_wayland_data_source_send(SelectionKind::Clipboard, "text/plain", s_clip.into());
+        wm.on_wayland_data_source_send(SelectionKind::Primary, "text/plain", s_prim.into());
+        wm.conn().take_requests();
+
+        wm.conn().set_prop_u32(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.incr,
+            &[4],
+        );
+        wm.conn().set_prop_u32(
+            wm.wm_check_window,
+            atoms.microbox_primary_prop,
+            atoms.incr,
+            &[7],
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 53,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: atoms.utf8_string,
+                property: atoms.microbox_clip_prop,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 54,
+                requestor: wm.wm_check_window,
+                selection: atoms.primary,
+                target: atoms.utf8_string,
+                property: atoms.microbox_primary_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(matches!(
+            wm.clipboard_sel.active_x11_send,
+            Some(ActiveX11Send::ReadingIncr { .. })
+        ));
+        assert!(matches!(
+            wm.primary_sel.active_x11_send,
+            Some(ActiveX11Send::ReadingIncr { .. })
+        ));
+
+        // Deliver PRIMARY chunk + EOF on _MICROBOX_PRIMARY, then CLIPBOARD chunk + EOF on _MICROBOX_CLIPBOARD.
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_primary_prop,
+            atoms.utf8_string,
+            b"prim123",
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_primary_prop,
+                time: 55,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_primary_prop,
+            atoms.utf8_string,
+            &[],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_primary_prop,
+                time: 56,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, b"prim123"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(wm.primary_sel.active_x11_send.is_none());
+        assert!(matches!(
+            wm.clipboard_sel.active_x11_send,
+            Some(ActiveX11Send::ReadingIncr { .. })
+        ));
+
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            b"clip",
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_clip_prop,
+                time: 57,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            &[],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_clip_prop,
+                time: 58,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, b"clip"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(wm.clipboard_sel.active_x11_send.is_none());
     }
 
     #[test]

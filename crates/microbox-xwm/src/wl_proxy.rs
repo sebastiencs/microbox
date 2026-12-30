@@ -126,6 +126,81 @@ pub const WL_DATA_SOURCE_REQ_DESTROY: u16 = 1;
 pub const WL_DATA_SOURCE_EVT_SEND: u16 = 1;
 pub const WL_DATA_SOURCE_EVT_CANCELLED: u16 = 2;
 
+pub const ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_GET_DEVICE: u16 = 1;
+pub const ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_DATA_OFFER: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION: u16 = 1;
+pub const ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_RECEIVE: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_DESTROY: u16 = 1;
+pub const ZWP_PRIMARY_SELECTION_OFFER_V1_EVT_OFFER: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_OFFER: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_DESTROY: u16 = 1;
+pub const ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_SEND: u16 = 0;
+pub const ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_CANCELLED: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    Clipboard,
+    Primary,
+}
+
+struct SelectionProtocol {
+    manager_req_create_source: u16,
+    manager_req_get_device: u16,
+    device_req_set_selection: u16,
+    device_evt_data_offer: u16,
+    device_evt_enter: Option<u16>,
+    device_evt_selection: u16,
+    offer_req_receive: u16,
+    offer_req_destroy: u16,
+    offer_evt_offer: u16,
+    source_req_offer: u16,
+    source_req_destroy: u16,
+    source_evt_send: u16,
+    source_evt_cancelled: u16,
+    requires_keyboard_focus: bool,
+}
+
+impl SelectionKind {
+    const fn protocol(self) -> SelectionProtocol {
+        match self {
+            Self::Clipboard => SelectionProtocol {
+                manager_req_create_source: WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE,
+                manager_req_get_device: WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE,
+                device_req_set_selection: WL_DATA_DEVICE_REQ_SET_SELECTION,
+                device_evt_data_offer: WL_DATA_DEVICE_EVT_DATA_OFFER,
+                device_evt_enter: Some(WL_DATA_DEVICE_EVT_ENTER),
+                device_evt_selection: WL_DATA_DEVICE_EVT_SELECTION,
+                offer_req_receive: WL_DATA_OFFER_REQ_RECEIVE,
+                offer_req_destroy: WL_DATA_OFFER_REQ_DESTROY,
+                offer_evt_offer: WL_DATA_OFFER_EVT_OFFER,
+                source_req_offer: WL_DATA_SOURCE_REQ_OFFER,
+                source_req_destroy: WL_DATA_SOURCE_REQ_DESTROY,
+                source_evt_send: WL_DATA_SOURCE_EVT_SEND,
+                source_evt_cancelled: WL_DATA_SOURCE_EVT_CANCELLED,
+                requires_keyboard_focus: true,
+            },
+            Self::Primary => SelectionProtocol {
+                manager_req_create_source: ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE,
+                manager_req_get_device: ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_GET_DEVICE,
+                device_req_set_selection: ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION,
+                device_evt_data_offer: ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_DATA_OFFER,
+                device_evt_enter: None,
+                device_evt_selection: ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION,
+                offer_req_receive: ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_RECEIVE,
+                offer_req_destroy: ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_DESTROY,
+                offer_evt_offer: ZWP_PRIMARY_SELECTION_OFFER_V1_EVT_OFFER,
+                source_req_offer: ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_OFFER,
+                source_req_destroy: ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_DESTROY,
+                source_evt_send: ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_SEND,
+                source_evt_cancelled: ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_CANCELLED,
+                requires_keyboard_focus: false,
+            },
+        }
+    }
+}
+
 pub const XWM_ID_START: u32 = 0xFD00_0000;
 pub const XWM_ID_MAX: u32 = 0xFDFF_FFFF;
 
@@ -150,10 +225,21 @@ pub enum WlProxyEvent {
     PopupDone { wl_surface_id: u32 },
     PointerEnter { wl_surface_id: u32 },
     TouchDown { wl_surface_id: u32 },
-    SelectionOffer { mime_types: Vec<String> },
-    SelectionCleared,
-    DataSourceSend { mime_type: String, fd: OwnedFd },
-    DataSourceCancelled,
+    SelectionOffer {
+        kind: SelectionKind,
+        mime_types: Vec<String>,
+    },
+    SelectionCleared {
+        kind: SelectionKind,
+    },
+    DataSourceSend {
+        kind: SelectionKind,
+        mime_type: String,
+        fd: OwnedFd,
+    },
+    DataSourceCancelled {
+        kind: SelectionKind,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +273,18 @@ struct ToplevelState {
     pending_height: i32,
     pending_activated: bool,
     pending_fullscreen: bool,
+}
+
+#[derive(Default)]
+struct WlSelectionSlot {
+    manager_id: Option<u32>,
+    device_id: Option<u32>,
+    offers: HashSet<u32>,
+    pending_offers: HashMap<u32, Vec<String>>,
+    current_offer: Option<(u32, Vec<String>)>,
+    active_source_id: Option<u32>,
+    stale_sources: HashSet<u32>,
+    last_serial: Option<u32>,
 }
 
 /// Transparent Wayland wire pass-through proxy between Xwayland and upstream
@@ -224,15 +322,9 @@ pub struct WlProxyState {
     keyboard_focused: bool,
     last_input_serial: Option<u32>,
     last_pointer_button_serial: Option<u32>,
-    last_selection_serial: Option<u32>,
     seat_id: Option<u32>,
-    data_device_manager_id: Option<u32>,
-    data_device_id: Option<u32>,
-    xwm_data_offers: HashSet<u32>,
-    pending_offers: HashMap<u32, Vec<String>>,
-    current_selection_offer: Option<(u32, Vec<String>)>,
-    active_data_source_id: Option<u32>,
-    stale_data_sources: HashSet<u32>,
+    clipboard_sel: WlSelectionSlot,
+    primary_sel: WlSelectionSlot,
 }
 
 impl Default for WlProxyState {
@@ -275,15 +367,9 @@ impl WlProxyState {
             keyboard_focused: false,
             last_input_serial: None,
             last_pointer_button_serial: None,
-            last_selection_serial: None,
             seat_id: None,
-            data_device_manager_id: None,
-            data_device_id: None,
-            xwm_data_offers: HashSet::new(),
-            pending_offers: HashMap::new(),
-            current_selection_offer: None,
-            active_data_source_id: None,
-            stale_data_sources: HashSet::new(),
+            clipboard_sel: WlSelectionSlot::default(),
+            primary_sel: WlSelectionSlot::default(),
         }
     }
 
@@ -482,24 +568,45 @@ impl WlProxyState {
         id
     }
 
-    fn maybe_create_data_device(&mut self, out: &mut Vec<u8>) {
-        if self.data_device_id.is_some() {
-            return;
+    fn slot(&self, kind: SelectionKind) -> &WlSelectionSlot {
+        match kind {
+            SelectionKind::Clipboard => &self.clipboard_sel,
+            SelectionKind::Primary => &self.primary_sel,
         }
-        let (Some(ddm_id), Some(seat_id)) = (self.data_device_manager_id, self.seat_id) else {
+    }
+
+    fn slot_mut(&mut self, kind: SelectionKind) -> &mut WlSelectionSlot {
+        match kind {
+            SelectionKind::Clipboard => &mut self.clipboard_sel,
+            SelectionKind::Primary => &mut self.primary_sel,
+        }
+    }
+
+    fn maybe_create_selection_device(&mut self, kind: SelectionKind, out: &mut Vec<u8>) {
+        let Some(seat_id) = self.seat_id else {
             return;
         };
-        let dd_id = self.alloc_id();
+        let (manager_id, device_exists) = {
+            let slot = self.slot(kind);
+            (slot.manager_id, slot.device_id.is_some())
+        };
+        if device_exists {
+            return;
+        }
+        let Some(mgr_id) = manager_id else {
+            return;
+        };
+        let dev_id = self.alloc_id();
         let mut payload = Vec::with_capacity(8);
-        put_u32(&mut payload, dd_id);
+        put_u32(&mut payload, dev_id);
         put_u32(&mut payload, seat_id);
         encode_wl_message(
             out,
-            ddm_id,
-            WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE,
+            mgr_id,
+            kind.protocol().manager_req_get_device,
             &payload,
         );
-        self.data_device_id = Some(dd_id);
+        self.slot_mut(kind).device_id = Some(dev_id);
     }
 
     /// Processes bytes and file descriptors received from upstream `microbox-wl-proxy`,
@@ -527,11 +634,17 @@ impl WlProxyState {
                 self.downstream_touches.remove(&deleted_id);
                 self.downstream_dmabufs.remove(&deleted_id);
                 self.downstream_dmabuf_feedbacks.remove(&deleted_id);
-                let removed_offer = self.xwm_data_offers.remove(&deleted_id);
-                if removed_offer {
-                    self.pending_offers.remove(&deleted_id);
+                let mut removed_offer = false;
+                let mut removed_source = false;
+                for slot in [&mut self.clipboard_sel, &mut self.primary_sel] {
+                    if slot.offers.remove(&deleted_id) {
+                        slot.pending_offers.remove(&deleted_id);
+                        removed_offer = true;
+                    }
+                    if slot.stale_sources.remove(&deleted_id) {
+                        removed_source = true;
+                    }
                 }
-                let removed_source = self.stale_data_sources.remove(&deleted_id);
                 if removed_offer
                     || removed_source
                     || (XWM_ID_START..=XWM_ID_MAX).contains(&deleted_id)
@@ -600,9 +713,16 @@ impl WlProxyState {
                         version.min(7),
                     );
                     self.seat_id = Some(id);
-                    self.maybe_create_data_device(&mut synthetic_to_upstream);
+                    self.maybe_create_selection_device(
+                        SelectionKind::Clipboard,
+                        &mut synthetic_to_upstream,
+                    );
+                    self.maybe_create_selection_device(
+                        SelectionKind::Primary,
+                        &mut synthetic_to_upstream,
+                    );
                 } else if interface == "wl_data_device_manager"
-                    && self.data_device_manager_id.is_none()
+                    && self.clipboard_sel.manager_id.is_none()
                 {
                     let id = self.bind_global(
                         &mut synthetic_to_upstream,
@@ -611,8 +731,26 @@ impl WlProxyState {
                         "wl_data_device_manager",
                         version.min(3),
                     );
-                    self.data_device_manager_id = Some(id);
-                    self.maybe_create_data_device(&mut synthetic_to_upstream);
+                    self.clipboard_sel.manager_id = Some(id);
+                    self.maybe_create_selection_device(
+                        SelectionKind::Clipboard,
+                        &mut synthetic_to_upstream,
+                    );
+                } else if interface == "zwp_primary_selection_device_manager_v1"
+                    && self.primary_sel.manager_id.is_none()
+                {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "zwp_primary_selection_device_manager_v1",
+                        version.min(1),
+                    );
+                    self.primary_sel.manager_id = Some(id);
+                    self.maybe_create_selection_device(
+                        SelectionKind::Primary,
+                        &mut synthetic_to_upstream,
+                    );
                 }
                 continue;
             }
@@ -733,69 +871,76 @@ impl WlProxyState {
                 continue;
             }
 
-            if Some(msg.obj_id) == self.data_device_id {
-                match msg.opcode {
-                    WL_DATA_DEVICE_EVT_DATA_OFFER => {
-                        let offer_id = read_u32(&msg.payload, 0)?;
-                        self.xwm_data_offers.insert(offer_id);
-                        self.pending_offers.insert(offer_id, Vec::new());
+            if let Some(kind) = [SelectionKind::Clipboard, SelectionKind::Primary]
+                .into_iter()
+                .find(|&k| Some(msg.obj_id) == self.slot(k).device_id)
+            {
+                let proto = kind.protocol();
+                let slot = self.slot_mut(kind);
+                if msg.opcode == proto.device_evt_data_offer {
+                    let offer_id = read_u32(&msg.payload, 0)?;
+                    slot.offers.insert(offer_id);
+                    slot.pending_offers.insert(offer_id, Vec::new());
+                } else if Some(msg.opcode) == proto.device_evt_enter {
+                    let offer_id = read_u32(&msg.payload, 16)?;
+                    if offer_id != 0 {
+                        slot.pending_offers.remove(&offer_id);
+                        encode_wl_message(
+                            &mut synthetic_to_upstream,
+                            offer_id,
+                            proto.offer_req_destroy,
+                            &[],
+                        );
                     }
-                    WL_DATA_DEVICE_EVT_ENTER => {
-                        let offer_id = read_u32(&msg.payload, 16)?;
+                } else if msg.opcode == proto.device_evt_selection {
+                    let offer_id = read_u32(&msg.payload, 0)?;
+                    if slot.active_source_id.is_some() {
                         if offer_id != 0 {
-                            self.pending_offers.remove(&offer_id);
+                            slot.pending_offers.remove(&offer_id);
                             encode_wl_message(
                                 &mut synthetic_to_upstream,
                                 offer_id,
-                                WL_DATA_OFFER_REQ_DESTROY,
+                                proto.offer_req_destroy,
                                 &[],
                             );
                         }
-                    }
-                    WL_DATA_DEVICE_EVT_SELECTION => {
-                        let offer_id = read_u32(&msg.payload, 0)?;
-                        if self.active_data_source_id.is_some() {
-                            if offer_id != 0 {
-                                self.pending_offers.remove(&offer_id);
-                                encode_wl_message(
-                                    &mut synthetic_to_upstream,
-                                    offer_id,
-                                    WL_DATA_OFFER_REQ_DESTROY,
-                                    &[],
-                                );
-                            }
+                    } else {
+                        if let Some((old_id, _)) = slot.current_offer.take() {
+                            encode_wl_message(
+                                &mut synthetic_to_upstream,
+                                old_id,
+                                proto.offer_req_destroy,
+                                &[],
+                            );
+                        }
+                        if offer_id == 0 {
+                            events.push(WlProxyEvent::SelectionCleared { kind });
                         } else {
-                            if let Some((old_id, _)) = self.current_selection_offer.take() {
-                                encode_wl_message(
-                                    &mut synthetic_to_upstream,
-                                    old_id,
-                                    WL_DATA_OFFER_REQ_DESTROY,
-                                    &[],
-                                );
-                            }
-                            if offer_id == 0 {
-                                events.push(WlProxyEvent::SelectionCleared);
-                            } else {
-                                let mimes =
-                                    self.pending_offers.remove(&offer_id).unwrap_or_default();
-                                self.current_selection_offer = Some((offer_id, mimes.clone()));
-                                events.push(WlProxyEvent::SelectionOffer { mime_types: mimes });
-                            }
+                            let mimes = slot.pending_offers.remove(&offer_id).unwrap_or_default();
+                            slot.current_offer = Some((offer_id, mimes.clone()));
+                            events.push(WlProxyEvent::SelectionOffer {
+                                kind,
+                                mime_types: mimes,
+                            });
                         }
                     }
-                    _ => {}
                 }
                 continue;
             }
 
-            if self.xwm_data_offers.contains(&msg.obj_id) {
-                if msg.opcode == WL_DATA_OFFER_EVT_OFFER {
+            if let Some(kind) = [SelectionKind::Clipboard, SelectionKind::Primary]
+                .into_iter()
+                .find(|&k| self.slot(k).offers.contains(&msg.obj_id))
+            {
+                let proto = kind.protocol();
+                let slot = self.slot_mut(kind);
+                if msg.opcode == proto.offer_evt_offer {
                     let mime_type = read_string(&msg.payload, 0)?.0.to_string();
-                    if let Some(mimes) = self.pending_offers.get_mut(&msg.obj_id) {
+                    if let Some(mimes) = slot.pending_offers.get_mut(&msg.obj_id) {
                         if !mimes.contains(&mime_type) {
                             mimes.push(mime_type);
                         }
-                    } else if let Some((cur_id, cur_mimes)) = self.current_selection_offer.as_mut()
+                    } else if let Some((cur_id, cur_mimes)) = slot.current_offer.as_mut()
                         && *cur_id == msg.obj_id
                         && !cur_mimes.contains(&mime_type)
                     {
@@ -805,32 +950,40 @@ impl WlProxyState {
                 continue;
             }
 
-            if Some(msg.obj_id) == self.active_data_source_id {
-                match msg.opcode {
-                    WL_DATA_SOURCE_EVT_SEND => {
-                        let mime_type = read_string(&msg.payload, 0)?.0.to_string();
-                        if let Some(fd) = self.upstream_fds.pop_front() {
-                            events.push(WlProxyEvent::DataSourceSend { mime_type, fd });
-                        }
+            if let Some(kind) = [SelectionKind::Clipboard, SelectionKind::Primary]
+                .into_iter()
+                .find(|&k| Some(msg.obj_id) == self.slot(k).active_source_id)
+            {
+                let proto = kind.protocol();
+                if msg.opcode == proto.source_evt_send {
+                    let mime_type = read_string(&msg.payload, 0)?.0.to_string();
+                    if let Some(fd) = self.upstream_fds.pop_front() {
+                        events.push(WlProxyEvent::DataSourceSend {
+                            kind,
+                            mime_type,
+                            fd,
+                        });
                     }
-                    WL_DATA_SOURCE_EVT_CANCELLED => {
-                        self.active_data_source_id = None;
-                        self.stale_data_sources.insert(msg.obj_id);
-                        encode_wl_message(
-                            &mut synthetic_to_upstream,
-                            msg.obj_id,
-                            WL_DATA_SOURCE_REQ_DESTROY,
-                            &[],
-                        );
-                        events.push(WlProxyEvent::DataSourceCancelled);
-                    }
-                    _ => {}
+                } else if msg.opcode == proto.source_evt_cancelled {
+                    let slot = self.slot_mut(kind);
+                    slot.active_source_id = None;
+                    slot.stale_sources.insert(msg.obj_id);
+                    encode_wl_message(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        proto.source_req_destroy,
+                        &[],
+                    );
+                    events.push(WlProxyEvent::DataSourceCancelled { kind });
                 }
                 continue;
             }
 
-            if self.stale_data_sources.contains(&msg.obj_id) {
-                if msg.opcode == WL_DATA_SOURCE_EVT_SEND {
+            if let Some(kind) = [SelectionKind::Clipboard, SelectionKind::Primary]
+                .into_iter()
+                .find(|&k| self.slot(k).stale_sources.contains(&msg.obj_id))
+            {
+                if msg.opcode == kind.protocol().source_evt_send {
                     let _ = self.upstream_fds.pop_front();
                 }
                 continue;
@@ -1636,87 +1789,96 @@ impl WlProxyState {
         out
     }
 
-    pub fn current_selection_mimes(&self) -> Option<Vec<String>> {
-        self.current_selection_offer.as_ref().map(|(_, m)| m.clone())
+    pub fn current_selection_mimes(&self, kind: SelectionKind) -> Option<Vec<String>> {
+        self.slot(kind).current_offer.as_ref().map(|(_, m)| m.clone())
     }
 
-    pub fn set_selection(&mut self, mime_types: &[String]) -> Vec<u8> {
-        let Some(ddm_id) = self.data_device_manager_id else {
-            return Vec::new();
-        };
-        let Some(dd_id) = self.data_device_id else {
-            return Vec::new();
-        };
-        if !self.keyboard_focused {
+    pub fn set_selection(&mut self, kind: SelectionKind, mime_types: &[String]) -> Vec<u8> {
+        let proto = kind.protocol();
+        if proto.requires_keyboard_focus && !self.keyboard_focused {
             return Vec::new();
         }
         let Some(serial) = self.last_input_serial else {
             return Vec::new();
         };
-        if self.last_selection_serial == Some(serial) {
+        let (mgr_id, dev_id, last_serial) = {
+            let slot = self.slot(kind);
+            (slot.manager_id, slot.device_id, slot.last_serial)
+        };
+        let (Some(mgr_id), Some(dev_id)) = (mgr_id, dev_id) else {
+            return Vec::new();
+        };
+        if last_serial == Some(serial) {
             return Vec::new();
         }
 
-        let mut out = Vec::new();
-        if let Some((old_offer_id, _)) = self.current_selection_offer.take() {
-            encode_wl_message(&mut out, old_offer_id, WL_DATA_OFFER_REQ_DESTROY, &[]);
-        }
-        if let Some(old) = self.active_data_source_id.take() {
-            self.stale_data_sources.insert(old);
-            encode_wl_message(&mut out, old, WL_DATA_SOURCE_REQ_DESTROY, &[]);
-        }
-
         let source_id = self.alloc_id();
-        let mut payload = Vec::new();
-        put_u32(&mut payload, source_id);
-        encode_wl_message(
-            &mut out,
-            ddm_id,
-            WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE,
-            &payload,
-        );
+        let mut out = Vec::new();
+        {
+            let slot = self.slot_mut(kind);
+            if let Some((old_offer_id, _)) = slot.current_offer.take() {
+                encode_wl_message(&mut out, old_offer_id, proto.offer_req_destroy, &[]);
+            }
+            if let Some(old) = slot.active_source_id.take() {
+                slot.stale_sources.insert(old);
+                encode_wl_message(&mut out, old, proto.source_req_destroy, &[]);
+            }
 
-        for mime in mime_types {
+            let mut payload = Vec::new();
+            put_u32(&mut payload, source_id);
+            encode_wl_message(&mut out, mgr_id, proto.manager_req_create_source, &payload);
+
+            for mime in mime_types {
+                payload.clear();
+                put_string(&mut payload, mime);
+                encode_wl_message(&mut out, source_id, proto.source_req_offer, &payload);
+            }
+
             payload.clear();
-            put_string(&mut payload, mime);
-            encode_wl_message(&mut out, source_id, WL_DATA_SOURCE_REQ_OFFER, &payload);
+            put_u32(&mut payload, source_id);
+            put_u32(&mut payload, serial);
+            encode_wl_message(&mut out, dev_id, proto.device_req_set_selection, &payload);
+
+            slot.active_source_id = Some(source_id);
+            slot.last_serial = Some(serial);
         }
-
-        payload.clear();
-        put_u32(&mut payload, source_id);
-        put_u32(&mut payload, serial);
-        encode_wl_message(&mut out, dd_id, WL_DATA_DEVICE_REQ_SET_SELECTION, &payload);
-
-        self.active_data_source_id = Some(source_id);
-        self.last_selection_serial = Some(serial);
         out
     }
 
-    pub fn clear_selection(&mut self) -> Vec<u8> {
+    pub fn clear_selection(&mut self, kind: SelectionKind) -> Vec<u8> {
+        let proto = kind.protocol();
+        let keyboard_focused = self.keyboard_focused;
+        let last_input_serial = self.last_input_serial;
+        let slot = self.slot_mut(kind);
         let mut out = Vec::new();
-        if let Some(old) = self.active_data_source_id.take() {
-            self.stale_data_sources.insert(old);
-            if let (Some(dd_id), Some(serial)) = (self.data_device_id, self.last_input_serial)
-                && self.keyboard_focused
-                && self.last_selection_serial != Some(serial)
+        if let Some(old) = slot.active_source_id.take() {
+            slot.stale_sources.insert(old);
+            if let (Some(dev_id), Some(serial)) = (slot.device_id, last_input_serial)
+                && (!proto.requires_keyboard_focus || keyboard_focused)
+                && slot.last_serial != Some(serial)
             {
                 let mut payload = Vec::with_capacity(8);
                 put_u32(&mut payload, 0);
                 put_u32(&mut payload, serial);
-                encode_wl_message(&mut out, dd_id, WL_DATA_DEVICE_REQ_SET_SELECTION, &payload);
-                self.last_selection_serial = Some(serial);
+                encode_wl_message(&mut out, dev_id, proto.device_req_set_selection, &payload);
+                slot.last_serial = Some(serial);
             }
-            encode_wl_message(&mut out, old, WL_DATA_SOURCE_REQ_DESTROY, &[]);
+            encode_wl_message(&mut out, old, proto.source_req_destroy, &[]);
         }
         out
     }
 
-    pub fn receive_selection(&self, mime_type: &str) -> Option<Vec<u8>> {
-        let (offer_id, _) = self.current_selection_offer.as_ref()?;
+    pub fn receive_selection(&self, kind: SelectionKind, mime_type: &str) -> Option<Vec<u8>> {
+        let (offer_id, _) = self.slot(kind).current_offer.as_ref()?;
         let mut payload = Vec::new();
         put_string(&mut payload, mime_type);
         let mut out = Vec::new();
-        encode_wl_message(&mut out, *offer_id, WL_DATA_OFFER_REQ_RECEIVE, &payload);
+        encode_wl_message(
+            &mut out,
+            *offer_id,
+            kind.protocol().offer_req_receive,
+            &payload,
+        );
         Some(out)
     }
 }
@@ -2540,7 +2702,10 @@ mod tests {
         assert!(fds_down2.is_empty());
         assert_eq!(events2.len(), 1);
         match &events2[0] {
-            WlProxyEvent::SelectionOffer { mime_types } => {
+            WlProxyEvent::SelectionOffer {
+                kind: SelectionKind::Clipboard,
+                mime_types,
+            } => {
                 assert_eq!(
                     mime_types,
                     &vec![
@@ -2552,7 +2717,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert_eq!(
-            proxy.current_selection_mimes(),
+            proxy.current_selection_mimes(SelectionKind::Clipboard),
             Some(vec![
                 "text/plain;charset=utf-8".to_string(),
                 "text/html".to_string()
@@ -2565,7 +2730,9 @@ mod tests {
         assert_eq!(syn2_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
 
         // receive_selection encodes wl_data_offer.receive on 0xFF00_0001
-        let recv_bytes = proxy.receive_selection("text/html").unwrap();
+        let recv_bytes = proxy
+            .receive_selection(SelectionKind::Clipboard, "text/html")
+            .unwrap();
         let recv_msgs = parse_all(&recv_bytes);
         assert_eq!(recv_msgs.len(), 1);
         assert_eq!(recv_msgs[0].obj_id, 0xFF00_0001);
@@ -2607,7 +2774,10 @@ mod tests {
         assert_eq!(events3.len(), 1);
         assert!(matches!(
             &events3[0],
-            WlProxyEvent::SelectionOffer { mime_types } if mime_types == &vec!["image/png".to_string()]
+            WlProxyEvent::SelectionOffer {
+                kind: SelectionKind::Clipboard,
+                mime_types
+            } if mime_types == &vec!["image/png".to_string()]
         ));
 
         // Clear selection (offer_id = 0)
@@ -2623,9 +2793,14 @@ mod tests {
         assert_eq!(syn4_msgs[0].obj_id, 0xFF00_0003);
         assert_eq!(syn4_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
         assert_eq!(events4.len(), 1);
-        assert!(matches!(events4[0], WlProxyEvent::SelectionCleared));
-        assert!(proxy.current_selection_mimes().is_none());
-        assert!(proxy.receive_selection("image/png").is_none());
+        assert!(matches!(
+            events4[0],
+            WlProxyEvent::SelectionCleared {
+                kind: SelectionKind::Clipboard
+            }
+        ));
+        assert!(proxy.current_selection_mimes(SelectionKind::Clipboard).is_none());
+        assert!(proxy.receive_selection(SelectionKind::Clipboard, "image/png").is_none());
     }
 
     #[test]
@@ -2669,7 +2844,11 @@ mod tests {
         proxy.process_downstream(&ds).unwrap();
 
         // Without keyboard focus or input serial, set_selection returns empty.
-        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+        assert!(
+            proxy
+                .set_selection(SelectionKind::Clipboard, &["text/plain".to_string()])
+                .is_empty()
+        );
 
         // Test FD demuxing across partial message splits:
         // keymap(fd_keymap) + format_table(fd_table) + unknown message(fd_other) split mid-message.
@@ -2738,7 +2917,11 @@ mod tests {
             e,
             WlProxyEvent::PointerEnter { wl_surface_id: 20 }
         )));
-        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+        assert!(
+            proxy
+                .set_selection(SelectionKind::Clipboard, &["text/plain".to_string()])
+                .is_empty()
+        );
 
         // Keyboard enter (serial 100) + key (serial 101)
         let mut up_kbd = Vec::new();
@@ -2756,10 +2939,13 @@ mod tests {
         proxy.process_upstream(&up_kbd, Vec::new()).unwrap();
 
         // set_selection destroys current offer 0xFF00_0010, creates source, offers MIMEs, sets selection.
-        let set_bytes = proxy.set_selection(&[
-            "text/plain;charset=utf-8".to_string(),
-            "text/plain".to_string(),
-        ]);
+        let set_bytes = proxy.set_selection(
+            SelectionKind::Clipboard,
+            &[
+                "text/plain;charset=utf-8".to_string(),
+                "text/plain".to_string(),
+            ],
+        );
         let set_msgs = parse_all(&set_bytes);
         assert_eq!(set_msgs.len(), 5);
         assert_eq!(set_msgs[0].obj_id, 0xFF00_0010);
@@ -2783,10 +2969,14 @@ mod tests {
         assert_eq!(set_msgs[4].opcode, WL_DATA_DEVICE_REQ_SET_SELECTION);
         assert_eq!(read_u32(&set_msgs[4].payload, 0).unwrap(), src1);
         assert_eq!(read_u32(&set_msgs[4].payload, 4).unwrap(), 101);
-        assert!(proxy.current_selection_mimes().is_none());
+        assert!(proxy.current_selection_mimes(SelectionKind::Clipboard).is_none());
 
         // Same serial 101 cannot be reused for another set_selection.
-        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+        assert!(
+            proxy
+                .set_selection(SelectionKind::Clipboard, &["text/plain".to_string()])
+                .is_empty()
+        );
 
         // Echo of our own selection (0xFF00_0011) is suppressed and destroyed.
         let mut up_echo = Vec::new();
@@ -2828,7 +3018,11 @@ mod tests {
 
         assert_eq!(events_echo.len(), 1);
         match &events_echo[0] {
-            WlProxyEvent::DataSourceSend { mime_type, fd } => {
+            WlProxyEvent::DataSourceSend {
+                kind: SelectionKind::Clipboard,
+                mime_type,
+                fd,
+            } => {
                 assert_eq!(mime_type, "text/plain;charset=utf-8");
                 assert_eq!(fd_inode(fd), id_send);
             }
@@ -2851,7 +3045,7 @@ mod tests {
             [WlProxyEvent::TouchDown { wl_surface_id: 20 }]
         ));
 
-        let set_bytes2 = proxy.set_selection(&["text/html".to_string()]);
+        let set_bytes2 = proxy.set_selection(SelectionKind::Clipboard, &["text/html".to_string()]);
         let set_msgs2 = parse_all(&set_bytes2);
         assert_eq!(set_msgs2[0].obj_id, src1);
         assert_eq!(set_msgs2[0].opcode, WL_DATA_SOURCE_REQ_DESTROY);
@@ -2898,7 +3092,13 @@ mod tests {
         assert_eq!(syn_lc_msgs[0].opcode, WL_DATA_SOURCE_REQ_DESTROY);
 
         assert_eq!(events_lc.len(), 1);
-        assert!(matches!(events_lc[0], WlProxyEvent::DataSourceCancelled));
+        assert_eq!(events_lc.len(), 1);
+        assert!(matches!(
+            events_lc[0],
+            WlProxyEvent::DataSourceCancelled {
+                kind: SelectionKind::Clipboard
+            }
+        ));
 
         // Re-register keyboard 56 via get_keyboard to test leave/re-enter + clear_selection.
         let mut ds2 = Vec::new();
@@ -2913,7 +3113,11 @@ mod tests {
         put_u32(&mut p, 20);
         encode_wl_message(&mut up_focus, 56, WL_KEYBOARD_EVT_LEAVE, &p);
         proxy.process_upstream(&up_focus, Vec::new()).unwrap();
-        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+        assert!(
+            proxy
+                .set_selection(SelectionKind::Clipboard, &["text/plain".to_string()])
+                .is_empty()
+        );
 
         let mut up_refocus = Vec::new();
         p.clear();
@@ -2923,7 +3127,8 @@ mod tests {
         encode_wl_message(&mut up_refocus, 56, WL_KEYBOARD_EVT_ENTER, &p);
         proxy.process_upstream(&up_refocus, Vec::new()).unwrap();
 
-        let set_bytes3 = proxy.set_selection(&["text/plain".to_string()]);
+        let set_bytes3 =
+            proxy.set_selection(SelectionKind::Clipboard, &["text/plain".to_string()]);
         let set_msgs3 = parse_all(&set_bytes3);
         let src3 = read_u32(&set_msgs3[0].payload, 0).unwrap();
 
@@ -2937,7 +3142,7 @@ mod tests {
         encode_wl_message(&mut up_btn, 52, WL_POINTER_EVT_BUTTON, &p);
         proxy.process_upstream(&up_btn, Vec::new()).unwrap();
 
-        let clear_bytes = proxy.clear_selection();
+        let clear_bytes = proxy.clear_selection(SelectionKind::Clipboard);
         let clear_msgs = parse_all(&clear_bytes);
         assert_eq!(clear_msgs.len(), 2);
         assert_eq!(clear_msgs[0].obj_id, dd_id);
@@ -2946,6 +3151,313 @@ mod tests {
         assert_eq!(read_u32(&clear_msgs[0].payload, 4).unwrap(), 105);
         assert_eq!(clear_msgs[1].obj_id, src3);
         assert_eq!(clear_msgs[1].opcode, WL_DATA_SOURCE_REQ_DESTROY);
+    }
+
+    #[test]
+    fn primary_selection_offer_set_send_and_cancelled() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        // Advertise zwp_primary_selection_device_manager_v1 BEFORE wl_seat to verify either order works.
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 10, "zwp_primary_selection_device_manager_v1", 2);
+        encode_global(&mut up, 2, 11, "wl_seat", 8);
+        let (_, syn_up, fds_down, events) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        assert!(fds_down.is_empty());
+        assert!(events.is_empty());
+
+        let syn_msgs = parse_all(&syn_up);
+        assert_eq!(syn_msgs.len(), 3);
+        let (iface0, next0) = read_string(&syn_msgs[0].payload, 4).unwrap();
+        assert_eq!(iface0, "zwp_primary_selection_device_manager_v1");
+        assert_eq!(read_u32(&syn_msgs[0].payload, next0).unwrap(), 1);
+        let pm_id = read_u32(&syn_msgs[0].payload, next0 + 4).unwrap();
+
+        let (iface1, next1) = read_string(&syn_msgs[1].payload, 4).unwrap();
+        assert_eq!(iface1, "wl_seat");
+        let seat_id = read_u32(&syn_msgs[1].payload, next1 + 4).unwrap();
+
+        assert_eq!(syn_msgs[2].obj_id, pm_id);
+        assert_eq!(
+            syn_msgs[2].opcode,
+            ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_GET_DEVICE
+        );
+        let pd_id = read_u32(&syn_msgs[2].payload, 0).unwrap();
+        assert_eq!(read_u32(&syn_msgs[2].payload, 4).unwrap(), seat_id);
+
+        // Downstream binds seat#50 + pointer#52 (NO keyboard focus!)
+        let mut ds = Vec::new();
+        encode_bind(&mut ds, 2, 11, "wl_seat", 7, 50);
+        p.clear();
+        put_u32(&mut p, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        // Upstream advertises primary selection offer 0xFF00_0100 with duplicate MIME.
+        let mut up_offer = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0100);
+        encode_wl_message(
+            &mut up_offer,
+            pd_id,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_DATA_OFFER,
+            &p,
+        );
+        for mime in ["text/plain;charset=utf-8", "text/plain;charset=utf-8", "text/plain"] {
+            p.clear();
+            put_string(&mut p, mime);
+            encode_wl_message(
+                &mut up_offer,
+                0xFF00_0100,
+                ZWP_PRIMARY_SELECTION_OFFER_V1_EVT_OFFER,
+                &p,
+            );
+        }
+        p.clear();
+        put_u32(&mut p, 0xFF00_0100);
+        encode_wl_message(
+            &mut up_offer,
+            pd_id,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION,
+            &p,
+        );
+
+        let (_, _, _, evs) = proxy.process_upstream(&up_offer, Vec::new()).unwrap();
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            WlProxyEvent::SelectionOffer {
+                kind: SelectionKind::Primary,
+                mime_types,
+            } => {
+                assert_eq!(
+                    mime_types,
+                    &vec![
+                        "text/plain;charset=utf-8".to_string(),
+                        "text/plain".to_string()
+                    ]
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(
+            proxy.current_selection_mimes(SelectionKind::Primary),
+            Some(vec![
+                "text/plain;charset=utf-8".to_string(),
+                "text/plain".to_string()
+            ])
+        );
+        assert!(proxy.current_selection_mimes(SelectionKind::Clipboard).is_none());
+
+        // receive_selection encodes zwp_primary_selection_offer_v1.receive (opcode 0)
+        let recv_msgs = parse_all(
+            &proxy
+                .receive_selection(SelectionKind::Primary, "text/plain")
+                .unwrap(),
+        );
+        assert_eq!(recv_msgs.len(), 1);
+        assert_eq!(recv_msgs[0].obj_id, 0xFF00_0100);
+        assert_eq!(
+            recv_msgs[0].opcode,
+            ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_RECEIVE
+        );
+        assert_eq!(read_string(&recv_msgs[0].payload, 0).unwrap().0, "text/plain");
+
+        // Pointer button press (serial 200) without keyboard focus suffices for Primary set_selection.
+        let mut up_btn = Vec::new();
+        p.clear();
+        put_u32(&mut p, 200);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up_btn, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_btn, Vec::new()).unwrap();
+
+        let set_bytes = proxy.set_selection(
+            SelectionKind::Primary,
+            &["text/plain;charset=utf-8".to_string()],
+        );
+        let set_msgs = parse_all(&set_bytes);
+        assert_eq!(set_msgs.len(), 4);
+        assert_eq!(set_msgs[0].obj_id, 0xFF00_0100);
+        assert_eq!(
+            set_msgs[0].opcode,
+            ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_DESTROY
+        );
+        assert_eq!(set_msgs[1].obj_id, pm_id);
+        assert_eq!(
+            set_msgs[1].opcode,
+            ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_REQ_CREATE_SOURCE
+        );
+        let psrc1 = read_u32(&set_msgs[1].payload, 0).unwrap();
+        assert_eq!(set_msgs[2].obj_id, psrc1);
+        assert_eq!(set_msgs[2].opcode, ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_OFFER);
+        assert_eq!(set_msgs[3].obj_id, pd_id);
+        assert_eq!(
+            set_msgs[3].opcode,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION
+        );
+        assert_eq!(read_u32(&set_msgs[3].payload, 0).unwrap(), psrc1);
+        assert_eq!(read_u32(&set_msgs[3].payload, 4).unwrap(), 200);
+
+        // Same serial 200 cannot be reused for Primary.
+        assert!(
+            proxy
+                .set_selection(SelectionKind::Primary, &["text/plain".to_string()])
+                .is_empty()
+        );
+
+        // Echoed primary selection offer 0xFF00_0101 is destroyed and suppressed.
+        // SEND (opcode 0) on psrc1 extracts FD and emits DataSourceSend { kind: Primary }.
+        let fd_send = dummy_fd();
+        let id_send = fd_inode(&fd_send);
+        let mut up_echo_send = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0101);
+        encode_wl_message(
+            &mut up_echo_send,
+            pd_id,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_DATA_OFFER,
+            &p,
+        );
+        p.clear();
+        put_u32(&mut p, 0xFF00_0101);
+        encode_wl_message(
+            &mut up_echo_send,
+            pd_id,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION,
+            &p,
+        );
+        p.clear();
+        put_string(&mut p, "text/plain;charset=utf-8");
+        encode_wl_message(
+            &mut up_echo_send,
+            psrc1,
+            ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_SEND,
+            &p,
+        );
+        let (_, syn_echo, fds_echo, evs_echo) = proxy
+            .process_upstream(&up_echo_send, vec![fd_send])
+            .unwrap();
+        assert!(fds_echo.is_empty());
+        let syn_echo_msgs = parse_all(&syn_echo);
+        assert_eq!(syn_echo_msgs.len(), 1);
+        assert_eq!(syn_echo_msgs[0].obj_id, 0xFF00_0101);
+        assert_eq!(
+            syn_echo_msgs[0].opcode,
+            ZWP_PRIMARY_SELECTION_OFFER_V1_REQ_DESTROY
+        );
+        assert_eq!(evs_echo.len(), 1);
+        match &evs_echo[0] {
+            WlProxyEvent::DataSourceSend {
+                kind: SelectionKind::Primary,
+                mime_type,
+                fd,
+            } => {
+                assert_eq!(mime_type, "text/plain;charset=utf-8");
+                assert_eq!(fd_inode(fd), id_send);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // CANCELLED (opcode 1) on psrc1 destroys psrc1, marks it stale, and emits DataSourceCancelled { kind: Primary }.
+        let mut up_cancel = Vec::new();
+        encode_wl_message(
+            &mut up_cancel,
+            psrc1,
+            ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_CANCELLED,
+            &[],
+        );
+        let (_, syn_cancel, _, evs_cancel) =
+            proxy.process_upstream(&up_cancel, Vec::new()).unwrap();
+        let syn_cancel_msgs = parse_all(&syn_cancel);
+        assert_eq!(syn_cancel_msgs.len(), 1);
+        assert_eq!(syn_cancel_msgs[0].obj_id, psrc1);
+        assert_eq!(
+            syn_cancel_msgs[0].opcode,
+            ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_DESTROY
+        );
+        assert!(matches!(
+            evs_cancel.as_slice(),
+            [WlProxyEvent::DataSourceCancelled {
+                kind: SelectionKind::Primary
+            }]
+        ));
+
+        // Late SEND on stale psrc1 drops FD; delete_id on psrc1 and 0xFF00_0100 are suppressed.
+        let fd_stale = dummy_fd();
+        let mut up_stale = Vec::new();
+        p.clear();
+        put_string(&mut p, "text/plain");
+        encode_wl_message(
+            &mut up_stale,
+            psrc1,
+            ZWP_PRIMARY_SELECTION_SOURCE_V1_EVT_SEND,
+            &p,
+        );
+        for id in [psrc1, 0xFF00_0100] {
+            p.clear();
+            put_u32(&mut p, id);
+            encode_wl_message(&mut up_stale, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID, &p);
+        }
+        let (to_down_s, _, fds_s, evs_s) =
+            proxy.process_upstream(&up_stale, vec![fd_stale]).unwrap();
+        assert!(to_down_s.is_empty());
+        assert!(fds_s.is_empty());
+        assert!(evs_s.is_empty());
+
+        // SelectionCleared { kind: Primary } when offer_id == 0
+        let mut up_clr = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0);
+        encode_wl_message(
+            &mut up_clr,
+            pd_id,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_EVT_SELECTION,
+            &p,
+        );
+        let (_, _, _, evs_clr) = proxy.process_upstream(&up_clr, Vec::new()).unwrap();
+        assert!(matches!(
+            evs_clr.as_slice(),
+            [WlProxyEvent::SelectionCleared {
+                kind: SelectionKind::Primary
+            }]
+        ));
+
+        // New pointer serial 201 allows set_selection then clear_selection without keyboard focus.
+        let mut up_btn2 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 201);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up_btn2, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_btn2, Vec::new()).unwrap();
+        let set2 = parse_all(&proxy.set_selection(SelectionKind::Primary, &["text/plain".to_string()]));
+        let psrc2 = read_u32(&set2[0].payload, 0).unwrap();
+
+        let mut up_btn3 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 202);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_btn3, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_btn3, Vec::new()).unwrap();
+        let clr2 = parse_all(&proxy.clear_selection(SelectionKind::Primary));
+        assert_eq!(clr2.len(), 2);
+        assert_eq!(clr2[0].obj_id, pd_id);
+        assert_eq!(
+            clr2[0].opcode,
+            ZWP_PRIMARY_SELECTION_DEVICE_V1_REQ_SET_SELECTION
+        );
+        assert_eq!(read_u32(&clr2[0].payload, 0).unwrap(), 0);
+        assert_eq!(read_u32(&clr2[0].payload, 4).unwrap(), 202);
+        assert_eq!(clr2[1].obj_id, psrc2);
+        assert_eq!(clr2[1].opcode, ZWP_PRIMARY_SELECTION_SOURCE_V1_REQ_DESTROY);
     }
 
     #[test]

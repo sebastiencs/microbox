@@ -12,7 +12,7 @@ use std::process::{Child, Command, ExitCode};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use microbox_xwm::wl_proxy::{WlProxyEvent, WlProxyState};
+use microbox_xwm::wl_proxy::{SelectionKind, WlProxyEvent, WlProxyState};
 use microbox_xwm::x11_wm::{ClipboardIoAction, MAX_CLIPBOARD_BYTES, PendingX11Paste, X11Wm};
 use tema_runner::io_uring::model::{IoUringAction, IoUringState};
 use tema_runner::io_uring::ring::{
@@ -331,19 +331,23 @@ impl XwmModel {
                         x11_wm.on_surface_pointer_enter(wl_surface_id);
                     }
                 }
-                WlProxyEvent::SelectionOffer { mime_types } => {
+                WlProxyEvent::SelectionOffer { kind, mime_types } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
-                        x11_wm.on_wayland_selection_offer(mime_types);
+                        x11_wm.on_wayland_selection_offer(kind, mime_types);
                     }
                 }
-                WlProxyEvent::SelectionCleared => {
+                WlProxyEvent::SelectionCleared { kind } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
-                        x11_wm.on_wayland_selection_cleared();
+                        x11_wm.on_wayland_selection_cleared(kind);
                     }
                 }
-                WlProxyEvent::DataSourceSend { mime_type, fd } => {
+                WlProxyEvent::DataSourceSend {
+                    kind,
+                    mime_type,
+                    fd,
+                } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
-                        x11_wm.on_wayland_data_source_send(&mime_type, fd);
+                        x11_wm.on_wayland_data_source_send(kind, &mime_type, fd);
                         match x11_wm.drain_events(&mut state.wl_proxy) {
                             Ok(up) => {
                                 if !up.is_empty() {
@@ -362,9 +366,9 @@ impl XwmModel {
                         }
                     }
                 }
-                WlProxyEvent::DataSourceCancelled => {
+                WlProxyEvent::DataSourceCancelled { kind } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
-                        x11_wm.on_wayland_data_source_cancelled();
+                        x11_wm.on_wayland_data_source_cancelled(kind);
                     }
                 }
             }
@@ -379,8 +383,12 @@ impl XwmModel {
         };
         for action in actions {
             match action {
-                ClipboardIoAction::ReceiveFromWayland { mime_type, paste } => {
-                    let Some(bytes) = state.wl_proxy.receive_selection(&mime_type) else {
+                ClipboardIoAction::ReceiveFromWayland {
+                    kind,
+                    mime_type,
+                    paste,
+                } => {
+                    let Some(bytes) = state.wl_proxy.receive_selection(kind, &mime_type) else {
                         if let Some(ref mut x11_wm) = state.x11_wm {
                             x11_wm.complete_x11_paste(paste, None);
                         }
@@ -524,8 +532,10 @@ impl XwmModel {
             );
         }
 
-        if let Some(mimes) = state.wl_proxy.current_selection_mimes() {
-            x11_wm.on_wayland_selection_offer(mimes);
+        for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
+            if let Some(mimes) = state.wl_proxy.current_selection_mimes(kind) {
+                x11_wm.on_wayland_selection_offer(kind, mimes);
+            }
         }
 
         let x11_fd = x11_wm.conn().stream().as_raw_fd();
