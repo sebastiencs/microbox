@@ -16,6 +16,7 @@ use crate::{ResolvedExe, resolve_executable, shutdown};
 
 const OUTPUT_CHUNK_SIZE: usize = 32 * 1024;
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+const VSOCK_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 
 struct SessionRegistry {
     next_id: u64,
@@ -48,6 +49,10 @@ impl VsockConn {
             fd,
             write_lock: Mutex::new(()),
         }
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
     }
 
     fn write_frame(&self, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
@@ -158,6 +163,37 @@ fn mark_exec_handled(registry: &SharedRegistry) {
     let mut reg = lock.lock().expect("session registry lock poisoned");
     reg.ever_handled_exec = true;
     cvar.notify_all();
+}
+
+fn drain_vsock_peer_before_shutdown(fd: RawFd) {
+    unsafe {
+        let _ = libc::shutdown(fd, libc::SHUT_WR);
+    }
+
+    let deadline = Instant::now() + VSOCK_DRAIN_TIMEOUT;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+
+    unsafe {
+        let _ = libc::shutdown(fd, libc::SHUT_RDWR);
+    }
 }
 
 struct PtyPair {
@@ -290,6 +326,7 @@ fn handle_exec(
         let _ = conn.write_json(&GuestControl::Error {
             message: "exec command is empty".to_string(),
         });
+        drain_vsock_peer_before_shutdown(conn.raw_fd());
         drop(conn);
         mark_exec_handled(registry);
         return;
@@ -307,6 +344,7 @@ fn handle_exec(
             };
             let _ = conn.write_frame(stream_kind, msg.as_bytes());
             let _ = conn.write_json(&GuestControl::Exited { code });
+            drain_vsock_peer_before_shutdown(conn.raw_fd());
             drop(conn);
             mark_exec_handled(registry);
             return;
@@ -315,6 +353,7 @@ fn handle_exec(
             let _ = conn.write_json(&GuestControl::Error {
                 message: format!("resolve executable: {err}"),
             });
+            drain_vsock_peer_before_shutdown(conn.raw_fd());
             drop(conn);
             mark_exec_handled(registry);
             return;
@@ -327,6 +366,7 @@ fn handle_exec(
             let _ = conn.write_json(&GuestControl::Error {
                 message: format!("invalid workdir: {err}"),
             });
+            drain_vsock_peer_before_shutdown(conn.raw_fd());
             drop(conn);
             mark_exec_handled(registry);
             return;
@@ -344,6 +384,7 @@ fn handle_exec(
             let _ = conn.write_json(&GuestControl::Error {
                 message: format!("invalid argv: {err}"),
             });
+            drain_vsock_peer_before_shutdown(conn.raw_fd());
             drop(conn);
             mark_exec_handled(registry);
             return;
@@ -365,6 +406,7 @@ fn handle_exec(
             let _ = conn.write_json(&GuestControl::Error {
                 message: format!("invalid env: {err}"),
             });
+            drain_vsock_peer_before_shutdown(conn.raw_fd());
             drop(conn);
             mark_exec_handled(registry);
             return;
@@ -383,6 +425,7 @@ fn handle_exec(
                 let _ = conn.write_json(&GuestControl::Error {
                     message: format!("open pty: {err}"),
                 });
+                drain_vsock_peer_before_shutdown(conn.raw_fd());
                 drop(conn);
                 mark_exec_handled(registry);
                 return;
@@ -404,6 +447,7 @@ fn handle_exec(
                 let _ = conn.write_json(&GuestControl::Error {
                     message: format!("create pipes: {err}"),
                 });
+                drain_vsock_peer_before_shutdown(conn.raw_fd());
                 drop(conn);
                 mark_exec_handled(registry);
                 return;
@@ -418,6 +462,7 @@ fn handle_exec(
             message: format!("fork: {err}"),
         });
         drop(child_io);
+        drain_vsock_peer_before_shutdown(conn.raw_fd());
         drop(conn);
         mark_exec_handled(registry);
         return;
@@ -605,9 +650,7 @@ fn handle_exec(
         }
 
         let _ = wait_conn.write_json(&GuestControl::Exited { code: exit_code });
-        unsafe {
-            libc::shutdown(wait_conn.fd.as_raw_fd(), libc::SHUT_RDWR);
-        }
+        drain_vsock_peer_before_shutdown(wait_conn.raw_fd());
 
         let (lock, cvar) = &*wait_registry;
         let mut reg = lock.lock().expect("session registry lock poisoned");
@@ -844,5 +887,41 @@ mod tests {
             merged.get("TERM").map(String::as_str),
             Some("screen-256color")
         );
+    }
+
+    #[test]
+    fn drain_vsock_peer_before_shutdown_waits_for_peer_close() {
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let server_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let conn = VsockConn::new(server_fd);
+        conn.write_json(&GuestControl::Exited { code: 42 }).unwrap();
+
+        let peer = thread::spawn(move || {
+            let mut reader = FdReader(peer_fd.as_raw_fd());
+            let msg: Option<GuestControl> = read_json_frame(&mut reader).unwrap();
+            assert_eq!(msg, Some(GuestControl::Exited { code: 42 }));
+            // Reading again observes EOF from SHUT_WR before peer closes.
+            assert_eq!(
+                read_json_frame::<_, GuestControl>(&mut reader).unwrap(),
+                None
+            );
+            drop(peer_fd);
+        });
+
+        drain_vsock_peer_before_shutdown(conn.raw_fd());
+        peer.join().unwrap();
     }
 }

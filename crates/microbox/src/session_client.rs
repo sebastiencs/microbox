@@ -25,7 +25,9 @@ extern "C" fn handle_client_signal(sig: libc::c_int) {
     if fd >= 0 {
         let byte = sig as u8;
         unsafe {
+            let saved = *libc::__errno_location();
             let _ = libc::write(fd, (&raw const byte).cast(), 1);
+            *libc::__errno_location() = saved;
         }
     }
 }
