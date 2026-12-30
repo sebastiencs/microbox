@@ -22,12 +22,19 @@ pub const CROSS_DOMAIN_CMD_INIT: u8 = 1;
 pub const CROSS_DOMAIN_CMD_POLL: u8 = 3;
 pub const CROSS_DOMAIN_CMD_SEND: u8 = 4;
 pub const CROSS_DOMAIN_CMD_RECEIVE: u8 = 5;
+pub const CROSS_DOMAIN_CMD_READ: u8 = 6;
+pub const CROSS_DOMAIN_CMD_WRITE: u8 = 7;
 pub const CROSS_DOMAIN_CHANNEL_TYPE_WAYLAND: u32 = 1;
 pub const CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB: u32 = 1;
+pub const CROSS_DOMAIN_ID_TYPE_READ_PIPE: u32 = 3;
+pub const CROSS_DOMAIN_ID_TYPE_WRITE_PIPE: u32 = 4;
+pub const CROSS_DOMAIN_PIPE_READ_START: u32 = 0x8000_0000;
 pub const CROSS_DOMAIN_MAX_IDENTIFIERS: usize = 28;
 pub const CROSS_DOMAIN_DEFAULT_BUFFER_SIZE: usize = 4096;
 pub const CROSS_DOMAIN_MAX_SEND_RECV_SIZE: usize =
     CROSS_DOMAIN_DEFAULT_BUFFER_SIZE - size_of::<CrossDomainSendReceive>();
+pub const CROSS_DOMAIN_MAX_READ_WRITE_SIZE: usize =
+    CROSS_DOMAIN_DEFAULT_BUFFER_SIZE - size_of::<CrossDomainReadWrite>();
 
 const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_COMMAND_BASE: u8 = 0x40;
@@ -180,6 +187,16 @@ pub struct CrossDomainSendReceive {
     pub identifier_sizes: [u32; CROSS_DOMAIN_MAX_IDENTIFIERS],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CrossDomainReadWrite {
+    pub hdr: CrossDomainHeader,
+    pub identifier: u32,
+    pub hang_up: u32,
+    pub opaque_data_size: u32,
+    pub pad: u32,
+}
+
 fn page_align(size: usize) -> io::Result<usize> {
     if size == 0 {
         return Err(io::Error::new(
@@ -290,9 +307,20 @@ impl Drop for HostBlob {
     }
 }
 
+#[derive(Debug)]
 pub struct CrossDomainReceive {
     pub data: Vec<u8>,
     pub identifiers: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Debug)]
+pub enum CrossDomainEvent {
+    Receive(CrossDomainReceive),
+    ReadPipe {
+        identifier: u32,
+        hang_up: bool,
+        data: Vec<u8>,
+    },
 }
 
 pub struct CrossDomainContext {
@@ -589,7 +617,79 @@ impl CrossDomainContext {
         }
     }
 
-    pub fn receive_event(&mut self) -> io::Result<Option<CrossDomainReceive>> {
+    pub fn write_pipe(&self, identifier: u32, data: &[u8], hang_up: bool) -> io::Result<()> {
+        if data.is_empty() {
+            if !hang_up {
+                return Ok(());
+            }
+            return self.send_write_pipe_chunk(identifier, &[], true);
+        }
+
+        let mut chunks = data.chunks(CROSS_DOMAIN_MAX_READ_WRITE_SIZE).peekable();
+        while let Some(chunk) = chunks.next() {
+            let is_last = chunks.peek().is_none();
+            self.send_write_pipe_chunk(identifier, chunk, hang_up && is_last)?;
+        }
+        Ok(())
+    }
+
+    fn send_write_pipe_chunk(
+        &self,
+        identifier: u32,
+        chunk: &[u8],
+        hang_up: bool,
+    ) -> io::Result<()> {
+        let hdr_size = size_of::<CrossDomainReadWrite>();
+        let cmd_size = hdr_size + chunk.len();
+        let rw = CrossDomainReadWrite {
+            hdr: CrossDomainHeader {
+                cmd: CROSS_DOMAIN_CMD_WRITE,
+                fence_ctx_idx: CROSS_DOMAIN_QUERY_RING as u8,
+                cmd_size: cmd_size as u16,
+                pad: 0,
+            },
+            identifier,
+            hang_up: u32::from(hang_up),
+            opaque_data_size: chunk.len() as u32,
+            pad: 0,
+        };
+
+        #[repr(C, align(8))]
+        struct AlignedWriteBuf([u8; CROSS_DOMAIN_DEFAULT_BUFFER_SIZE]);
+        let mut buf = AlignedWriteBuf([0u8; CROSS_DOMAIN_DEFAULT_BUFFER_SIZE]);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (&rw as *const CrossDomainReadWrite).cast::<u8>(),
+                buf.0.as_mut_ptr(),
+                hdr_size,
+            );
+            if !chunk.is_empty() {
+                ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    buf.0.as_mut_ptr().add(hdr_size),
+                    chunk.len(),
+                );
+            }
+        }
+
+        let mut exec = DrmVirtgpuExecbuffer {
+            flags: 0,
+            size: cmd_size as u32,
+            command: buf.0.as_ptr() as u64,
+            bo_handles: 0,
+            num_bo_handles: 0,
+            ..Default::default()
+        };
+        unsafe {
+            drm_ioctl(
+                self.drm_fd.as_raw_fd(),
+                DRM_IOCTL_VIRTGPU_EXECBUFFER,
+                &mut exec,
+            )
+        }
+    }
+
+    pub fn receive_event(&mut self) -> io::Result<Option<CrossDomainEvent>> {
         let mut ev_bytes = [0u8; size_of::<DrmEvent>()];
         let mut read_off = 0usize;
         while read_off < ev_bytes.len() {
@@ -646,47 +746,81 @@ impl CrossDomainContext {
             ));
         }
 
-        let sr =
-            unsafe { ptr::read_unaligned(self.channel_ring_ptr.cast::<CrossDomainSendReceive>()) };
-        if sr.hdr.cmd != CROSS_DOMAIN_CMD_RECEIVE {
-            return Err(io::Error::new(
+        let hdr = unsafe { ptr::read_unaligned(self.channel_ring_ptr.cast::<CrossDomainHeader>()) };
+        match hdr.cmd {
+            CROSS_DOMAIN_CMD_RECEIVE => {
+                let sr = unsafe {
+                    ptr::read_unaligned(self.channel_ring_ptr.cast::<CrossDomainSendReceive>())
+                };
+                let data_len = sr.opaque_data_size as usize;
+                let num_ids = sr.num_identifiers as usize;
+                if data_len > CROSS_DOMAIN_MAX_SEND_RECV_SIZE
+                    || num_ids > CROSS_DOMAIN_MAX_IDENTIFIERS
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cross-domain receive exceeds buffer bounds",
+                    ));
+                }
+
+                if data_len == 0 && num_ids == 0 {
+                    return Ok(None);
+                }
+
+                let data = unsafe {
+                    std::slice::from_raw_parts(
+                        self.channel_ring_ptr
+                            .add(size_of::<CrossDomainSendReceive>()),
+                        data_len,
+                    )
+                    .to_vec()
+                };
+                let mut identifiers = Vec::with_capacity(num_ids);
+                for i in 0..num_ids {
+                    identifiers.push((
+                        sr.identifiers[i],
+                        sr.identifier_types[i],
+                        sr.identifier_sizes[i],
+                    ));
+                }
+
+                self.arm_poll()?;
+                Ok(Some(CrossDomainEvent::Receive(CrossDomainReceive {
+                    data,
+                    identifiers,
+                })))
+            }
+            CROSS_DOMAIN_CMD_READ => {
+                let rw = unsafe {
+                    ptr::read_unaligned(self.channel_ring_ptr.cast::<CrossDomainReadWrite>())
+                };
+                let data_len = rw.opaque_data_size as usize;
+                if data_len > CROSS_DOMAIN_MAX_READ_WRITE_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cross-domain read exceeds buffer bounds",
+                    ));
+                }
+                let data = unsafe {
+                    std::slice::from_raw_parts(
+                        self.channel_ring_ptr.add(size_of::<CrossDomainReadWrite>()),
+                        data_len,
+                    )
+                    .to_vec()
+                };
+
+                self.arm_poll()?;
+                Ok(Some(CrossDomainEvent::ReadPipe {
+                    identifier: rw.identifier,
+                    hang_up: rw.hang_up != 0,
+                    data,
+                }))
+            }
+            other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected cross-domain cmd: {}", sr.hdr.cmd),
-            ));
+                format!("unexpected cross-domain cmd: {other}"),
+            )),
         }
-
-        let data_len = sr.opaque_data_size as usize;
-        let num_ids = sr.num_identifiers as usize;
-        if data_len > CROSS_DOMAIN_MAX_SEND_RECV_SIZE || num_ids > CROSS_DOMAIN_MAX_IDENTIFIERS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cross-domain receive exceeds buffer bounds",
-            ));
-        }
-
-        if data_len == 0 && num_ids == 0 {
-            return Ok(None);
-        }
-
-        let data = unsafe {
-            std::slice::from_raw_parts(
-                self.channel_ring_ptr
-                    .add(size_of::<CrossDomainSendReceive>()),
-                data_len,
-            )
-            .to_vec()
-        };
-        let mut identifiers = Vec::with_capacity(num_ids);
-        for i in 0..num_ids {
-            identifiers.push((
-                sr.identifiers[i],
-                sr.identifier_types[i],
-                sr.identifier_sizes[i],
-            ));
-        }
-
-        self.arm_poll()?;
-        Ok(Some(CrossDomainReceive { data, identifiers }))
     }
 
     fn arm_poll(&self) -> io::Result<()> {
@@ -753,5 +887,11 @@ mod tests {
             DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
             ioc(IOC_READ | IOC_WRITE, b'd', 0x45, 16)
         );
+    }
+
+    #[test]
+    fn cross_domain_read_write_struct_size_matches_rutabaga_abi() {
+        assert_eq!(size_of::<CrossDomainReadWrite>(), 24);
+        assert_eq!(CROSS_DOMAIN_MAX_READ_WRITE_SIZE, 4072);
     }
 }
