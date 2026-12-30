@@ -5,8 +5,8 @@ use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
-    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
-    InputFocus, PropMode, Window, WindowClass,
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GetGeometryReply,
+    GetPropertyReply, InputFocus, PropMode, Window, WindowClass,
 };
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -108,6 +108,7 @@ impl X11Atoms {
 #[derive(Debug, Default, Clone)]
 struct X11WindowState {
     mapped: bool,
+    override_redirect: bool,
     wl_surface_id: Option<u32>,
     pending_serial: Option<u64>,
     title: String,
@@ -116,6 +117,11 @@ struct X11WindowState {
     supports_delete_window: bool,
     supports_take_focus: bool,
     toplevel_created: bool,
+    popup_created: bool,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
 }
 
 /// Rootless X11 window manager state machine bridging Xwayland windows to
@@ -381,6 +387,16 @@ impl<C: Connection> X11Wm<C> {
         let _ = self.conn.flush();
     }
 
+    /// Forwards an upstream `xdg_popup.popup_done` dismissal by unmapping the
+    /// paired X11 override-redirect window.
+    pub fn on_popup_done(&mut self, wl_surface_id: u32) {
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return;
+        };
+        let _ = self.conn.unmap_window(win);
+        let _ = self.conn.flush();
+    }
+
     /// Drains all pending X11 events from the connection, updating window state
     /// and returning any resulting upstream Wayland requests.
     pub fn drain_events(&mut self, wl_proxy: &mut WlProxyState) -> Result<Vec<u8>, String> {
@@ -393,6 +409,28 @@ impl<C: Connection> X11Wm<C> {
             .map_err(|e| format!("X11 poll_for_event failed: {e}"))?
         {
             match event {
+                Event::CreateNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    let state = self.windows.entry(e.window).or_default();
+                    state.override_redirect = e.override_redirect;
+                    state.x = e.x;
+                    state.y = e.y;
+                    state.width = e.width;
+                    state.height = e.height;
+                }
+                Event::ConfigureNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    let state = self.windows.entry(e.window).or_default();
+                    state.override_redirect = e.override_redirect;
+                    state.x = e.x;
+                    state.y = e.y;
+                    state.width = e.width;
+                    state.height = e.height;
+                }
                 Event::MapRequest(e) => {
                     if e.window == self.wm_check_window {
                         continue;
@@ -405,6 +443,7 @@ impl<C: Connection> X11Wm<C> {
 
                     let state = self.windows.entry(e.window).or_default();
                     state.mapped = true;
+                    state.override_redirect = false;
                     state.title = title;
                     state.app_id = app_id;
                     state.transient_for = transient_for;
@@ -423,24 +462,49 @@ impl<C: Connection> X11Wm<C> {
                         .map_err(|err| format!("X11 map_window failed: {err}"))?;
                     sent_x11_request = true;
 
-                    out.extend_from_slice(&self.maybe_create_toplevel(e.window, wl_proxy));
+                    out.extend_from_slice(&self.try_create_role(e.window, wl_proxy));
+                }
+                Event::MapNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    if e.override_redirect {
+                        let transient_for = self.read_transient_for(e.window)?;
+                        let geom = self.get_geometry_best_effort(e.window)?;
+                        let state = self.windows.entry(e.window).or_default();
+                        state.override_redirect = true;
+                        state.mapped = true;
+                        state.transient_for = transient_for;
+                        if let Some(geom) = geom {
+                            state.x = geom.x;
+                            state.y = geom.y;
+                            state.width = geom.width;
+                            state.height = geom.height;
+                        }
+                        out.extend_from_slice(&self.try_create_role(e.window, wl_proxy));
+                    }
                 }
                 Event::ConfigureRequest(e) => {
                     if e.window == self.wm_check_window {
                         continue;
                     }
                     let mask = u16::from(e.value_mask);
+                    let state = self.windows.entry(e.window).or_default();
                     let mut aux = ConfigureWindowAux::new();
                     if mask & u16::from(ConfigWindow::X) != 0 {
+                        state.x = e.x;
                         aux = aux.x(i32::from(e.x));
                     }
                     if mask & u16::from(ConfigWindow::Y) != 0 {
+                        state.y = e.y;
                         aux = aux.y(i32::from(e.y));
                     }
                     if mask & u16::from(ConfigWindow::WIDTH) != 0 {
+                        state.width = e.width;
                         aux = aux.width(u32::from(e.width));
                     }
                     if mask & u16::from(ConfigWindow::HEIGHT) != 0 {
+                        state.height = e.height;
                         aux = aux.height(u32::from(e.height));
                     }
                     if mask & u16::from(ConfigWindow::BORDER_WIDTH) != 0 {
@@ -551,12 +615,17 @@ impl<C: Connection> X11Wm<C> {
                     if let Some(state) = self.windows.get_mut(&e.window) {
                         state.mapped = false;
                         state.toplevel_created = false;
+                        let was_popup = std::mem::take(&mut state.popup_created);
                         if let Some(serial) = state.pending_serial.take() {
                             self.pending_x11_serials.remove(&serial);
                         }
                         if let Some(wl_surface_id) = state.wl_surface_id.take() {
                             self.surface_to_window.remove(&wl_surface_id);
-                            out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                            if was_popup {
+                                out.extend_from_slice(&wl_proxy.destroy_popup(wl_surface_id));
+                            } else {
+                                out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                            }
                         }
                     }
                 }
@@ -581,7 +650,11 @@ impl<C: Connection> X11Wm<C> {
                         }
                         if let Some(wl_surface_id) = state.wl_surface_id {
                             self.surface_to_window.remove(&wl_surface_id);
-                            out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                            if state.popup_created {
+                                out.extend_from_slice(&wl_proxy.destroy_popup(wl_surface_id));
+                            } else {
+                                out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                            }
                         }
                     }
                 }
@@ -614,6 +687,7 @@ impl<C: Connection> X11Wm<C> {
         {
             old_state.wl_surface_id = None;
             old_state.toplevel_created = false;
+            old_state.popup_created = false;
         }
 
         let state = self.windows.entry(win).or_default();
@@ -624,39 +698,95 @@ impl<C: Connection> X11Wm<C> {
             && prev_surface != wl_surface_id
         {
             self.surface_to_window.remove(&prev_surface);
-            if state.toplevel_created {
+            if state.popup_created {
+                out.extend_from_slice(&wl_proxy.destroy_popup(prev_surface));
+                state.popup_created = false;
+            } else if state.toplevel_created {
                 out.extend_from_slice(&wl_proxy.destroy_toplevel(prev_surface));
                 state.toplevel_created = false;
             }
         }
 
-        out.extend_from_slice(&self.maybe_create_toplevel(win, wl_proxy));
+        out.extend_from_slice(&self.try_create_role(win, wl_proxy));
         out
     }
 
-    fn maybe_create_toplevel(&mut self, win: Window, wl_proxy: &mut WlProxyState) -> Vec<u8> {
+    fn try_create_role(&mut self, win: Window, wl_proxy: &mut WlProxyState) -> Vec<u8> {
         let Some(state) = self.windows.get(&win) else {
             return Vec::new();
         };
-        if !state.mapped || state.toplevel_created {
+        if !state.mapped || state.toplevel_created || state.popup_created {
             return Vec::new();
         }
         let Some(wl_surface_id) = state.wl_surface_id else {
             return Vec::new();
         };
-        let parent_surface_id = state
-            .transient_for
-            .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
-        let title = state.title.clone();
-        let app_id = state.app_id.clone();
 
-        let bytes = wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
-        if !bytes.is_empty()
-            && let Some(state) = self.windows.get_mut(&win)
-        {
-            state.toplevel_created = true;
+        if state.override_redirect {
+            let resolve_toplevel = |pw: Window| -> Option<(u32, i16, i16)> {
+                let p = self.windows.get(&pw)?;
+                if p.toplevel_created {
+                    p.wl_surface_id.map(|sid| (sid, p.x, p.y))
+                } else {
+                    None
+                }
+            };
+            let Some((parent_surface_id, parent_x, parent_y)) = state
+                .transient_for
+                .and_then(resolve_toplevel)
+                .or_else(|| self.active_window.and_then(resolve_toplevel))
+            else {
+                return Vec::new();
+            };
+
+            let rel_x = i32::from(state.x) - i32::from(parent_x);
+            let rel_y = i32::from(state.y) - i32::from(parent_y);
+            let width = i32::from(state.width);
+            let height = i32::from(state.height);
+            let bytes = wl_proxy.create_popup(
+                wl_surface_id,
+                parent_surface_id,
+                rel_x,
+                rel_y,
+                width,
+                height,
+            );
+            if !bytes.is_empty()
+                && let Some(state) = self.windows.get_mut(&win)
+            {
+                state.popup_created = true;
+            }
+            bytes
+        } else {
+            let parent_surface_id = state
+                .transient_for
+                .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
+            let title = state.title.clone();
+            let app_id = state.app_id.clone();
+
+            let bytes =
+                wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
+            if !bytes.is_empty()
+                && let Some(state) = self.windows.get_mut(&win)
+            {
+                state.toplevel_created = true;
+            }
+            bytes
         }
-        bytes
+    }
+
+    fn get_geometry_best_effort(&self, window: Window) -> Result<Option<GetGeometryReply>, String> {
+        let cookie = self
+            .conn
+            .get_geometry(window)
+            .map_err(|e| format!("X11 get_geometry send failed: {e}"))?;
+        match cookie.reply() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(ReplyError::X11Error(_)) => Ok(None),
+            Err(ReplyError::ConnectionError(e)) => {
+                Err(format!("X11 get_geometry connection error: {e}"))
+            }
+        }
     }
 
     fn get_property_best_effort(
@@ -779,19 +909,26 @@ mod tests {
     use x11rb::extension_manager::ExtensionManager;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{
-        Atom, ClientMessageData, ClientMessageEvent, ConfigWindow, ConfigureRequestEvent,
-        DestroyNotifyEvent, MapRequestEvent, Property, PropertyNotifyEvent, Screen, Setup,
-        StackMode, UnmapNotifyEvent, Window,
+        Atom, ClientMessageData, ClientMessageEvent, ConfigWindow, ConfigureNotifyEvent,
+        ConfigureRequestEvent, CreateNotifyEvent, DestroyNotifyEvent, MapNotifyEvent,
+        MapRequestEvent, Property, PropertyNotifyEvent, Screen, Setup, StackMode,
+        UnmapNotifyEvent, Window,
     };
     use x11rb::utils::RawFdContainer;
     use x11rb::x11_utils::{ExtensionInformation, TryParse, TryParseFd, X11Error};
 
     use super::*;
-    use crate::wire::{WlMsg, encode_wl_message, parse_wl_messages, put_string, put_u32, read_string, read_u32};
+    use crate::wire::{
+        WlMsg, encode_wl_message, parse_wl_messages, put_string, put_u32, read_i32, read_string,
+        read_u32,
+    };
     use crate::wl_proxy::{
         WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, WL_REGISTRY_EVT_GLOBAL,
-        XDG_TOPLEVEL_REQ_DESTROY, XDG_TOPLEVEL_REQ_SET_APP_ID, XDG_TOPLEVEL_REQ_SET_PARENT,
-        XDG_TOPLEVEL_REQ_SET_TITLE, XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+        WL_SURFACE_REQ_COMMIT, XDG_POPUP_REQ_DESTROY, XDG_POSITIONER_REQ_DESTROY,
+        XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE,
+        XDG_SURFACE_REQ_DESTROY, XDG_SURFACE_REQ_GET_POPUP, XDG_TOPLEVEL_REQ_DESTROY,
+        XDG_TOPLEVEL_REQ_SET_APP_ID, XDG_TOPLEVEL_REQ_SET_PARENT, XDG_TOPLEVEL_REQ_SET_TITLE,
+        XDG_WM_BASE_REQ_CREATE_POSITIONER, XDG_WM_BASE_REQ_GET_XDG_SURFACE,
     };
 
     #[derive(Debug, Clone)]
@@ -814,6 +951,7 @@ mod tests {
         atoms: HashMap<String, Atom>,
         props: HashMap<(Window, Atom), MockProp>,
         error_props: HashMap<(Window, Atom), u8>,
+        geometries: HashMap<Window, (i16, i16, u16, u16)>,
         replies: HashMap<SequenceNumber, ReplyOrError<Vec<u8>, Vec<u8>>>,
         events: VecDeque<Vec<u8>>,
         requests: Vec<RecordedRequest>,
@@ -875,6 +1013,7 @@ mod tests {
                     atoms: HashMap::new(),
                     props: HashMap::new(),
                     error_props: HashMap::new(),
+                    geometries: HashMap::new(),
                     replies: HashMap::new(),
                     events: VecDeque::new(),
                     requests: Vec::new(),
@@ -921,6 +1060,13 @@ mod tests {
                 .insert((win, prop), error_code);
         }
 
+        fn set_geometry(&self, win: Window, x: i16, y: i16, width: u16, height: u16) {
+            self.state
+                .borrow_mut()
+                .geometries
+                .insert(win, (x, y, width, height));
+        }
+
         fn take_requests(&self) -> Vec<RecordedRequest> {
             std::mem::take(&mut self.state.borrow_mut().requests)
         }
@@ -946,6 +1092,26 @@ mod tests {
             raw[0] = 1; // Reply
             raw[2..4].copy_from_slice(&(seq as u16).to_ne_bytes());
             raw[8..12].copy_from_slice(&atom.to_ne_bytes());
+            raw
+        }
+
+        fn encode_get_geometry_reply(
+            root: Window,
+            x: i16,
+            y: i16,
+            width: u16,
+            height: u16,
+            seq: SequenceNumber,
+        ) -> Vec<u8> {
+            let mut raw = vec![0u8; 32];
+            raw[0] = 1; // Reply
+            raw[1] = 24; // depth
+            raw[2..4].copy_from_slice(&(seq as u16).to_ne_bytes());
+            raw[8..12].copy_from_slice(&root.to_ne_bytes());
+            raw[12..14].copy_from_slice(&x.to_ne_bytes());
+            raw[14..16].copy_from_slice(&y.to_ne_bytes());
+            raw[16..18].copy_from_slice(&width.to_ne_bytes());
+            raw[18..20].copy_from_slice(&height.to_ne_bytes());
             raw
         }
 
@@ -1000,6 +1166,18 @@ mod tests {
             });
 
             let reply = match opcode {
+                // GetGeometry = 14
+                14 => {
+                    let window = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+                    let root = self.setup.roots[0].root;
+                    if let Some(&(x, y, width, height)) = st.geometries.get(&window) {
+                        ReplyOrError::Reply(Self::encode_get_geometry_reply(
+                            root, x, y, width, height, seq,
+                        ))
+                    } else {
+                        ReplyOrError::Error(Self::encode_error(3, seq))
+                    }
+                }
                 // InternAtom = 16
                 16 => {
                     let name_len = u16::from_ne_bytes([bytes[4], bytes[5]]) as usize;
@@ -1804,5 +1982,226 @@ mod tests {
             u32::from_ne_bytes(unmap_prop.bytes[24..28].try_into().unwrap()),
             x11rb::NONE
         );
+    }
+
+    #[test]
+    fn override_redirect_map_notify_creates_popup_and_popup_done_unmaps() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // Map parent toplevel 0x700 at (100, 200, 800, 600) and activate it
+        wm.on_wl_surface_serial(70, 700, &mut wl_proxy);
+        wm.conn().push_event(
+            CreateNotifyEvent {
+                response_type: 16,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x700,
+                x: 100,
+                y: 200,
+                width: 800,
+                height: 600,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x700,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x700,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([700, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let parent_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let parent_xdg_surface_id = read_u32(&parent_msgs[0].payload, 0).unwrap();
+        wm.on_toplevel_configure(70, 800, 600, true);
+        wm.conn().take_requests();
+
+        // Map override-redirect popup 0x701 without WM_TRANSIENT_FOR -> falls back to active_window 0x700
+        wm.conn().set_geometry(0x701, 150, 260, 220, 180);
+        wm.on_wl_surface_serial(71, 701, &mut wl_proxy);
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x701,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([701, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.conn().push_event(
+            MapNotifyEvent {
+                response_type: 19,
+                sequence: 0,
+                event: 0x100,
+                window: 0x701,
+                override_redirect: true,
+            }
+            .into(),
+        );
+
+        let popup_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(popup_msgs.len(), 10);
+        assert_eq!(popup_msgs[0].opcode, XDG_WM_BASE_REQ_CREATE_POSITIONER);
+        assert_eq!(popup_msgs[1].opcode, XDG_POSITIONER_REQ_SET_SIZE);
+        assert_eq!(read_i32(&popup_msgs[1].payload, 0).unwrap(), 220);
+        assert_eq!(read_i32(&popup_msgs[1].payload, 4).unwrap(), 180);
+        assert_eq!(popup_msgs[2].opcode, XDG_POSITIONER_REQ_SET_ANCHOR_RECT);
+        assert_eq!(read_i32(&popup_msgs[2].payload, 0).unwrap(), 50);
+        assert_eq!(read_i32(&popup_msgs[2].payload, 4).unwrap(), 60);
+        assert_eq!(popup_msgs[6].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&popup_msgs[6].payload, 4).unwrap(), 71);
+        assert_eq!(popup_msgs[7].opcode, XDG_SURFACE_REQ_GET_POPUP);
+        assert_eq!(
+            read_u32(&popup_msgs[7].payload, 4).unwrap(),
+            parent_xdg_surface_id
+        );
+        assert_eq!(popup_msgs[8].opcode, XDG_POSITIONER_REQ_DESTROY);
+        assert_eq!(popup_msgs[9].opcode, WL_SURFACE_REQ_COMMIT);
+        assert!(wm.windows.get(&0x701).unwrap().popup_created);
+        assert!(!wm.windows.get(&0x701).unwrap().toplevel_created);
+
+        // popup_done sends UnmapWindow (opcode 10) for 0x701 and flushes
+        wm.conn().take_requests();
+        let flushes_before = wm.conn().flushes();
+        wm.on_popup_done(71);
+        assert_eq!(wm.conn().flushes(), flushes_before + 1);
+        let unmap_reqs = wm.conn().take_requests();
+        let unmap_win = unmap_reqs.iter().find(|r| r.opcode == 10).unwrap();
+        assert_eq!(u32::from_ne_bytes(unmap_win.bytes[4..8].try_into().unwrap()), 0x701);
+
+        // UnmapNotify destroys xdg_popup + xdg_surface (never xdg_toplevel) and clears pairing
+        wm.conn().push_event(
+            UnmapNotifyEvent {
+                response_type: 18,
+                sequence: 0,
+                event: 0x100,
+                window: 0x701,
+                from_configure: false,
+            }
+            .into(),
+        );
+        let unmap_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(unmap_wl.len(), 2);
+        assert_eq!(unmap_wl[0].opcode, XDG_POPUP_REQ_DESTROY);
+        assert_eq!(unmap_wl[1].opcode, XDG_SURFACE_REQ_DESTROY);
+        assert!(!wm.surface_to_window.contains_key(&71));
+        assert!(!wm.windows.get(&0x701).unwrap().popup_created);
+
+        // Second toplevel 0x702 (not active) targeted explicitly via WM_TRANSIENT_FOR,
+        // with geometry updated via ConfigureNotify and DestroyNotify cleanup.
+        wm.on_wl_surface_serial(72, 702, &mut wl_proxy);
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 0,
+                event: 0x100,
+                window: 0x702,
+                above_sibling: 0,
+                x: 400,
+                y: 300,
+                width: 500,
+                height: 400,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x702,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x702,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([702, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let p2_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let p2_xdg_surface_id = read_u32(&p2_msgs[0].payload, 0).unwrap();
+
+        wm.conn()
+            .set_prop_u32(0x703, atoms.wm_transient_for, u32::from(AtomEnum::WINDOW), &[0x702]);
+        // No GetGeometry entry -> falls back to ConfigureNotify geometry without failing
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 0,
+                event: 0x100,
+                window: 0x703,
+                above_sibling: 0,
+                x: 420,
+                y: 330,
+                width: 120,
+                height: 90,
+                border_width: 0,
+                override_redirect: true,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapNotifyEvent {
+                response_type: 19,
+                sequence: 0,
+                event: 0x100,
+                window: 0x703,
+                override_redirect: true,
+            }
+            .into(),
+        );
+        wm.on_wl_surface_serial(73, 703, &mut wl_proxy);
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x703,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([703, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let popup2_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(read_i32(&popup2_msgs[2].payload, 0).unwrap(), 20);
+        assert_eq!(read_i32(&popup2_msgs[2].payload, 4).unwrap(), 30);
+        assert_eq!(
+            read_u32(&popup2_msgs[7].payload, 4).unwrap(),
+            p2_xdg_surface_id
+        );
+
+        wm.conn().push_event(
+            DestroyNotifyEvent {
+                response_type: 17,
+                sequence: 0,
+                event: 0x100,
+                window: 0x703,
+            }
+            .into(),
+        );
+        let destroy_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(destroy_wl.len(), 2);
+        assert_eq!(destroy_wl[0].opcode, XDG_POPUP_REQ_DESTROY);
+        assert_eq!(destroy_wl[1].opcode, XDG_SURFACE_REQ_DESTROY);
+        assert!(!wm.windows.contains_key(&0x703));
     }
 }

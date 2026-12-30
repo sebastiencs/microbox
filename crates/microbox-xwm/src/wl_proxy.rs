@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::wire::{
-    encode_wl_message, parse_wl_messages, put_string, put_u32, read_array, read_i32, read_string,
-    read_u32,
+    encode_wl_message, parse_wl_messages, put_i32, put_string, put_u32, read_array, read_i32,
+    read_string, read_u32,
 };
 
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -22,14 +22,30 @@ pub const XWAYLAND_SURFACE_REQ_SET_SERIAL: u16 = 0;
 pub const XWAYLAND_SURFACE_REQ_DESTROY: u16 = 1;
 
 pub const XDG_WM_BASE_REQ_DESTROY: u16 = 0;
+pub const XDG_WM_BASE_REQ_CREATE_POSITIONER: u16 = 1;
 pub const XDG_WM_BASE_REQ_GET_XDG_SURFACE: u16 = 2;
 pub const XDG_WM_BASE_REQ_PONG: u16 = 3;
 pub const XDG_WM_BASE_EVT_PING: u16 = 0;
 
+pub const XDG_POSITIONER_REQ_DESTROY: u16 = 0;
+pub const XDG_POSITIONER_REQ_SET_SIZE: u16 = 1;
+pub const XDG_POSITIONER_REQ_SET_ANCHOR_RECT: u16 = 2;
+pub const XDG_POSITIONER_REQ_SET_ANCHOR: u16 = 3;
+pub const XDG_POSITIONER_ANCHOR_TOP_LEFT: u32 = 5;
+pub const XDG_POSITIONER_REQ_SET_GRAVITY: u16 = 4;
+pub const XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: u32 = 8;
+pub const XDG_POSITIONER_REQ_SET_CONSTRAINT_ADJUSTMENT: u16 = 5;
+pub const XDG_POSITIONER_CONSTRAINT_SLIDE_FLIP: u32 = 0x0F;
+
 pub const XDG_SURFACE_REQ_DESTROY: u16 = 0;
 pub const XDG_SURFACE_REQ_GET_TOPLEVEL: u16 = 1;
+pub const XDG_SURFACE_REQ_GET_POPUP: u16 = 2;
 pub const XDG_SURFACE_REQ_ACK_CONFIGURE: u16 = 4;
 pub const XDG_SURFACE_EVT_CONFIGURE: u16 = 0;
+
+pub const XDG_POPUP_REQ_DESTROY: u16 = 0;
+pub const XDG_POPUP_EVT_CONFIGURE: u16 = 0;
+pub const XDG_POPUP_EVT_POPUP_DONE: u16 = 1;
 
 pub const XDG_TOPLEVEL_REQ_DESTROY: u16 = 0;
 pub const XDG_TOPLEVEL_REQ_SET_PARENT: u16 = 1;
@@ -72,6 +88,14 @@ pub enum WlProxyEvent {
         activated: bool,
     },
     ToplevelClose { wl_surface_id: u32 },
+    PopupDone { wl_surface_id: u32 },
+}
+
+#[derive(Debug, Clone)]
+struct PopupState {
+    xdg_surface_id: u32,
+    xdg_popup_id: u32,
+    parent_surface_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -99,8 +123,11 @@ pub struct WlProxyState {
     xdg_wm_base_id: Option<u32>,
     decoration_manager_id: Option<u32>,
     toplevels_by_surface: HashMap<u32, ToplevelState>,
+    popups_by_surface: HashMap<u32, PopupState>,
     xdg_surface_to_surface: HashMap<u32, u32>,
     xdg_toplevel_to_surface: HashMap<u32, u32>,
+    xdg_popup_to_surface: HashMap<u32, u32>,
+    popup_stack_by_parent: HashMap<u32, Vec<u32>>,
 }
 
 impl Default for WlProxyState {
@@ -123,8 +150,11 @@ impl WlProxyState {
             xdg_wm_base_id: None,
             decoration_manager_id: None,
             toplevels_by_surface: HashMap::new(),
+            popups_by_surface: HashMap::new(),
             xdg_surface_to_surface: HashMap::new(),
             xdg_toplevel_to_surface: HashMap::new(),
+            xdg_popup_to_surface: HashMap::new(),
+            popup_stack_by_parent: HashMap::new(),
         }
     }
 
@@ -225,9 +255,14 @@ impl WlProxyState {
 
             if msg.opcode == WL_SURFACE_REQ_DESTROY
                 && (self.unconfigured_surfaces.contains_key(&msg.obj_id)
-                    || self.toplevels_by_surface.contains_key(&msg.obj_id))
+                    || self.toplevels_by_surface.contains_key(&msg.obj_id)
+                    || self.popups_by_surface.contains_key(&msg.obj_id))
             {
                 self.unconfigured_surfaces.remove(&msg.obj_id);
+                if self.popups_by_surface.contains_key(&msg.obj_id) {
+                    let destroy_bytes = self.destroy_popup(msg.obj_id);
+                    to_upstream.extend_from_slice(&destroy_bytes);
+                }
                 if self.toplevels_by_surface.contains_key(&msg.obj_id) {
                     let destroy_bytes = self.destroy_toplevel(msg.obj_id);
                     to_upstream.extend_from_slice(&destroy_bytes);
@@ -371,17 +406,25 @@ impl WlProxyState {
                         synthetic_to_upstream.extend_from_slice(&queued);
                     }
 
-                    let (width, height, activated) = self
-                        .toplevels_by_surface
-                        .get(&wl_surface_id)
-                        .map(|t| (t.pending_width, t.pending_height, t.pending_activated))
-                        .unwrap_or((0, 0, false));
-                    events.push(WlProxyEvent::ToplevelConfigure {
-                        wl_surface_id,
-                        width,
-                        height,
-                        activated,
-                    });
+                    if let Some(t) = self.toplevels_by_surface.get(&wl_surface_id) {
+                        events.push(WlProxyEvent::ToplevelConfigure {
+                            wl_surface_id,
+                            width: t.pending_width,
+                            height: t.pending_height,
+                            activated: t.pending_activated,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if let Some(&wl_surface_id) = self.xdg_popup_to_surface.get(&msg.obj_id) {
+                match msg.opcode {
+                    XDG_POPUP_EVT_CONFIGURE => {}
+                    XDG_POPUP_EVT_POPUP_DONE => {
+                        events.push(WlProxyEvent::PopupDone { wl_surface_id });
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -432,7 +475,9 @@ impl WlProxyState {
         let Some(xdg_wm_base_id) = self.xdg_wm_base_id else {
             return Vec::new();
         };
-        if self.toplevels_by_surface.contains_key(&wl_surface_id) {
+        if self.toplevels_by_surface.contains_key(&wl_surface_id)
+            || self.popups_by_surface.contains_key(&wl_surface_id)
+        {
             return Vec::new();
         }
 
@@ -564,7 +609,177 @@ impl WlProxyState {
         out
     }
 
-    /// Destroys decoration (if any), `xdg_toplevel`, and `xdg_surface` for `wl_surface_id`.
+    /// Creates an `xdg_positioner` + `xdg_surface` + `xdg_popup` anchored to
+    /// `parent_surface_id`, immediately destroys the `xdg_positioner`, and
+    /// commits `wl_surface_id`.
+    pub fn create_popup(
+        &mut self,
+        wl_surface_id: u32,
+        parent_surface_id: u32,
+        rel_x: i32,
+        rel_y: i32,
+        width: i32,
+        height: i32,
+    ) -> Vec<u8> {
+        let Some(xdg_wm_base_id) = self.xdg_wm_base_id else {
+            return Vec::new();
+        };
+        if self.toplevels_by_surface.contains_key(&wl_surface_id)
+            || self.popups_by_surface.contains_key(&wl_surface_id)
+        {
+            return Vec::new();
+        }
+        let Some(parent_xdg_surface_id) = self
+            .toplevels_by_surface
+            .get(&parent_surface_id)
+            .map(|t| t.xdg_surface_id)
+        else {
+            return Vec::new();
+        };
+
+        let positioner_id = self.alloc_id();
+        let xdg_surface_id = self.alloc_id();
+        let xdg_popup_id = self.alloc_id();
+        let mut out = Vec::new();
+        let mut payload = Vec::with_capacity(16);
+
+        // 1. xdg_wm_base.create_positioner(positioner_id)
+        put_u32(&mut payload, positioner_id);
+        encode_wl_message(
+            &mut out,
+            xdg_wm_base_id,
+            XDG_WM_BASE_REQ_CREATE_POSITIONER,
+            &payload,
+        );
+
+        // 2. xdg_positioner.set_size(width.max(1), height.max(1))
+        payload.clear();
+        put_i32(&mut payload, width.max(1));
+        put_i32(&mut payload, height.max(1));
+        encode_wl_message(&mut out, positioner_id, XDG_POSITIONER_REQ_SET_SIZE, &payload);
+
+        // 3. xdg_positioner.set_anchor_rect(rel_x, rel_y, 1, 1)
+        payload.clear();
+        put_i32(&mut payload, rel_x);
+        put_i32(&mut payload, rel_y);
+        put_i32(&mut payload, 1);
+        put_i32(&mut payload, 1);
+        encode_wl_message(
+            &mut out,
+            positioner_id,
+            XDG_POSITIONER_REQ_SET_ANCHOR_RECT,
+            &payload,
+        );
+
+        // 4. xdg_positioner.set_anchor(TOP_LEFT)
+        payload.clear();
+        put_u32(&mut payload, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        encode_wl_message(&mut out, positioner_id, XDG_POSITIONER_REQ_SET_ANCHOR, &payload);
+
+        // 5. xdg_positioner.set_gravity(BOTTOM_RIGHT)
+        payload.clear();
+        put_u32(&mut payload, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        encode_wl_message(&mut out, positioner_id, XDG_POSITIONER_REQ_SET_GRAVITY, &payload);
+
+        // 6. xdg_positioner.set_constraint_adjustment(SLIDE_FLIP)
+        payload.clear();
+        put_u32(&mut payload, XDG_POSITIONER_CONSTRAINT_SLIDE_FLIP);
+        encode_wl_message(
+            &mut out,
+            positioner_id,
+            XDG_POSITIONER_REQ_SET_CONSTRAINT_ADJUSTMENT,
+            &payload,
+        );
+
+        // 7. xdg_wm_base.get_xdg_surface(xdg_surface_id, wl_surface_id)
+        payload.clear();
+        put_u32(&mut payload, xdg_surface_id);
+        put_u32(&mut payload, wl_surface_id);
+        encode_wl_message(
+            &mut out,
+            xdg_wm_base_id,
+            XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+            &payload,
+        );
+
+        // 8. xdg_surface.get_popup(xdg_popup_id, parent_xdg_surface_id, positioner_id)
+        payload.clear();
+        put_u32(&mut payload, xdg_popup_id);
+        put_u32(&mut payload, parent_xdg_surface_id);
+        put_u32(&mut payload, positioner_id);
+        encode_wl_message(&mut out, xdg_surface_id, XDG_SURFACE_REQ_GET_POPUP, &payload);
+
+        // 9. xdg_positioner.destroy()
+        encode_wl_message(&mut out, positioner_id, XDG_POSITIONER_REQ_DESTROY, &[]);
+
+        // 10. wl_surface.commit()
+        encode_wl_message(&mut out, wl_surface_id, WL_SURFACE_REQ_COMMIT, &[]);
+
+        self.popups_by_surface.insert(
+            wl_surface_id,
+            PopupState {
+                xdg_surface_id,
+                xdg_popup_id,
+                parent_surface_id,
+            },
+        );
+        self.xdg_surface_to_surface
+            .insert(xdg_surface_id, wl_surface_id);
+        self.xdg_popup_to_surface
+            .insert(xdg_popup_id, wl_surface_id);
+        self.popup_stack_by_parent
+            .entry(parent_surface_id)
+            .or_default()
+            .push(wl_surface_id);
+
+        out
+    }
+
+    fn cleanup_popup_surface(&mut self, sid: u32, out: &mut Vec<u8>) {
+        self.unconfigured_surfaces.remove(&sid);
+        if let Some(popup) = self.popups_by_surface.remove(&sid) {
+            self.xdg_surface_to_surface.remove(&popup.xdg_surface_id);
+            self.xdg_popup_to_surface.remove(&popup.xdg_popup_id);
+            encode_wl_message(out, popup.xdg_popup_id, XDG_POPUP_REQ_DESTROY, &[]);
+            encode_wl_message(out, popup.xdg_surface_id, XDG_SURFACE_REQ_DESTROY, &[]);
+        }
+    }
+
+    /// Destroys `wl_surface_id`'s popup and any newer sibling popups stacked above
+    /// it on the same parent toplevel in strict reverse LIFO order.
+    pub fn destroy_popup(&mut self, wl_surface_id: u32) -> Vec<u8> {
+        self.unconfigured_surfaces.remove(&wl_surface_id);
+        let Some(parent_surface_id) = self
+            .popups_by_surface
+            .get(&wl_surface_id)
+            .map(|p| p.parent_surface_id)
+        else {
+            return Vec::new();
+        };
+
+        let mut to_destroy = Vec::new();
+        let mut stack_empty = false;
+        if let Some(stack) = self.popup_stack_by_parent.get_mut(&parent_surface_id) {
+            while let Some(sid) = stack.pop() {
+                to_destroy.push(sid);
+                if sid == wl_surface_id {
+                    break;
+                }
+            }
+            stack_empty = stack.is_empty();
+        }
+        if stack_empty {
+            self.popup_stack_by_parent.remove(&parent_surface_id);
+        }
+        let mut out = Vec::new();
+        for sid in to_destroy {
+            self.cleanup_popup_surface(sid, &mut out);
+        }
+        out
+    }
+
+    /// Destroys any remaining child popups (LIFO), decoration (if any),
+    /// `xdg_toplevel`, and `xdg_surface` for `wl_surface_id`.
     pub fn destroy_toplevel(&mut self, wl_surface_id: u32) -> Vec<u8> {
         self.unconfigured_surfaces.remove(&wl_surface_id);
         let Some(state) = self.toplevels_by_surface.remove(&wl_surface_id) else {
@@ -574,6 +789,11 @@ impl WlProxyState {
         self.xdg_toplevel_to_surface.remove(&state.xdg_toplevel_id);
 
         let mut out = Vec::new();
+        if let Some(children) = self.popup_stack_by_parent.remove(&wl_surface_id) {
+            for child_sid in children.into_iter().rev() {
+                self.cleanup_popup_surface(child_sid, &mut out);
+            }
+        }
         if let Some(deco_id) = state.decoration_id {
             encode_wl_message(&mut out, deco_id, ZXDG_TOPLEVEL_DECORATION_REQ_DESTROY, &[]);
         }
@@ -586,7 +806,7 @@ impl WlProxyState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{WlMsg, put_i32};
+    use crate::wire::WlMsg;
 
     fn parse_all(bytes: &[u8]) -> Vec<WlMsg> {
         let mut buf = bytes.to_vec();
@@ -993,5 +1213,246 @@ mod tests {
         assert_eq!(post_msgs.len(), 2);
         assert_eq!(post_msgs[0].opcode, WL_SURFACE_REQ_ATTACH);
         assert_eq!(post_msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+    }
+
+    fn setup_proxy_with_toplevel(parent_surface_id: u32) -> (WlProxyState, u32, u32, u32) {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 1, "xdg_wm_base", 5);
+        let (_, syn_up, _) = proxy.process_upstream(&up).unwrap();
+        let syn_up_msgs = parse_all(&syn_up);
+        let xdg_wm_base_id = read_u32(
+            &syn_up_msgs[0].payload,
+            read_string(&syn_up_msgs[0].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+
+        let mut shell_req = Vec::new();
+        encode_bind(
+            &mut shell_req,
+            2,
+            XWAYLAND_SHELL_GLOBAL_NAME,
+            "xwayland_shell_v1",
+            1,
+            10,
+        );
+        proxy.process_downstream(&shell_req).unwrap();
+
+        let create_bytes = proxy.create_toplevel(parent_surface_id, "Parent", "app", None);
+        let create_msgs = parse_all(&create_bytes);
+        let parent_xdg_surface_id = read_u32(&create_msgs[0].payload, 0).unwrap();
+        let parent_xdg_toplevel_id = read_u32(&create_msgs[1].payload, 0).unwrap();
+        (
+            proxy,
+            xdg_wm_base_id,
+            parent_xdg_surface_id,
+            parent_xdg_toplevel_id,
+        )
+    }
+
+    #[test]
+    fn popup_lifecycle_creates_positioner_flushes_on_configure_and_handles_popup_done() {
+        let (mut proxy, xdg_wm_base_id, parent_xdg_surface_id, _) = setup_proxy_with_toplevel(20);
+
+        // Register popup wl_surface#21 via xwayland_shell_v1 so it starts unconfigured
+        let mut bind_surf = Vec::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 12);
+        put_u32(&mut p, 21);
+        encode_wl_message(
+            &mut bind_surf,
+            10,
+            XWAYLAND_SHELL_REQ_GET_XWAYLAND_SURFACE,
+            &p,
+        );
+        let mut payload4 = Vec::new();
+        put_u32(&mut payload4, 77);
+        encode_wl_message(&mut bind_surf, 21, WL_SURFACE_REQ_ATTACH, &payload4);
+        encode_wl_message(&mut bind_surf, 21, WL_SURFACE_REQ_COMMIT, &[]);
+        let (to_up, _, _) = proxy.process_downstream(&bind_surf).unwrap();
+        assert!(to_up.is_empty());
+
+        // Guards: non-toplevel parent or duplicate role returns empty
+        assert!(proxy.create_popup(21, 999, 0, 0, 100, 100).is_empty());
+        assert!(proxy.create_popup(20, 20, 0, 0, 100, 100).is_empty());
+
+        let popup_bytes = proxy.create_popup(21, 20, 100, 50, 200, 300);
+        assert!(proxy.create_toplevel(21, "Nope", "app", None).is_empty());
+        assert!(proxy.create_popup(21, 20, 0, 0, 10, 10).is_empty());
+
+        let msgs = parse_all(&popup_bytes);
+        assert_eq!(msgs.len(), 10);
+
+        assert_eq!(msgs[0].obj_id, xdg_wm_base_id);
+        assert_eq!(msgs[0].opcode, XDG_WM_BASE_REQ_CREATE_POSITIONER);
+        let positioner_id = read_u32(&msgs[0].payload, 0).unwrap();
+
+        assert_eq!(msgs[1].obj_id, positioner_id);
+        assert_eq!(msgs[1].opcode, XDG_POSITIONER_REQ_SET_SIZE);
+        assert_eq!(read_i32(&msgs[1].payload, 0).unwrap(), 200);
+        assert_eq!(read_i32(&msgs[1].payload, 4).unwrap(), 300);
+
+        assert_eq!(msgs[2].obj_id, positioner_id);
+        assert_eq!(msgs[2].opcode, XDG_POSITIONER_REQ_SET_ANCHOR_RECT);
+        assert_eq!(read_i32(&msgs[2].payload, 0).unwrap(), 100);
+        assert_eq!(read_i32(&msgs[2].payload, 4).unwrap(), 50);
+        assert_eq!(read_i32(&msgs[2].payload, 8).unwrap(), 1);
+        assert_eq!(read_i32(&msgs[2].payload, 12).unwrap(), 1);
+
+        assert_eq!(msgs[3].obj_id, positioner_id);
+        assert_eq!(msgs[3].opcode, XDG_POSITIONER_REQ_SET_ANCHOR);
+        assert_eq!(
+            read_u32(&msgs[3].payload, 0).unwrap(),
+            XDG_POSITIONER_ANCHOR_TOP_LEFT
+        );
+
+        assert_eq!(msgs[4].obj_id, positioner_id);
+        assert_eq!(msgs[4].opcode, XDG_POSITIONER_REQ_SET_GRAVITY);
+        assert_eq!(
+            read_u32(&msgs[4].payload, 0).unwrap(),
+            XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT
+        );
+
+        assert_eq!(msgs[5].obj_id, positioner_id);
+        assert_eq!(msgs[5].opcode, XDG_POSITIONER_REQ_SET_CONSTRAINT_ADJUSTMENT);
+        assert_eq!(
+            read_u32(&msgs[5].payload, 0).unwrap(),
+            XDG_POSITIONER_CONSTRAINT_SLIDE_FLIP
+        );
+
+        assert_eq!(msgs[6].obj_id, xdg_wm_base_id);
+        assert_eq!(msgs[6].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        let xdg_surface_id = read_u32(&msgs[6].payload, 0).unwrap();
+        assert_eq!(read_u32(&msgs[6].payload, 4).unwrap(), 21);
+
+        assert_eq!(msgs[7].obj_id, xdg_surface_id);
+        assert_eq!(msgs[7].opcode, XDG_SURFACE_REQ_GET_POPUP);
+        let xdg_popup_id = read_u32(&msgs[7].payload, 0).unwrap();
+        assert_eq!(read_u32(&msgs[7].payload, 4).unwrap(), parent_xdg_surface_id);
+        assert_eq!(read_u32(&msgs[7].payload, 8).unwrap(), positioner_id);
+
+        assert_eq!(msgs[8].obj_id, positioner_id);
+        assert_eq!(msgs[8].opcode, XDG_POSITIONER_REQ_DESTROY);
+
+        assert_eq!(msgs[9].obj_id, 21);
+        assert_eq!(msgs[9].opcode, WL_SURFACE_REQ_COMMIT);
+
+        // Upstream xdg_popup.configure + xdg_surface.configure flushes queued attach+commit
+        // without emitting ToplevelConfigure, and xdg_popup.popup_done emits PopupDone.
+        let mut up = Vec::new();
+        p.clear();
+        put_i32(&mut p, 100);
+        put_i32(&mut p, 50);
+        put_i32(&mut p, 200);
+        put_i32(&mut p, 300);
+        encode_wl_message(&mut up, xdg_popup_id, XDG_POPUP_EVT_CONFIGURE, &p);
+        p.clear();
+        put_u32(&mut p, 123);
+        encode_wl_message(&mut up, xdg_surface_id, XDG_SURFACE_EVT_CONFIGURE, &p);
+        encode_wl_message(&mut up, xdg_popup_id, XDG_POPUP_EVT_POPUP_DONE, &[]);
+
+        let (to_down, syn_up, events) = proxy.process_upstream(&up).unwrap();
+        assert!(to_down.is_empty());
+        assert_eq!(events, vec![WlProxyEvent::PopupDone { wl_surface_id: 21 }]);
+
+        let flushed = parse_all(&syn_up);
+        let flushed_ops: Vec<(u32, u16)> = flushed.iter().map(|m| (m.obj_id, m.opcode)).collect();
+        assert_eq!(
+            flushed_ops,
+            vec![
+                (xdg_surface_id, XDG_SURFACE_REQ_ACK_CONFIGURE),
+                (21, WL_SURFACE_REQ_ATTACH),
+                (21, WL_SURFACE_REQ_COMMIT),
+            ]
+        );
+        assert_eq!(read_u32(&flushed[0].payload, 0).unwrap(), 123);
+
+        // Downstream wl_surface#21.destroy prepends xdg_popup.destroy + xdg_surface.destroy
+        let mut destroy_req = Vec::new();
+        encode_wl_message(&mut destroy_req, 21, WL_SURFACE_REQ_DESTROY, &[]);
+        let (to_up2, _, _) = proxy.process_downstream(&destroy_req).unwrap();
+        let destroy_ops: Vec<(u32, u16)> = parse_all(&to_up2)
+            .iter()
+            .map(|m| (m.obj_id, m.opcode))
+            .collect();
+        assert_eq!(
+            destroy_ops,
+            vec![
+                (xdg_popup_id, XDG_POPUP_REQ_DESTROY),
+                (xdg_surface_id, XDG_SURFACE_REQ_DESTROY),
+                (21, WL_SURFACE_REQ_DESTROY),
+            ]
+        );
+    }
+
+    #[test]
+    fn destroy_popup_enforces_lifo_order_on_shared_parent() {
+        let (mut proxy, _, parent_xdg_surface_id, parent_xdg_toplevel_id) =
+            setup_proxy_with_toplevel(20);
+
+        let msgs21 = parse_all(&proxy.create_popup(21, 20, 10, 10, 100, 100));
+        let surf21 = read_u32(&msgs21[6].payload, 0).unwrap();
+        let popup21 = read_u32(&msgs21[7].payload, 0).unwrap();
+
+        let msgs22 = parse_all(&proxy.create_popup(22, 20, 20, 20, 100, 100));
+        let surf22 = read_u32(&msgs22[6].payload, 0).unwrap();
+        let popup22 = read_u32(&msgs22[7].payload, 0).unwrap();
+
+        let msgs23 = parse_all(&proxy.create_popup(23, 20, 30, 30, 100, 100));
+        let surf23 = read_u32(&msgs23[6].payload, 0).unwrap();
+        let popup23 = read_u32(&msgs23[7].payload, 0).unwrap();
+
+        // Destroying bottom-most popup 21 must destroy 23, then 22, then 21 in LIFO order
+        let destroy_bytes = proxy.destroy_popup(21);
+        let ops: Vec<(u32, u16)> = parse_all(&destroy_bytes)
+            .iter()
+            .map(|m| (m.obj_id, m.opcode))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                (popup23, XDG_POPUP_REQ_DESTROY),
+                (surf23, XDG_SURFACE_REQ_DESTROY),
+                (popup22, XDG_POPUP_REQ_DESTROY),
+                (surf22, XDG_SURFACE_REQ_DESTROY),
+                (popup21, XDG_POPUP_REQ_DESTROY),
+                (surf21, XDG_SURFACE_REQ_DESTROY),
+            ]
+        );
+        assert!(proxy.destroy_popup(22).is_empty());
+        assert!(proxy.destroy_popup(23).is_empty());
+
+        // destroy_toplevel cleans up remaining stacked child popups in reverse LIFO order first
+        let msgs24 = parse_all(&proxy.create_popup(24, 20, 0, 0, 0, 0));
+        let surf24 = read_u32(&msgs24[6].payload, 0).unwrap();
+        let popup24 = read_u32(&msgs24[7].payload, 0).unwrap();
+        assert_eq!(read_i32(&msgs24[1].payload, 0).unwrap(), 1);
+        assert_eq!(read_i32(&msgs24[1].payload, 4).unwrap(), 1);
+
+        let msgs25 = parse_all(&proxy.create_popup(25, 20, 5, 5, 50, 50));
+        let surf25 = read_u32(&msgs25[6].payload, 0).unwrap();
+        let popup25 = read_u32(&msgs25[7].payload, 0).unwrap();
+
+        let toplevel_destroy_ops: Vec<(u32, u16)> = parse_all(&proxy.destroy_toplevel(20))
+            .iter()
+            .map(|m| (m.obj_id, m.opcode))
+            .collect();
+        assert_eq!(
+            toplevel_destroy_ops,
+            vec![
+                (popup25, XDG_POPUP_REQ_DESTROY),
+                (surf25, XDG_SURFACE_REQ_DESTROY),
+                (popup24, XDG_POPUP_REQ_DESTROY),
+                (surf24, XDG_SURFACE_REQ_DESTROY),
+                (parent_xdg_toplevel_id, XDG_TOPLEVEL_REQ_DESTROY),
+                (parent_xdg_surface_id, XDG_SURFACE_REQ_DESTROY),
+            ]
+        );
     }
 }

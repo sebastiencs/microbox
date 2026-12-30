@@ -279,6 +279,11 @@ impl XwmModel {
                         x11_wm.on_toplevel_close(wl_surface_id);
                     }
                 }
+                WlProxyEvent::PopupDone { wl_surface_id } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_popup_done(wl_surface_id);
+                    }
+                }
             }
         }
     }
