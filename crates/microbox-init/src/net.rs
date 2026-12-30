@@ -1,7 +1,11 @@
 use std::ffi::CString;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -276,16 +280,41 @@ impl Drop for RelayConnGuard {
     }
 }
 
-fn relay_tcp_to_vsock(tcp: TcpStream, vsock_port: u32) -> io::Result<()> {
+trait RelayStream: Read + Write + Send + Sized + 'static {
+    fn clone_stream(&self) -> io::Result<Self>;
+    fn shutdown_write(&self) -> io::Result<()>;
+}
+
+impl RelayStream for TcpStream {
+    fn clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+impl RelayStream for UnixStream {
+    fn clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+fn relay_stream_to_vsock<S: RelayStream>(stream: S, vsock_port: u32) -> io::Result<()> {
     let vsock = Arc::new(connect_vsock(libc::VMADDR_CID_HOST, vsock_port)?);
-    let mut tcp_reader = tcp.try_clone()?;
-    let mut tcp_writer = tcp;
+    let mut reader = stream.clone_stream()?;
+    let mut writer = stream;
 
     let vsock_tx = Arc::clone(&vsock);
-    let tcp_to_vsock = thread::Builder::new().spawn(move || {
+    let stream_to_vsock = thread::Builder::new().spawn(move || {
         let mut buf = [0u8; RELAY_BUF_SIZE];
         loop {
-            match tcp_reader.read(&mut buf) {
+            match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if write_all_raw_fd(vsock_tx.as_raw_fd(), &buf[..n]).is_err() {
@@ -306,16 +335,16 @@ fn relay_tcp_to_vsock(tcp: TcpStream, vsock_port: u32) -> io::Result<()> {
         match read_raw_fd(vsock.as_raw_fd(), &mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if tcp_writer.write_all(&buf[..n]).is_err() {
+                if writer.write_all(&buf[..n]).is_err() {
                     break;
                 }
             }
             Err(_) => break,
         }
     }
-    let _ = tcp_writer.shutdown(Shutdown::Write);
+    let _ = writer.shutdown_write();
 
-    let _ = tcp_to_vsock.join();
+    let _ = stream_to_vsock.join();
     Ok(())
 }
 
@@ -343,7 +372,7 @@ fn start_allowlist_relay(listen_port: u16, vsock_port: u32) -> Result<(), String
                 };
                 if let Err(err) = thread::Builder::new().spawn(move || {
                     let _guard = guard;
-                    if let Err(err) = relay_tcp_to_vsock(tcp, vsock_port) {
+                    if let Err(err) = relay_stream_to_vsock(tcp, vsock_port) {
                         eprintln!("microbox-init: allowlist relay: {err}");
                     }
                 }) {
@@ -352,6 +381,74 @@ fn start_allowlist_relay(listen_port: u16, vsock_port: u32) -> Result<(), String
             }
         })
         .map_err(|e| format!("spawn allowlist relay listener: {e}"))?;
+
+    Ok(())
+}
+
+/// Binds `sock_path` (`0o600`, `uid:gid`) and relays accepted Unix connections to host `vsock_port`.
+pub fn start_unix_to_vsock_relay(
+    sock_path: &Path,
+    uid: u32,
+    gid: u32,
+    vsock_port: u32,
+) -> Result<(), String> {
+    match fs::remove_file(sock_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "remove stale unix relay socket {}: {err}",
+                sock_path.display()
+            ));
+        }
+    }
+
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("bind unix relay {}: {e}", sock_path.display()))?;
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod unix relay {}: {e}", sock_path.display()))?;
+
+    let sock_c = crate::fs_setup::path_to_cstring(sock_path)
+        .map_err(|e| format!("unix relay path {}: {e}", sock_path.display()))?;
+    if unsafe { libc::chown(sock_c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) } != 0 {
+        return Err(format!(
+            "chown unix relay {}: {}",
+            sock_path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let sock_label = sock_path.display().to_string();
+    thread::Builder::new()
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let unix = match stream {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("microbox-init: unix relay {sock_label} accept: {err}");
+                        if err.kind() != io::ErrorKind::Interrupted {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        continue;
+                    }
+                };
+                let Some(guard) = RelayConnGuard::try_acquire(&active_conns) else {
+                    drop(unix);
+                    continue;
+                };
+                let conn_label = sock_label.clone();
+                if let Err(err) = thread::Builder::new().spawn(move || {
+                    let _guard = guard;
+                    if let Err(err) = relay_stream_to_vsock(unix, vsock_port) {
+                        eprintln!("microbox-init: unix relay {conn_label}: {err}");
+                    }
+                }) {
+                    eprintln!("microbox-init: unix relay {sock_label} spawn: {err}");
+                }
+            }
+        })
+        .map_err(|e| format!("spawn unix relay listener {}: {e}", sock_path.display()))?;
 
     Ok(())
 }

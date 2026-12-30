@@ -2,16 +2,19 @@ mod fs_setup;
 mod net;
 mod session;
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    ClipboardPolicy, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig,
-    KRUN_EXIT_CODE_IOCTL,
+    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_SOCKET, GUEST_PULSE_SOCKET,
+    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
+    PortalRequest, PortalResponse, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
+    write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -23,6 +26,9 @@ use crate::fs_setup::{
 #[cfg(not(test))]
 extern "C" fn ensure_stdio() {
     unsafe {
+        if libc::getpid() != 1 {
+            return;
+        }
         if libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) >= 0 {
             return;
         }
@@ -254,9 +260,7 @@ fn chmod_dri_devices() -> io::Result<()> {
     Ok(())
 }
 
-fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> io::Result<()> {
-    const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
-
+fn ensure_xdg_runtime_dir(uid: u32, gid: u32) -> io::Result<()> {
     let user_parent = Path::new("/run/user");
     fs::create_dir_all(user_parent)?;
     fs::set_permissions(user_parent, fs::Permissions::from_mode(0o755))?;
@@ -275,35 +279,36 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
 
-    let clipboard_arg = match clipboard {
-        ClipboardPolicy::FocusedPaste => "focused-paste",
-        ClipboardPolicy::Bidirectional => "bidirectional",
-        ClipboardPolicy::Disabled => "disabled",
-    };
-
-    let socket_path = runtime_dir.join(GUEST_WAYLAND_DISPLAY);
-    let exe_cstr = to_cstring(WL_PROXY_BIN)?;
-    let arg_flag_cstr = to_cstring("--socket")?;
-    let arg_sock_cstr = path_to_cstring(&socket_path)?;
-    let arg_clipboard_flag_cstr = to_cstring("--clipboard")?;
-    let arg_clipboard_val_cstr = to_cstring(clipboard_arg)?;
-    let argv_ptrs: [*const libc::c_char; 6] = [
-        exe_cstr.as_ptr(),
-        arg_flag_cstr.as_ptr(),
-        arg_sock_cstr.as_ptr(),
-        arg_clipboard_flag_cstr.as_ptr(),
-        arg_clipboard_val_cstr.as_ptr(),
-        std::ptr::null(),
-    ];
+fn spawn_guest_daemon_and_wait_socket(
+    name: &str,
+    exe: &Path,
+    args: &[&str],
+    socket_path: &Path,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    let exe_cstr = path_to_cstring(exe)?;
+    let mut arg_cstrs = Vec::with_capacity(args.len() + 1);
+    arg_cstrs.push(exe_cstr.clone());
+    for arg in args {
+        arg_cstrs.push(to_cstring(arg)?);
+    }
+    let argv_ptrs: Vec<*const libc::c_char> = arg_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
     let envp_ptrs: [*const libc::c_char; 1] = [std::ptr::null()];
 
-    let proxy_pid = unsafe { libc::fork() };
-    if proxy_pid < 0 {
+    let child_pid = unsafe { libc::fork() };
+    if child_pid < 0 {
         return Err(io::Error::last_os_error());
     }
 
-    if proxy_pid == 0 {
+    if child_pid == 0 {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -341,10 +346,10 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
             return Ok(());
         }
         let mut status: libc::c_int = 0;
-        let waited = unsafe { libc::waitpid(proxy_pid, &mut status, libc::WNOHANG) };
-        if waited == proxy_pid {
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+        if waited == child_pid {
             return Err(io::Error::other(format!(
-                "microbox-wl-proxy exited early ({})",
+                "{name} exited early ({})",
                 format_wait_status(status)
             )));
         }
@@ -356,10 +361,10 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
         }
         if std::time::Instant::now() >= deadline {
             unsafe {
-                let _ = libc::kill(proxy_pid, libc::SIGKILL);
+                let _ = libc::kill(child_pid, libc::SIGKILL);
                 loop {
                     let mut kill_status: libc::c_int = 0;
-                    let rc = libc::waitpid(proxy_pid, &mut kill_status, 0);
+                    let rc = libc::waitpid(child_pid, &mut kill_status, 0);
                     if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                         continue;
                     }
@@ -369,13 +374,62 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "timed out waiting for Wayland proxy socket {}",
+                    "timed out waiting for {name} socket {}",
                     socket_path.display()
                 ),
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> io::Result<()> {
+    const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
+
+    let clipboard_arg = match clipboard {
+        ClipboardPolicy::FocusedPaste => "focused-paste",
+        ClipboardPolicy::Bidirectional => "bidirectional",
+        ClipboardPolicy::Disabled => "disabled",
+    };
+
+    let socket_path = Path::new(GUEST_XDG_RUNTIME_DIR).join(GUEST_WAYLAND_DISPLAY);
+    let socket_str = socket_path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid wayland socket path")
+    })?;
+    spawn_guest_daemon_and_wait_socket(
+        "microbox-wl-proxy",
+        Path::new(WL_PROXY_BIN),
+        &["--socket", socket_str, "--clipboard", clipboard_arg],
+        &socket_path,
+        uid,
+        gid,
+    )
+}
+
+fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<()> {
+    const DBUS_DAEMON_BIN: &str = "/usr/bin/dbus-daemon";
+    const DBUS_CONF_PATH: &str = "/run/microbox-dbus-session.conf";
+
+    let bin = Path::new(DBUS_DAEMON_BIN);
+    if !bin.is_file() {
+        eprintln!(
+            "microbox-init: warning: {DBUS_DAEMON_BIN} not found; skipping session D-Bus daemon"
+        );
+        return Ok(());
+    }
+
+    let conf_body = fs_setup::render_dbus_session_conf(GUEST_DBUS_SOCKET);
+    fs_setup::write_mode(Path::new(DBUS_CONF_PATH), conf_body.as_bytes(), 0o644)?;
+
+    let config_flag = format!("--config-file={DBUS_CONF_PATH}");
+    spawn_guest_daemon_and_wait_socket(
+        "dbus-daemon",
+        bin,
+        &[&config_flag, "--nofork"],
+        Path::new(GUEST_DBUS_SOCKET),
+        uid,
+        gid,
+    )
 }
 
 fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> {
@@ -403,6 +457,12 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         None
     };
 
+    let init_bytes = if cfg.open_uri {
+        Some(fs::read("/microbox-init").map_err(|e| format!("read /microbox-init: {e}"))?)
+    } else {
+        None
+    };
+
     let host_bytes = cfg.hostname.as_bytes();
     if unsafe { libc::sethostname(host_bytes.as_ptr().cast(), host_bytes.len()) } < 0 {
         return Err(format!("sethostname: {}", io::Error::last_os_error()));
@@ -410,9 +470,15 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
 
     setup_newroot(&cfg, ld_so_cache.as_deref()).map_err(|e| format!("setup_newroot: {e}"))?;
     mount_virtual_filesystems().map_err(|e| format!("mount_virtual_filesystems: {e}"))?;
+    fs_setup::mount_run_guest_shares(&cfg.mounts)
+        .map_err(|e| format!("mount_run_guest_shares: {e}"))?;
     if let Some(ref proxy_bytes) = wl_proxy_bytes {
         fs_setup::stage_wl_proxy_binary(proxy_bytes)
             .map_err(|e| format!("stage_wl_proxy_binary: {e}"))?;
+    }
+    if let Some(ref shim_bytes) = init_bytes {
+        fs_setup::stage_xdg_open_shim(shim_bytes)
+            .map_err(|e| format!("stage_xdg_open_shim: {e}"))?;
     }
     pivot_to_newroot().map_err(|e| format!("pivot_to_newroot: {e}"))?;
     net::configure_guest_network(&cfg.network)
@@ -420,9 +486,35 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     if cfg.wayland || cfg.gpu {
         chmod_dri_devices().map_err(|e| format!("chmod_dri_devices: {e}"))?;
     }
+    let portal_enabled = cfg.open_uri || cfg.notifications || cfg.file_chooser;
+    if cfg.wayland || cfg.audio || portal_enabled {
+        ensure_xdg_runtime_dir(cfg.uid, cfg.gid)
+            .map_err(|e| format!("ensure_xdg_runtime_dir: {e}"))?;
+    }
     if cfg.wayland {
         start_guest_wayland_proxy(cfg.uid, cfg.gid, cfg.clipboard)
             .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;
+    }
+    if cfg.audio {
+        fs_setup::write_pulse_client_conf().map_err(|e| format!("write_pulse_client_conf: {e}"))?;
+        net::start_unix_to_vsock_relay(
+            Path::new(GUEST_PULSE_SOCKET),
+            cfg.uid,
+            cfg.gid,
+            VSOCK_AUDIO_PORT,
+        )
+        .map_err(|e| format!("start audio vsock relay: {e}"))?;
+    }
+    if portal_enabled {
+        net::start_unix_to_vsock_relay(
+            Path::new(GUEST_PORTAL_SOCKET),
+            cfg.uid,
+            cfg.gid,
+            VSOCK_PORTAL_PORT,
+        )
+        .map_err(|e| format!("start portal vsock relay: {e}"))?;
+        start_guest_dbus_daemon(cfg.uid, cfg.gid)
+            .map_err(|e| format!("start_guest_dbus_daemon: {e}"))?;
     }
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
@@ -557,7 +649,102 @@ pub(crate) fn shutdown(exit_code_fd: Option<RawFd>, code: i32) -> ! {
     std::process::exit(code);
 }
 
+fn parse_xdg_open_uri<I, S>(args: I) -> Result<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let first = iter
+        .next()
+        .ok_or_else(|| "usage: xdg-open [--] <http(s)-uri>".to_string())?
+        .into();
+    let uri_os = if first == "--" {
+        iter.next()
+            .ok_or_else(|| "usage: xdg-open [--] <http(s)-uri>".to_string())?
+            .into()
+    } else {
+        first
+    };
+    if iter.next().is_some() {
+        return Err("usage: xdg-open [--] <http(s)-uri>".to_string());
+    }
+
+    let uri = uri_os
+        .into_string()
+        .map_err(|_| "URI must be valid UTF-8".to_string())?;
+    if uri.len() > 4096 {
+        return Err("URI exceeds maximum length of 4096 bytes".to_string());
+    }
+    if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URI must not contain whitespace or control characters".to_string());
+    }
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .ok_or_else(|| "only http:// and https:// URIs are supported".to_string())?;
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() {
+        return Err("URI must include a non-empty host".to_string());
+    }
+
+    Ok(uri)
+}
+
+fn run_xdg_open_shim() -> i32 {
+    let uri = match parse_xdg_open_uri(std::env::args_os()) {
+        Ok(uri) => uri,
+        Err(msg) => {
+            eprintln!("xdg-open: {msg}");
+            return 1;
+        }
+    };
+
+    let mut stream = match UnixStream::connect(GUEST_PORTAL_SOCKET) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("xdg-open: connect {GUEST_PORTAL_SOCKET}: {err}");
+            return 1;
+        }
+    };
+
+    let req = PortalRequest::OpenUri {
+        uri,
+        oauth_port: None,
+    };
+    if let Err(err) = write_json_frame(&mut stream, &req) {
+        eprintln!("xdg-open: send request: {err}");
+        return 1;
+    }
+
+    match read_json_frame::<_, PortalResponse>(&mut stream) {
+        Ok(Some(PortalResponse::Ok)) => 0,
+        Ok(Some(PortalResponse::Error { message })) => {
+            eprintln!("xdg-open: {message}");
+            1
+        }
+        Ok(Some(other)) => {
+            eprintln!("xdg-open: unexpected portal response: {other:?}");
+            1
+        }
+        Ok(None) => {
+            eprintln!("xdg-open: portal closed connection without response");
+            1
+        }
+        Err(err) => {
+            eprintln!("xdg-open: read response: {err}");
+            1
+        }
+    }
+}
+
 fn main() {
+    if let Some(arg0) = std::env::args_os().next() {
+        if Path::new(&arg0).file_name() == Some(OsStr::new("xdg-open")) {
+            std::process::exit(run_xdg_open_shim());
+        }
+    }
+
     let mut stdio_wired = false;
     let exit_code_fd = match open_exit_code_fd() {
         Ok(fd) => Some(fd),
@@ -573,5 +760,31 @@ fn main() {
             report_fatal_error(&err, stdio_wired);
             shutdown(exit_code_fd, 125);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xdg_open_uri_handles_separator_and_validation() {
+        assert_eq!(
+            parse_xdg_open_uri(["xdg-open", "https://example.com/auth?a=1"]),
+            Ok("https://example.com/auth?a=1".to_string())
+        );
+        assert_eq!(
+            parse_xdg_open_uri(["/run/microbox-bin/xdg-open", "--", "http://localhost:8080"]),
+            Ok("http://localhost:8080".to_string())
+        );
+
+        assert!(parse_xdg_open_uri(["xdg-open"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "--"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "https://a.com", "https://b.com"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "file:///etc/passwd"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "javascript:alert(1)"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/bad url"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/\n"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "https://"]).is_err());
     }
 }
