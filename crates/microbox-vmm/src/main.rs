@@ -247,7 +247,7 @@ fn run(args: Args) -> Result<(), VmmError> {
     };
 
     let mut payload = krun::Payload::load_krunfw()?;
-    payload.append_cmdline("root=/dev/root init=/microbox-init");
+    payload.append_cmdline("root=/dev/root init=/microbox-init quiet");
 
     let mut devices = krun::MmioDeviceManager::new();
 
