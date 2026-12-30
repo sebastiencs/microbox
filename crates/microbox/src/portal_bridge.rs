@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener};

@@ -22,9 +22,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
     ClipboardPolicy, NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec,
     default_home_dir, default_profile_path, default_runtime_dir, default_state_dir,
-    parse_mount_arg, parse_profile_kdl, profile_log_path, profile_passt_path, profile_proxy_path,
-    profile_socket_path, profile_vsock_path, profile_wayland_path, validate_normalized_abs_path,
-    validate_profile, validate_profile_name,
+    parse_mount_arg, parse_profile_kdl, profile_audio_path, profile_grants_dir, profile_log_path,
+    profile_passt_path, profile_portal_path, profile_proxy_path, profile_socket_path,
+    profile_vsock_path, profile_wayland_path, validate_normalized_abs_path, validate_profile,
+    validate_profile_name,
 };
 
 use crate::session_client::{
@@ -139,6 +140,26 @@ struct RunArgs {
     #[arg(long, value_name = "MODE")]
     clipboard: Option<CliClipboardPolicy>,
 
+    /// Enable sandboxed PulseAudio/PipeWire audio output forwarding over vsock.
+    #[arg(long)]
+    audio: bool,
+
+    /// Allow microphone capture inside the sandbox (requires --audio).
+    #[arg(long)]
+    microphone: bool,
+
+    /// Allow guest apps to request opening http(s) URLs on the host via xdg-open.
+    #[arg(long = "open-uri")]
+    open_uri: bool,
+
+    /// Forward guest desktop notifications to the host session bus.
+    #[arg(long)]
+    notifications: bool,
+
+    /// Enable host file chooser grants for opening and saving files.
+    #[arg(long = "file-chooser")]
+    file_chooser: bool,
+
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
     wl_proxy: Option<PathBuf>,
@@ -193,6 +214,9 @@ struct SupervisorArgs {
 
     #[arg(long = "allow-host")]
     allow_hosts: Vec<String>,
+
+    #[arg(long)]
+    microphone: bool,
 }
 
 fn resolve_binary(
@@ -281,6 +305,7 @@ fn spawn_detached_supervisor(
     spec: &VmmLaunchSpec,
     sock_path: &Path,
     allow_hosts: &[String],
+    allow_microphone: bool,
 ) -> Result<(), SupervisorError> {
     let memfd = create_spec_memfd(spec)?;
     let current_exe =
@@ -296,6 +321,9 @@ fn spawn_detached_supervisor(
         .arg(memfd.as_raw_fd().to_string());
     for host in allow_hosts {
         cmd.arg(format!("--allow-host={host}"));
+    }
+    if allow_microphone {
+        cmd.arg("--microphone");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -367,7 +395,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || !args.allow_hosts.is_empty()
         || args.wayland
         || args.gpu
-        || args.clipboard.is_some();
+        || args.clipboard.is_some()
+        || args.audio
+        || args.microphone
+        || args.open_uri
+        || args.notifications
+        || args.file_chooser;
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -397,6 +430,21 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if let Some(cb) = args.clipboard {
         profile.clipboard = cb.into();
     }
+    if args.audio {
+        profile.audio = true;
+    }
+    if args.microphone {
+        profile.microphone = true;
+    }
+    if args.open_uri {
+        profile.open_uri = true;
+    }
+    if args.notifications {
+        profile.notifications = true;
+    }
+    if args.file_chooser {
+        profile.file_chooser = true;
+    }
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
@@ -415,7 +463,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--clipboard apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser apply only on initial VM boot",
                 profile.name
             );
         }
@@ -454,6 +502,21 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     } else {
         (None, None)
     };
+    if profile.audio {
+        audio_bridge::resolve_host_pulse_socket()?;
+    }
+    let audio_socket = profile
+        .audio
+        .then(|| profile_audio_path(&runtime_dir, &profile.name))
+        .transpose()?;
+    let portal_enabled = profile.open_uri || profile.notifications || profile.file_chooser;
+    let portal_socket = portal_enabled
+        .then(|| profile_portal_path(&runtime_dir, &profile.name))
+        .transpose()?;
+    let grants_dir = profile
+        .file_chooser
+        .then(|| profile_grants_dir(&runtime_dir, &profile.name))
+        .transpose()?;
 
     let spec = build_launch_spec(
         &profile,
@@ -469,6 +532,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         proxy_socket,
         wayland_socket,
         wl_proxy_bin,
+        audio_socket,
+        portal_socket,
+        grants_dir,
     )?;
 
     spawn_detached_supervisor(
@@ -477,6 +543,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         &spec,
         &sock_path,
         &profile.allow_hosts,
+        profile.microphone,
     )?;
     run_exec_over_socket(&sock_path, exec_params)
 }
@@ -570,9 +637,14 @@ fn main() -> ExitCode {
         Commands::Exec(args) => exec_command(args),
         Commands::Ps => ps_command().map(|()| 0),
         Commands::Stop(args) => stop_command(args).map(|()| 0),
-        Commands::Supervisor(args) => {
-            run_supervisor(&args.profile, &args.vmm, args.spec_fd, args.allow_hosts).map(|()| 0)
-        }
+        Commands::Supervisor(args) => run_supervisor(
+            &args.profile,
+            &args.vmm,
+            args.spec_fd,
+            args.allow_hosts,
+            args.microphone,
+        )
+        .map(|()| 0),
     };
 
     match result {
@@ -612,6 +684,11 @@ mod tests {
             "--gpu",
             "--clipboard",
             "bidirectional",
+            "--audio",
+            "--microphone",
+            "--open-uri",
+            "--notifications",
+            "--file-chooser",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
             "--",
@@ -633,6 +710,11 @@ mod tests {
         assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
         assert!(args.wayland);
         assert!(args.gpu);
+        assert!(args.audio);
+        assert!(args.microphone);
+        assert!(args.open_uri);
+        assert!(args.notifications);
+        assert!(args.file_chooser);
         assert!(matches!(
             args.clipboard,
             Some(CliClipboardPolicy::Bidirectional)
@@ -709,5 +791,23 @@ mod tests {
             sup_args.allow_hosts,
             vec!["api.anthropic.com", "*.github.com"]
         );
+        assert!(!sup_args.microphone);
+
+        let sup_mic_cli = Cli::try_parse_from([
+            "microbox",
+            "__supervisor",
+            "--profile",
+            "devbox",
+            "--vmm",
+            "/usr/bin/microbox-vmm",
+            "--spec-fd",
+            "5",
+            "--microphone",
+        ])
+        .expect("parse __supervisor --microphone");
+        let Commands::Supervisor(sup_mic_args) = sup_mic_cli.command else {
+            panic!("expected Commands::Supervisor");
+        };
+        assert!(sup_mic_args.microphone);
     }
 }

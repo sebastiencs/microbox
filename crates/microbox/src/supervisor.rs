@@ -5,9 +5,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
-    GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID,
-    SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    GUEST_GRANTS_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
+    GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
+    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
+    VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -249,6 +250,9 @@ pub fn build_launch_spec(
     vsock_proxy_socket: Option<PathBuf>,
     wayland_socket: Option<PathBuf>,
     wl_proxy_binary_path: Option<PathBuf>,
+    audio_socket: Option<PathBuf>,
+    portal_socket: Option<PathBuf>,
+    grants_dir: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -353,6 +357,40 @@ pub fn build_launch_spec(
         });
     }
 
+    if profile.audio != audio_socket.is_some() {
+        return Err(SupervisorError::Protocol(
+            "audio_socket must be provided if and only if audio is enabled".to_string(),
+        ));
+    }
+    let portal_enabled = profile.open_uri || profile.notifications || profile.file_chooser;
+    if portal_enabled != portal_socket.is_some() {
+        return Err(SupervisorError::Protocol(
+            "portal_socket must be provided if and only if a portal bridge is enabled".to_string(),
+        ));
+    }
+    if profile.file_chooser != grants_dir.is_some() {
+        return Err(SupervisorError::Protocol(
+            "grants_dir must be provided if and only if file_chooser is enabled".to_string(),
+        ));
+    }
+    if let Some(ref grants_path) = grants_dir
+        && profile.file_chooser
+    {
+        fs_shares.push(VmmFsShare {
+            tag: "grants".to_string(),
+            host_path: grants_path.clone(),
+            read_only: false,
+            fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+            zero_cache: true,
+        });
+        guest_mounts.push(GuestMount {
+            tag: "grants".to_string(),
+            target: PathBuf::from(GUEST_GRANTS_DIR),
+            read_only: false,
+            nosuid: true,
+        });
+    }
+
     let (network, net, vsock_proxy_socket) = match profile.network {
         NetworkMode::None => (GuestNetworkConfig::None, None, None),
         NetworkMode::Internet => {
@@ -427,10 +465,10 @@ pub fn build_launch_spec(
         wayland: profile.wayland,
         gpu: profile.gpu,
         clipboard: profile.clipboard,
-        audio: false,
-        open_uri: false,
-        notifications: false,
-        file_chooser: false,
+        audio: profile.audio,
+        open_uri: profile.open_uri,
+        notifications: profile.notifications,
+        file_chooser: profile.file_chooser,
     };
 
     Ok(VmmLaunchSpec {
@@ -447,9 +485,9 @@ pub fn build_launch_spec(
         wayland_socket,
         wl_proxy_binary_path,
         gpu_drm: profile.gpu,
-        vsock_audio_socket: None,
-        vsock_portal_socket: None,
-        grants_dir: None,
+        vsock_audio_socket: audio_socket,
+        vsock_portal_socket: portal_socket,
+        grants_dir,
     })
 }
 
@@ -670,6 +708,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -802,6 +843,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -867,6 +911,9 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -909,6 +956,9 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -970,6 +1020,9 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -985,6 +1038,9 @@ mod tests {
             Some(tmp.path().join("a.vsock")),
             None,
             Some(tmp.path().join("a.passt")),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -1028,6 +1084,9 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1044,6 +1103,9 @@ mod tests {
             None,
             None,
             Some(tmp.path().join("b.proxy")),
+            None,
+            None,
+            None,
             None,
             None,
         )
@@ -1091,6 +1153,9 @@ mod tests {
                 None,
                 None,
                 Some(wl_proxy.clone()),
+                None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1110,6 +1175,9 @@ mod tests {
                 None,
                 Some(wl_sock.clone()),
                 None,
+                None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1128,6 +1196,9 @@ mod tests {
             None,
             Some(wl_sock.clone()),
             Some(wl_proxy.clone()),
+            None,
+            None,
+            None,
         )
         .expect("wayland enabled spec");
         assert!(enabled_spec.guest_config.wayland);
@@ -1156,6 +1227,9 @@ mod tests {
             None,
             Some(wl_sock.clone()),
             Some(wl_proxy.clone()),
+            None,
+            None,
+            None,
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
@@ -1182,6 +1256,9 @@ mod tests {
             None,
             Some(wl_sock),
             Some(wl_proxy),
+            None,
+            None,
+            None,
         )
         .expect("wayland disabled spec");
         assert!(!disabled_spec.guest_config.wayland);
@@ -1193,5 +1270,208 @@ mod tests {
             disabled_spec.guest_config.clipboard,
             ClipboardPolicy::Disabled
         );
+    }
+
+    #[test]
+    fn build_launch_spec_wires_desktop_bridges_and_zero_cache_grants() {
+        let tmp = TempDir::new("desktop-bridges");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let audio_sock = tmp.path().join("desk.audio");
+        let portal_sock = tmp.path().join("desk.portal");
+        // Intentionally do NOT create `grants_dir` upfront: `build_launch_spec` must not require
+        // it to exist on disk yet because `session_daemon` creates/cleans it under `flock`.
+        let grants_dir = tmp.path().join("desk.grants");
+
+        let mut profile = Profile::with_defaults("desk");
+        profile.command = vec!["/usr/bin/true".to_string()];
+        profile.network = NetworkMode::None;
+        profile.audio = true;
+        profile.microphone = true;
+        profile.open_uri = true;
+        profile.notifications = true;
+        profile.file_chooser = true;
+
+        // Symmetry failures when required paths are missing.
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(portal_sock.clone()),
+                Some(grants_dir.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(audio_sock.clone()),
+                None,
+                Some(grants_dir.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(audio_sock.clone()),
+                Some(portal_sock.clone()),
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        // Symmetry failures when paths are supplied while features are disabled.
+        let mut disabled_profile = Profile::with_defaults("desk-off");
+        disabled_profile.network = NetworkMode::None;
+        assert!(matches!(
+            build_launch_spec(
+                &disabled_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(audio_sock.clone()),
+                None,
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &disabled_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(portal_sock.clone()),
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+        assert!(matches!(
+            build_launch_spec(
+                &disabled_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("desk.vsock")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(grants_dir.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        let spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("desk.vsock")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(audio_sock.clone()),
+            Some(portal_sock.clone()),
+            Some(grants_dir.clone()),
+        )
+        .expect("desktop bridges spec");
+
+        assert!(!grants_dir.exists());
+        assert!(spec.guest_config.audio);
+        assert!(spec.guest_config.open_uri);
+        assert!(spec.guest_config.notifications);
+        assert!(spec.guest_config.file_chooser);
+        assert_eq!(spec.vsock_audio_socket, Some(audio_sock));
+        assert_eq!(spec.vsock_portal_socket, Some(portal_sock));
+        assert_eq!(spec.grants_dir, Some(grants_dir.clone()));
+
+        let grants_share = spec
+            .fs_shares
+            .iter()
+            .find(|s| s.tag == "grants")
+            .expect("grants fs_share");
+        assert_eq!(grants_share.host_path, grants_dir);
+        assert!(!grants_share.read_only);
+        assert_eq!(grants_share.fixed_owner, Some((SANDBOX_UID, SANDBOX_GID)));
+        assert!(grants_share.zero_cache);
+
+        let grants_mount = spec
+            .guest_config
+            .mounts
+            .iter()
+            .find(|m| m.tag == "grants")
+            .expect("grants guest mount");
+        assert_eq!(grants_mount.target, PathBuf::from(GUEST_GRANTS_DIR));
+        assert!(!grants_mount.read_only);
+        assert!(grants_mount.nosuid);
     }
 }

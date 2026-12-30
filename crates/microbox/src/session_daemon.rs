@@ -18,8 +18,9 @@ use microbox_core::{
     write_json_frame,
 };
 
+use crate::portal_bridge::PortalBridgeConfig;
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
-use crate::{net_pasta, net_proxy, wayland_ctx};
+use crate::{audio_bridge, net_pasta, net_proxy, portal_bridge, wayland_ctx};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -452,6 +453,7 @@ pub fn run_supervisor(
     vmm_bin: &Path,
     spec_fd: RawFd,
     allow_hosts: Vec<String>,
+    allow_microphone: bool,
 ) -> Result<(), SupervisorError> {
     validate_profile_name(profile)?;
     let mut spec = read_spec_from_fd(spec_fd)?;
@@ -532,6 +534,59 @@ pub fn run_supervisor(
         Some(guard)
     } else {
         None
+    };
+    let _audio_guard = match spec.vsock_audio_socket {
+        Some(ref audio_sock) => {
+            let host_pulse = audio_bridge::resolve_host_pulse_socket()?;
+            Some(audio_bridge::start_audio_bridge(
+                audio_sock,
+                &host_pulse,
+                allow_microphone,
+            )?)
+        }
+        None => None,
+    };
+    let _portal_guard = match spec.vsock_portal_socket {
+        Some(ref portal_sock) => {
+            if let Some(ref grants_dir) = spec.grants_dir {
+                match fs::remove_dir_all(grants_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(io_err(
+                            format!("remove stale grants directory `{}`", grants_dir.display()),
+                            err,
+                        ));
+                    }
+                }
+                fs::create_dir_all(grants_dir).map_err(|e| {
+                    io_err(
+                        format!("create grants directory `{}`", grants_dir.display()),
+                        e,
+                    )
+                })?;
+                fs::set_permissions(grants_dir, Permissions::from_mode(0o700)).map_err(|e| {
+                    io_err(
+                        format!(
+                            "set permissions on grants directory `{}`",
+                            grants_dir.display()
+                        ),
+                        e,
+                    )
+                })?;
+            }
+            Some(portal_bridge::start_portal_bridge(
+                portal_sock,
+                PortalBridgeConfig {
+                    profile: profile.to_string(),
+                    open_uri: spec.guest_config.open_uri,
+                    notifications: spec.guest_config.notifications,
+                    file_chooser: spec.guest_config.file_chooser,
+                    grants_dir: spec.grants_dir.clone(),
+                },
+            )?)
+        }
+        None => None,
     };
 
     let memfd = create_spec_memfd(&spec)?;
