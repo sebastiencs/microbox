@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use microbox_xwm::wl_proxy::{WlProxyEvent, WlProxyState};
-use microbox_xwm::x11_wm::X11Wm;
+use microbox_xwm::x11_wm::{ClipboardIoAction, MAX_CLIPBOARD_BYTES, PendingX11Paste, X11Wm};
 use tema_runner::io_uring::model::{IoUringAction, IoUringState};
 use tema_runner::io_uring::ring::{
     PollCompleted, ReadWriteCompleted, RecvmsgCompleted, SendmsgCompleted,
@@ -190,6 +190,18 @@ impl DirectionTx {
     }
 }
 
+struct ClipReadTransfer {
+    read_fd: OwnedFd,
+    buf: Vec<u8>,
+    paste: PendingX11Paste,
+}
+
+struct ClipWriteTransfer {
+    write_fd: OwnedFd,
+    data: Vec<u8>,
+    offset: usize,
+}
+
 struct XwmState {
     _upstream_stream: UnixStream,
     _downstream_stream: UnixStream,
@@ -200,6 +212,9 @@ struct XwmState {
     upstream_tx: DirectionTx,
     downstream_tx: DirectionTx,
     pending_surface_serials: Vec<(u32, u64)>,
+    next_clip_id: u64,
+    clip_reads: HashMap<u64, ClipReadTransfer>,
+    clip_writes: HashMap<u64, ClipWriteTransfer>,
 }
 
 impl RunnerState for XwmState {
@@ -216,6 +231,14 @@ enum XwmAction {
     },
     DisplayReady(io::Result<ReadWriteCompleted>),
     X11Poll(io::Result<PollCompleted>),
+    ClipRead {
+        id: u64,
+        res: io::Result<ReadWriteCompleted>,
+    },
+    ClipWritePoll {
+        id: u64,
+        res: io::Result<PollCompleted>,
+    },
 }
 
 impl ModelAction for XwmAction {}
@@ -284,10 +307,145 @@ impl XwmModel {
                         x11_wm.on_popup_done(wl_surface_id);
                     }
                 }
-                WlProxyEvent::SelectionOffer { .. }
-                | WlProxyEvent::SelectionCleared
-                | WlProxyEvent::DataSourceSend { .. }
-                | WlProxyEvent::DataSourceCancelled => {}
+                WlProxyEvent::SelectionOffer { mime_types } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_wayland_selection_offer(mime_types);
+                    }
+                }
+                WlProxyEvent::SelectionCleared => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_wayland_selection_cleared();
+                    }
+                }
+                WlProxyEvent::DataSourceSend { mime_type, fd } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_wayland_data_source_send(&mime_type, fd);
+                    }
+                }
+                WlProxyEvent::DataSourceCancelled => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_wayland_data_source_cancelled();
+                    }
+                }
+            }
+        }
+        Self::drain_clipboard_actions(state, dispatcher);
+    }
+
+    fn drain_clipboard_actions(state: &mut XwmState, dispatcher: &mut Dispatcher<XwmState>) {
+        let actions = match state.x11_wm.as_mut() {
+            Some(x11_wm) => x11_wm.take_clipboard_actions(),
+            None => return,
+        };
+        for action in actions {
+            match action {
+                ClipboardIoAction::ReceiveFromWayland { mime_type, paste } => {
+                    let Some(bytes) = state.wl_proxy.receive_selection(&mime_type) else {
+                        if let Some(ref mut x11_wm) = state.x11_wm {
+                            x11_wm.complete_x11_paste(paste, None);
+                        }
+                        continue;
+                    };
+                    let Ok((read_fd, write_fd)) = create_cloexec_pipe() else {
+                        if let Some(ref mut x11_wm) = state.x11_wm {
+                            x11_wm.complete_x11_paste(paste, None);
+                        }
+                        continue;
+                    };
+                    state.upstream_tx.enqueue(
+                        Direction::Upstream,
+                        bytes,
+                        vec![Rc::new(write_fd)],
+                        dispatcher,
+                    );
+                    let id = state.next_clip_id;
+                    state.next_clip_id += 1;
+                    let raw_read_fd = read_fd.as_raw_fd();
+                    state.clip_reads.insert(
+                        id,
+                        ClipReadTransfer {
+                            read_fd,
+                            buf: Vec::new(),
+                            paste,
+                        },
+                    );
+                    dispatcher.dispatch(IoUringAction::ReadSome {
+                        id: None,
+                        fd: raw_read_fd,
+                        offset: 0,
+                        length: 65536,
+                        dispatch_to: Redispatcher::to::<XwmModel>(move |res| {
+                            XwmAction::ClipRead { id, res }
+                        }),
+                    });
+                }
+                ClipboardIoAction::WriteToWayland { fd, data } => {
+                    if data.is_empty() || !set_nonblocking(fd.as_raw_fd()) {
+                        drop(fd);
+                        continue;
+                    }
+                    let id = state.next_clip_id;
+                    state.next_clip_id += 1;
+                    state.clip_writes.insert(
+                        id,
+                        ClipWriteTransfer {
+                            write_fd: fd,
+                            data,
+                            offset: 0,
+                        },
+                    );
+                    Self::drive_clip_write(state, id, dispatcher);
+                }
+            }
+        }
+    }
+
+    fn drive_clip_write(state: &mut XwmState, id: u64, dispatcher: &mut Dispatcher<XwmState>) {
+        let Some(transfer) = state.clip_writes.get_mut(&id) else {
+            return;
+        };
+        let raw_fd = transfer.write_fd.as_raw_fd();
+        loop {
+            if transfer.offset >= transfer.data.len() {
+                state.clip_writes.remove(&id);
+                return;
+            }
+            let remaining = &transfer.data[transfer.offset..];
+            let rc = unsafe {
+                libc::write(
+                    raw_fd,
+                    remaining.as_ptr().cast::<libc::c_void>(),
+                    remaining.len(),
+                )
+            };
+            if rc > 0 {
+                transfer.offset += rc as usize;
+                if transfer.offset >= transfer.data.len() {
+                    state.clip_writes.remove(&id);
+                    return;
+                }
+            } else if rc == 0 {
+                state.clip_writes.remove(&id);
+                return;
+            } else {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => {
+                        dispatcher.dispatch(IoUringAction::PollOut {
+                            id: None,
+                            fd: raw_fd,
+                            dispatch_to: Redispatcher::to::<XwmModel>(move |res| {
+                                XwmAction::ClipWritePoll { id, res }
+                            }),
+                        });
+                        return;
+                    }
+                    _ => {
+                        state.clip_writes.remove(&id);
+                        return;
+                    }
+                }
             }
         }
     }
@@ -326,8 +484,13 @@ impl XwmModel {
             );
         }
 
+        if let Some(mimes) = state.wl_proxy.current_selection_mimes() {
+            x11_wm.on_wayland_selection_offer(mimes);
+        }
+
         let x11_fd = x11_wm.conn().stream().as_raw_fd();
         state.x11_wm = Some(x11_wm);
+        Self::drain_clipboard_actions(state, dispatcher);
 
         // IoUringAction::Poll uses IORING_POLL_ADD_MULTI (multishot) and stays armed
         // across completions, so submit it exactly once.
@@ -488,6 +651,7 @@ impl Model for XwmModel {
                                     dispatcher,
                                 );
                             }
+                            Self::drain_clipboard_actions(state, dispatcher);
                         }
                         Err(err) => {
                             eprintln!("microbox-xwm: X11 event error: {err}");
@@ -496,6 +660,64 @@ impl Model for XwmModel {
                     }
                 }
             }
+            XwmAction::ClipRead { id, res } => match res {
+                Ok(completed) if !completed.buffer.is_empty() => {
+                    let mut exceeded = false;
+                    let mut next_fd = None;
+                    if let Some(transfer) = state.clip_reads.get_mut(&id) {
+                        transfer.buf.extend_from_slice(&completed.buffer);
+                        if transfer.buf.len() > MAX_CLIPBOARD_BYTES {
+                            exceeded = true;
+                        } else {
+                            next_fd = Some(transfer.read_fd.as_raw_fd());
+                        }
+                    }
+                    if exceeded {
+                        if let Some(transfer) = state.clip_reads.remove(&id)
+                            && let Some(ref mut x11_wm) = state.x11_wm
+                        {
+                            x11_wm.complete_x11_paste(transfer.paste, None);
+                        }
+                    } else if let Some(fd) = next_fd {
+                        dispatcher.dispatch(IoUringAction::ReadSome {
+                            id: None,
+                            fd,
+                            offset: 0,
+                            length: 65536,
+                            dispatch_to: Redispatcher::to::<XwmModel>(move |res| {
+                                XwmAction::ClipRead { id, res }
+                            }),
+                        });
+                    }
+                }
+                Ok(_) => {
+                    if let Some(transfer) = state.clip_reads.remove(&id)
+                        && let Some(ref mut x11_wm) = state.x11_wm
+                    {
+                        x11_wm.complete_x11_paste(transfer.paste, Some(&transfer.buf));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    if let Some(transfer) = state.clip_reads.remove(&id)
+                        && let Some(ref mut x11_wm) = state.x11_wm
+                    {
+                        x11_wm.complete_x11_paste(transfer.paste, Some(&transfer.buf));
+                    }
+                }
+                Err(_) => {
+                    if let Some(transfer) = state.clip_reads.remove(&id)
+                        && let Some(ref mut x11_wm) = state.x11_wm
+                    {
+                        x11_wm.complete_x11_paste(transfer.paste, None);
+                    }
+                }
+            },
+            XwmAction::ClipWritePoll { id, res } => match res {
+                Ok(_) => Self::drive_clip_write(state, id, dispatcher),
+                Err(_) => {
+                    state.clip_writes.remove(&id);
+                }
+            },
         }
         Ok(())
     }
@@ -527,6 +749,14 @@ fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     Ok((read_end, write_end))
+}
+
+fn set_nonblocking(fd: RawFd) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0 }
 }
 
 fn spawn_xwayland(
@@ -723,6 +953,9 @@ fn run() -> Result<(), String> {
         upstream_tx: DirectionTx::new(upstream_fd),
         downstream_tx: DirectionTx::new(downstream_fd),
         pending_surface_serials: Vec::new(),
+        next_clip_id: 1,
+        clip_reads: HashMap::new(),
+        clip_writes: HashMap::new(),
     };
 
     let mut runner = Runner::with_state(state);

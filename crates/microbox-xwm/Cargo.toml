@@ -8,7 +8,7 @@ edition = "2024"
 [dependencies]
 libc = "0.2.192"
 tema-runner = { path = "../../../tema/crates/tema-runner" }
-x11rb = { version = "0.14.0", default-features = false, features = ["composite"] }
+x11rb = { version = "0.14.0", default-features = false, features = ["composite", "xfixes"] }
 
 [profile.release]
 lto = true
