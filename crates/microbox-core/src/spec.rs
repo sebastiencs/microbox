@@ -173,6 +173,8 @@ pub struct VmmLaunchSpec {
     pub grants_dir: Option<PathBuf>,
     #[serde(default)]
     pub portal_binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub xwm_binary_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -265,6 +267,7 @@ mod tests {
             vsock_portal_socket: None,
             grants_dir: None,
             portal_binary_path: None,
+            xwm_binary_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -283,6 +286,8 @@ mod tests {
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
         wayland_vmm_spec.portal_binary_path =
             Some(PathBuf::from("/usr/libexec/microbox-portal"));
+        wayland_vmm_spec.xwm_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-xwm"));
         let wayland_vmm_json =
             serde_json::to_string(&wayland_vmm_spec).expect("serialize wayland VmmLaunchSpec");
         let wayland_vmm_decoded: VmmLaunchSpec =
@@ -462,6 +467,7 @@ mod tests {
             vsock_portal_socket: None,
             grants_dir: None,
             portal_binary_path: None,
+            xwm_binary_path: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -517,6 +523,7 @@ mod tests {
             vsock_portal_socket: None,
             grants_dir: None,
             portal_binary_path: None,
+            xwm_binary_path: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

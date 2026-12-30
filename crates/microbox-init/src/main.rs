@@ -759,6 +759,7 @@ fn spawn_guest_wayland_proxy(
 
 fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
     const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
+    const XWM_BIN: &str = "/run/microbox-xwm";
     const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
     const X11_UNIX_SOCKET: &str = "/tmp/.X11-unix/X0";
 
@@ -788,6 +789,7 @@ fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
         }
     }
 
+    let upstream_socket = format!("{GUEST_XDG_RUNTIME_DIR}/{GUEST_WAYLAND_DISPLAY}");
     let uid = cfg.uid;
     let gid = cfg.gid;
     std::thread::Builder::new()
@@ -798,8 +800,8 @@ fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
             match poll_res {
                 Ok(true) => {
                     let spawn_res = spawn_guest_daemon_with_listen_fds(
-                        Path::new(XWAYLAND_BIN),
-                        &[":0", "-rootless", "-noreset", "-nolisten", "tcp"],
+                        Path::new(XWM_BIN),
+                        &["--upstream", &upstream_socket, "--display", "0"],
                         &env_vars,
                         &[unix_fd.as_raw_fd(), abstract_fd.as_raw_fd()],
                         uid,
@@ -812,7 +814,7 @@ fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
                             let _ = reap_pid(pid);
                         }
                         Err(err) => {
-                            eprintln!("microbox-init: failed to spawn Xwayland: {err}");
+                            eprintln!("microbox-init: failed to spawn microbox-xwm: {err}");
                         }
                     }
                 }
@@ -937,6 +939,12 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         None
     };
 
+    let xwm_bytes = if cfg.xwayland {
+        Some(fs::read("/microbox-xwm").map_err(|e| format!("read /microbox-xwm: {e}"))?)
+    } else {
+        None
+    };
+
     let init_bytes = if cfg.open_uri {
         Some(fs::read("/microbox-init").map_err(|e| format!("read /microbox-init: {e}"))?)
     } else {
@@ -958,6 +966,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     }
     if let Some(ref bytes) = portal_bytes {
         fs_setup::stage_portal_binary(bytes).map_err(|e| format!("stage_portal_binary: {e}"))?;
+    }
+    if let Some(ref bytes) = xwm_bytes {
+        fs_setup::stage_xwm_binary(bytes).map_err(|e| format!("stage_xwm_binary: {e}"))?;
     }
     if let Some(ref shim_bytes) = init_bytes {
         fs_setup::stage_xdg_open_shim(shim_bytes)

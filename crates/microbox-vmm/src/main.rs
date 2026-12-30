@@ -110,6 +110,13 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         return Err("guest_config.xwayland requires guest_config.wayland to be enabled".to_string());
     }
 
+    if spec.guest_config.xwayland != spec.xwm_binary_path.is_some() {
+        return Err(
+            "xwm_binary_path must be set if and only if guest_config.xwayland is enabled"
+                .to_string(),
+        );
+    }
+
     if spec.gpu_drm != spec.guest_config.gpu {
         return Err(format!(
             "gpu_drm ({}) must match guest_config.gpu ({})",
@@ -234,6 +241,11 @@ fn run(args: Args) -> Result<(), VmmError> {
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
+    let xwm_bytes = spec
+        .xwm_binary_path
+        .as_deref()
+        .map(std::fs::read)
+        .transpose()?;
     let config_bytes = serde_json::to_vec(&spec.guest_config)?;
 
     let stdin = std::io::stdin();
@@ -265,6 +277,9 @@ fn run(args: Args) -> Result<(), VmmError> {
     }
     if let Some(ref bytes) = portal_bytes {
         overlay.add_file(b"microbox-portal", bytes, 0o755, true)?;
+    }
+    if let Some(ref bytes) = xwm_bytes {
+        overlay.add_file(b"microbox-xwm", bytes, 0o755, true)?;
     }
     overlay.set_exit_code_ioctl(true);
 
@@ -455,6 +470,7 @@ mod tests {
             vsock_portal_socket: None,
             grants_dir: None,
             portal_binary_path: None,
+            xwm_binary_path: None,
         }
     }
 
@@ -619,10 +635,21 @@ mod tests {
 
         let mut xwayland_without_wayland = sample_spec();
         xwayland_without_wayland.guest_config.xwayland = true;
+        xwayland_without_wayland.xwm_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-xwm"));
         assert!(validate_vmm_launch_spec(&xwayland_without_wayland).is_err());
+
+        let mut xwayland_missing_xwm = enabled_valid.clone();
+        xwayland_missing_xwm.guest_config.xwayland = true;
+        assert!(validate_vmm_launch_spec(&xwayland_missing_xwm).is_err());
+
+        let mut xwayland_extra_xwm = enabled_valid.clone();
+        xwayland_extra_xwm.xwm_binary_path = Some(PathBuf::from("/usr/libexec/microbox-xwm"));
+        assert!(validate_vmm_launch_spec(&xwayland_extra_xwm).is_err());
 
         let mut xwayland_with_wayland = enabled_valid;
         xwayland_with_wayland.guest_config.xwayland = true;
+        xwayland_with_wayland.xwm_binary_path = Some(PathBuf::from("/usr/libexec/microbox-xwm"));
         assert!(validate_vmm_launch_spec(&xwayland_with_wayland).is_ok());
     }
 

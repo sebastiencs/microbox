@@ -221,6 +221,10 @@ struct RunArgs {
     #[arg(long = "portal", value_name = "PATH")]
     portal: Option<PathBuf>,
 
+    /// Path to the static microbox-xwm binary.
+    #[arg(long = "xwm", value_name = "PATH")]
+    xwm: Option<PathBuf>,
+
     /// Path to the static microbox-init binary.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
@@ -812,6 +816,10 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         .file_chooser
         .then(|| profile_grants_dir(&runtime_dir, &profile.name))
         .transpose()?;
+    let xwm_bin = profile
+        .xwayland
+        .then(|| resolve_binary("microbox-xwm", args.xwm, "MICROBOX_XWM"))
+        .transpose()?;
 
     let spec = build_launch_spec(
         &profile,
@@ -832,6 +840,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         grants_dir,
         host_theme,
         portal_bin,
+        xwm_bin,
         &host_user_share,
         resolved_flatpak.as_ref(),
     )?;
@@ -1022,6 +1031,8 @@ mod tests {
             "/usr/libexec/microbox-wl-proxy",
             "--portal",
             "/usr/libexec/microbox-portal",
+            "--xwm",
+            "/usr/libexec/microbox-xwm",
             "--",
             "/usr/bin/sh",
             "-c",
@@ -1067,6 +1078,10 @@ mod tests {
         assert_eq!(
             args.portal,
             Some(PathBuf::from("/usr/libexec/microbox-portal"))
+        );
+        assert_eq!(
+            args.xwm,
+            Some(PathBuf::from("/usr/libexec/microbox-xwm"))
         );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
         assert!(!args.desktop);
