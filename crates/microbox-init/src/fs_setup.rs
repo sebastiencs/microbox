@@ -103,6 +103,10 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
             "MESA_LOADER_DRIVER_OVERRIDE".to_string(),
             "zink".to_string(),
         );
+        const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
+        if Path::new(VENUS_VK_ICD).is_file() {
+            env.insert("VK_DRIVER_FILES".to_string(), VENUS_VK_ICD.to_string());
+        }
     }
 
     for (key, value) in &cfg.env {

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 
 [features]
+default = ["gpu-virgl"]
 gpu-drm = ["krun/gpu-virglrenderer"]
 gpu-virgl = ["gpu-drm"]
 

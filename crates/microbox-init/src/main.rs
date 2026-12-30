@@ -432,7 +432,19 @@ fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<()> {
     )
 }
 
+fn raise_nofile_limit() {
+    let limit = libc::rlimit {
+        rlim_cur: 65_536,
+        rlim_max: 524_288,
+    };
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    }
+}
+
 fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> {
+    raise_nofile_limit();
+
     let config_bytes = fs::read("/microbox-config.json")
         .map_err(|e| format!("read /microbox-config.json: {e}"))?;
     let cfg: GuestLaunchConfig = serde_json::from_slice(&config_bytes)
