@@ -1,4 +1,5 @@
 mod fs_setup;
+mod net;
 mod session;
 
 use std::ffi::CString;
@@ -256,6 +257,8 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     setup_newroot(&cfg, ld_so_cache.as_deref()).map_err(|e| format!("setup_newroot: {e}"))?;
     mount_virtual_filesystems().map_err(|e| format!("mount_virtual_filesystems: {e}"))?;
     pivot_to_newroot().map_err(|e| format!("pivot_to_newroot: {e}"))?;
+    net::configure_guest_network(&cfg.network)
+        .map_err(|e| format!("configure_guest_network: {e}"))?;
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
     *stdio_wired = true;

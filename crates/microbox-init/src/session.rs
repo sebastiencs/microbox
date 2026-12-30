@@ -838,7 +838,7 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microbox_core::{RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID};
+    use microbox_core::{GuestNetworkConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID};
     use std::path::PathBuf;
 
     #[test]
@@ -873,6 +873,7 @@ mod tests {
             timezone_link: None,
             has_ld_so_cache: false,
             session_mode: true,
+            network: GuestNetworkConfig::None,
         };
 
         let mut param_env = BTreeMap::new();
