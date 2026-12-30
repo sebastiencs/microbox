@@ -107,6 +107,17 @@ pub const WL_KEYBOARD_EVT_ENTER: u16 = 1;
 pub const WL_KEYBOARD_EVT_LEAVE: u16 = 2;
 pub const WL_KEYBOARD_EVT_KEY: u16 = 3;
 pub const WL_TOUCH_EVT_DOWN: u16 = 0;
+pub const WL_TOUCH_EVT_UP: u16 = 1;
+pub const WL_TOUCH_EVT_MOTION: u16 = 2;
+pub const WL_TOUCH_EVT_CANCEL: u16 = 4;
+
+pub const WP_VIEWPORTER_REQ_GET_VIEWPORT: u16 = 1;
+pub const WP_VIEWPORT_REQ_DESTROY: u16 = 0;
+pub const WP_VIEWPORT_REQ_SET_DESTINATION: u16 = 2;
+
+pub const WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE: u16 = 1;
+pub const WP_FRACTIONAL_SCALE_V1_REQ_DESTROY: u16 = 0;
+pub const WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE: u16 = 0;
 
 pub const ZWP_LINUX_DMABUF_V1_REQ_GET_DEFAULT_FEEDBACK: u16 = 2;
 pub const ZWP_LINUX_DMABUF_V1_REQ_GET_SURFACE_FEEDBACK: u16 = 3;
@@ -225,6 +236,11 @@ pub enum WlProxyEvent {
     PopupDone { wl_surface_id: u32 },
     PointerEnter { wl_surface_id: u32 },
     TouchDown { wl_surface_id: u32 },
+    ScaleChanged {
+        wl_surface_id: u32,
+        scale_120: u32,
+        global_changed: bool,
+    },
     SelectionOffer {
         kind: SelectionKind,
         mime_types: Vec<String>,
@@ -323,6 +339,16 @@ pub struct WlProxyState {
     last_input_serial: Option<u32>,
     last_pointer_button_serial: Option<u32>,
     seat_id: Option<u32>,
+    viewporter_id: Option<u32>,
+    fractional_scale_manager_id: Option<u32>,
+    viewport_by_surface: HashMap<u32, u32>,
+    viewport_dst_by_surface: HashMap<u32, (i32, i32)>,
+    fractional_scale_by_surface: HashMap<u32, u32>,
+    fractional_scale_to_surface: HashMap<u32, u32>,
+    surface_scale_120: HashMap<u32, u32>,
+    global_scale_120: u32,
+    pointer_focus_surface: Option<u32>,
+    touch_focus_surfaces: HashMap<i32, u32>,
     clipboard_sel: WlSelectionSlot,
     primary_sel: WlSelectionSlot,
 }
@@ -368,9 +394,26 @@ impl WlProxyState {
             last_input_serial: None,
             last_pointer_button_serial: None,
             seat_id: None,
+            viewporter_id: None,
+            fractional_scale_manager_id: None,
+            viewport_by_surface: HashMap::new(),
+            viewport_dst_by_surface: HashMap::new(),
+            fractional_scale_by_surface: HashMap::new(),
+            fractional_scale_to_surface: HashMap::new(),
+            surface_scale_120: HashMap::new(),
+            global_scale_120: 120,
+            pointer_focus_surface: None,
+            touch_focus_surfaces: HashMap::new(),
             clipboard_sel: WlSelectionSlot::default(),
             primary_sel: WlSelectionSlot::default(),
         }
+    }
+
+    fn scale_for_surface(&self, wl_surface_id: u32) -> u32 {
+        self.surface_scale_120
+            .get(&wl_surface_id)
+            .copied()
+            .unwrap_or(self.global_scale_120)
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -660,7 +703,13 @@ impl WlProxyState {
                 let (interface, next_off) = read_string(&msg.payload, 4)?;
                 let version = read_u32(&msg.payload, next_off)?;
 
-                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                let hide_from_downstream = matches!(
+                    interface,
+                    "wp_viewporter" | "wp_fractional_scale_manager_v1"
+                );
+                if !hide_from_downstream {
+                    encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                }
 
                 if self.injected_registries.insert(msg.obj_id) {
                     let mut payload = Vec::new();
@@ -704,6 +753,26 @@ impl WlProxyState {
                         version.min(1),
                     );
                     self.activation_id = Some(id);
+                } else if interface == "wp_viewporter" && self.viewporter_id.is_none() {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "wp_viewporter",
+                        version.min(1),
+                    );
+                    self.viewporter_id = Some(id);
+                } else if interface == "wp_fractional_scale_manager_v1"
+                    && self.fractional_scale_manager_id.is_none()
+                {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "wp_fractional_scale_manager_v1",
+                        version.min(1),
+                    );
+                    self.fractional_scale_manager_id = Some(id);
                 } else if interface == "wl_seat" && self.seat_id.is_none() {
                     let id = self.bind_global(
                         &mut synthetic_to_upstream,
@@ -768,18 +837,35 @@ impl WlProxyState {
                 match msg.opcode {
                     WL_POINTER_EVT_ENTER => {
                         let surface_id = read_u32(&msg.payload, 4)?;
+                        self.pointer_focus_surface = if surface_id != 0 {
+                            Some(surface_id)
+                        } else {
+                            None
+                        };
                         if surface_id != 0 {
                             events.push(WlProxyEvent::PointerEnter {
                                 wl_surface_id: surface_id,
                             });
                         }
+                        let scale = if surface_id != 0 {
+                            self.scale_for_surface(surface_id)
+                        } else {
+                            120
+                        };
+                        let scaled_payload;
+                        let payload = if scale != 120 {
+                            scaled_payload = scale_payload_fixed_pair(&msg.payload, 8, 12, scale)?;
+                            &scaled_payload
+                        } else {
+                            &msg.payload
+                        };
                         if self.fresh_popups.contains(&surface_id) {
                             let mut encoded_msg = Vec::new();
                             encode_wl_message(
                                 &mut encoded_msg,
                                 msg.obj_id,
                                 msg.opcode,
-                                &msg.payload,
+                                payload,
                             );
                             self.pending_popup_enter = Some((surface_id, encoded_msg));
                         } else {
@@ -788,12 +874,13 @@ impl WlProxyState {
                                 &mut to_downstream,
                                 msg.obj_id,
                                 msg.opcode,
-                                &msg.payload,
+                                payload,
                             );
                         }
                     }
                     WL_POINTER_EVT_LEAVE => {
                         let surface_id = read_u32(&msg.payload, 4)?;
+                        self.pointer_focus_surface = None;
                         if self
                             .pending_popup_enter
                             .as_ref()
@@ -810,7 +897,27 @@ impl WlProxyState {
                             );
                         }
                     }
-                    WL_POINTER_EVT_MOTION | WL_POINTER_EVT_BUTTON | WL_POINTER_EVT_AXIS => {
+                    WL_POINTER_EVT_MOTION => {
+                        if let Some((sid, enter_bytes)) = self.pending_popup_enter.take() {
+                            to_downstream.extend_from_slice(&enter_bytes);
+                            self.fresh_popups.remove(&sid);
+                        }
+                        let scale = self
+                            .pointer_focus_surface
+                            .map_or(120, |sid| self.scale_for_surface(sid));
+                        if scale != 120 {
+                            let scaled = scale_payload_fixed_pair(&msg.payload, 4, 8, scale)?;
+                            encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &scaled);
+                        } else {
+                            encode_wl_message(
+                                &mut to_downstream,
+                                msg.obj_id,
+                                msg.opcode,
+                                &msg.payload,
+                            );
+                        }
+                    }
+                    WL_POINTER_EVT_BUTTON | WL_POINTER_EVT_AXIS => {
                         if let Some((sid, enter_bytes)) = self.pending_popup_enter.take() {
                             to_downstream.extend_from_slice(&enter_bytes);
                             self.fresh_popups.remove(&sid);
@@ -848,14 +955,57 @@ impl WlProxyState {
             }
 
             if self.downstream_touches.contains(&msg.obj_id) {
-                if msg.opcode == WL_TOUCH_EVT_DOWN {
-                    self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
-                    let surface_id = read_u32(&msg.payload, 8)?;
-                    if surface_id != 0 {
-                        events.push(WlProxyEvent::TouchDown {
-                            wl_surface_id: surface_id,
-                        });
+                match msg.opcode {
+                    WL_TOUCH_EVT_DOWN => {
+                        self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                        let surface_id = read_u32(&msg.payload, 8)?;
+                        let touch_id = read_i32(&msg.payload, 12)?;
+                        if surface_id != 0 {
+                            self.touch_focus_surfaces.insert(touch_id, surface_id);
+                            events.push(WlProxyEvent::TouchDown {
+                                wl_surface_id: surface_id,
+                            });
+                            let scale = self.scale_for_surface(surface_id);
+                            if scale != 120 {
+                                let scaled =
+                                    scale_payload_fixed_pair(&msg.payload, 16, 20, scale)?;
+                                encode_wl_message(
+                                    &mut to_downstream,
+                                    msg.obj_id,
+                                    msg.opcode,
+                                    &scaled,
+                                );
+                                continue;
+                            }
+                        } else {
+                            self.touch_focus_surfaces.remove(&touch_id);
+                        }
                     }
+                    WL_TOUCH_EVT_UP => {
+                        let touch_id = read_i32(&msg.payload, 8)?;
+                        self.touch_focus_surfaces.remove(&touch_id);
+                    }
+                    WL_TOUCH_EVT_MOTION => {
+                        let touch_id = read_i32(&msg.payload, 4)?;
+                        if let Some(&surface_id) = self.touch_focus_surfaces.get(&touch_id) {
+                            let scale = self.scale_for_surface(surface_id);
+                            if scale != 120 {
+                                let scaled =
+                                    scale_payload_fixed_pair(&msg.payload, 8, 12, scale)?;
+                                encode_wl_message(
+                                    &mut to_downstream,
+                                    msg.obj_id,
+                                    msg.opcode,
+                                    &scaled,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    WL_TOUCH_EVT_CANCEL => {
+                        self.touch_focus_surfaces.clear();
+                    }
+                    _ => {}
                 }
                 encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
                 continue;
@@ -989,6 +1139,25 @@ impl WlProxyState {
                 continue;
             }
 
+            if let Some(&wl_surface_id) = self.fractional_scale_to_surface.get(&msg.obj_id) {
+                if msg.opcode == WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE {
+                    let scale_120 = read_u32(&msg.payload, 0)?.max(60);
+                    let prev_surface_scale = self.surface_scale_120.insert(wl_surface_id, scale_120);
+                    let global_changed = scale_120 != self.global_scale_120;
+                    if global_changed {
+                        self.global_scale_120 = scale_120;
+                    }
+                    if prev_surface_scale != Some(scale_120) || global_changed {
+                        events.push(WlProxyEvent::ScaleChanged {
+                            wl_surface_id,
+                            scale_120,
+                            global_changed,
+                        });
+                    }
+                }
+                continue;
+            }
+
             if Some(msg.obj_id) == self.xdg_wm_base_id {
                 if msg.opcode == XDG_WM_BASE_EVT_PING {
                     let serial = read_u32(&msg.payload, 0)?;
@@ -1027,11 +1196,12 @@ impl WlProxyState {
                         );
                     }
 
+                    let scale = self.scale_for_surface(wl_surface_id);
                     if let Some(t) = self.toplevels_by_surface.get(&wl_surface_id) {
                         events.push(WlProxyEvent::ToplevelConfigure {
                             wl_surface_id,
-                            width: t.pending_width,
-                            height: t.pending_height,
+                            width: wl_to_x11_coord(t.pending_width, scale),
+                            height: wl_to_x11_coord(t.pending_height, scale),
                             activated: t.pending_activated,
                             fullscreen: t.pending_fullscreen,
                         });
@@ -1041,10 +1211,10 @@ impl WlProxyState {
                         p.has_pending_configure = false;
                         events.push(WlProxyEvent::PopupConfigure {
                             wl_surface_id,
-                            x: p.pending_x,
-                            y: p.pending_y,
-                            width: p.pending_width,
-                            height: p.pending_height,
+                            x: wl_to_x11_coord(p.pending_x, scale),
+                            y: wl_to_x11_coord(p.pending_y, scale),
+                            width: wl_to_x11_coord(p.pending_width, scale),
+                            height: wl_to_x11_coord(p.pending_height, scale),
                         });
                     }
                 }
@@ -1169,9 +1339,14 @@ impl WlProxyState {
         rel_y: i32,
         width: i32,
         height: i32,
+        scale_120: u32,
     ) -> u32 {
         let positioner_id = self.alloc_id();
         let mut payload = Vec::with_capacity(16);
+        let wl_w = x11_to_wl_coord(width, scale_120).max(1);
+        let wl_h = x11_to_wl_coord(height, scale_120).max(1);
+        let wl_x = x11_to_wl_coord(rel_x, scale_120);
+        let wl_y = x11_to_wl_coord(rel_y, scale_120);
 
         // xdg_wm_base.create_positioner(positioner_id)
         put_u32(&mut payload, positioner_id);
@@ -1182,16 +1357,16 @@ impl WlProxyState {
             &payload,
         );
 
-        // xdg_positioner.set_size(width.max(1), height.max(1))
+        // xdg_positioner.set_size(wl_w, wl_h)
         payload.clear();
-        put_i32(&mut payload, width.max(1));
-        put_i32(&mut payload, height.max(1));
+        put_i32(&mut payload, wl_w);
+        put_i32(&mut payload, wl_h);
         encode_wl_message(out, positioner_id, XDG_POSITIONER_REQ_SET_SIZE, &payload);
 
-        // xdg_positioner.set_anchor_rect(rel_x, rel_y, 1, 1)
+        // xdg_positioner.set_anchor_rect(wl_x, wl_y, 1, 1)
         payload.clear();
-        put_i32(&mut payload, rel_x);
-        put_i32(&mut payload, rel_y);
+        put_i32(&mut payload, wl_x);
+        put_i32(&mut payload, wl_y);
         put_i32(&mut payload, 1);
         put_i32(&mut payload, 1);
         encode_wl_message(
@@ -1222,6 +1397,94 @@ impl WlProxyState {
         );
 
         positioner_id
+    }
+
+    fn attach_surface_scale_objects(&mut self, out: &mut Vec<u8>, wl_surface_id: u32) {
+        if let Some(vp_mgr_id) = self.viewporter_id
+            && !self.viewport_by_surface.contains_key(&wl_surface_id)
+        {
+            let vp_id = self.alloc_id();
+            let mut payload = Vec::with_capacity(8);
+            put_u32(&mut payload, vp_id);
+            put_u32(&mut payload, wl_surface_id);
+            encode_wl_message(out, vp_mgr_id, WP_VIEWPORTER_REQ_GET_VIEWPORT, &payload);
+            self.viewport_by_surface.insert(wl_surface_id, vp_id);
+        }
+        if let Some(fs_mgr_id) = self.fractional_scale_manager_id
+            && !self.fractional_scale_by_surface.contains_key(&wl_surface_id)
+        {
+            let fs_id = self.alloc_id();
+            let mut payload = Vec::with_capacity(8);
+            put_u32(&mut payload, fs_id);
+            put_u32(&mut payload, wl_surface_id);
+            encode_wl_message(
+                out,
+                fs_mgr_id,
+                WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE,
+                &payload,
+            );
+            self.fractional_scale_by_surface
+                .insert(wl_surface_id, fs_id);
+            self.fractional_scale_to_surface
+                .insert(fs_id, wl_surface_id);
+        }
+    }
+
+    fn destroy_surface_scale_objects(&mut self, wl_surface_id: u32, out: &mut Vec<u8>) {
+        if let Some(vp_id) = self.viewport_by_surface.remove(&wl_surface_id) {
+            encode_wl_message(out, vp_id, WP_VIEWPORT_REQ_DESTROY, &[]);
+        }
+        self.viewport_dst_by_surface.remove(&wl_surface_id);
+        if let Some(fs_id) = self.fractional_scale_by_surface.remove(&wl_surface_id) {
+            self.fractional_scale_to_surface.remove(&fs_id);
+            encode_wl_message(out, fs_id, WP_FRACTIONAL_SCALE_V1_REQ_DESTROY, &[]);
+        }
+        self.surface_scale_120.remove(&wl_surface_id);
+    }
+
+    pub fn update_surface_viewport(
+        &mut self,
+        wl_surface_id: u32,
+        x11_w: i32,
+        x11_h: i32,
+    ) -> Vec<u8> {
+        let Some(&vp_id) = self.viewport_by_surface.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let scale = self.scale_for_surface(wl_surface_id);
+        let target = if scale != 120 && x11_w > 0 && x11_h > 0 {
+            Some((
+                x11_to_wl_coord(x11_w, scale).max(1),
+                x11_to_wl_coord(x11_h, scale).max(1),
+            ))
+        } else {
+            None
+        };
+        let current = self.viewport_dst_by_surface.get(&wl_surface_id).copied();
+        if target == current {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let mut payload = Vec::with_capacity(8);
+        match target {
+            Some((dst_w, dst_h)) => {
+                self.viewport_dst_by_surface
+                    .insert(wl_surface_id, (dst_w, dst_h));
+                put_i32(&mut payload, dst_w);
+                put_i32(&mut payload, dst_h);
+            }
+            None => {
+                self.viewport_dst_by_surface.remove(&wl_surface_id);
+                put_i32(&mut payload, -1);
+                put_i32(&mut payload, -1);
+            }
+        }
+        encode_wl_message(&mut out, vp_id, WP_VIEWPORT_REQ_SET_DESTINATION, &payload);
+        if !self.unconfigured_surfaces.contains_key(&wl_surface_id) {
+            encode_wl_message(&mut out, wl_surface_id, WL_SURFACE_REQ_COMMIT, &[]);
+        }
+        out
     }
 
     /// Creates an `xdg_surface` + `xdg_toplevel` (and optional decoration)
@@ -1323,10 +1586,11 @@ impl WlProxyState {
             );
         }
 
+        let scale = self.scale_for_surface(wl_surface_id);
         if params.min_size.0 > 0 || params.min_size.1 > 0 {
             payload.clear();
-            put_i32(&mut payload, params.min_size.0.max(0));
-            put_i32(&mut payload, params.min_size.1.max(0));
+            put_i32(&mut payload, x11_to_wl_coord(params.min_size.0.max(0), scale));
+            put_i32(&mut payload, x11_to_wl_coord(params.min_size.1.max(0), scale));
             encode_wl_message(
                 &mut out,
                 xdg_toplevel_id,
@@ -1337,8 +1601,8 @@ impl WlProxyState {
 
         if params.max_size.0 > 0 || params.max_size.1 > 0 {
             payload.clear();
-            put_i32(&mut payload, params.max_size.0.max(0));
-            put_i32(&mut payload, params.max_size.1.max(0));
+            put_i32(&mut payload, x11_to_wl_coord(params.max_size.0.max(0), scale));
+            put_i32(&mut payload, x11_to_wl_coord(params.max_size.1.max(0), scale));
             encode_wl_message(
                 &mut out,
                 xdg_toplevel_id,
@@ -1346,6 +1610,8 @@ impl WlProxyState {
                 &payload,
             );
         }
+
+        self.attach_surface_scale_objects(&mut out, wl_surface_id);
 
         // Initial empty commit to trigger compositor configure sequence.
         encode_wl_message(&mut out, wl_surface_id, WL_SURFACE_REQ_COMMIT, &[]);
@@ -1436,10 +1702,11 @@ impl WlProxyState {
         let Some(state) = self.toplevels_by_surface.get(&wl_surface_id) else {
             return Vec::new();
         };
+        let scale = self.scale_for_surface(wl_surface_id);
         let mut out = Vec::new();
         let mut payload = Vec::with_capacity(8);
-        put_i32(&mut payload, min_size.0.max(0));
-        put_i32(&mut payload, min_size.1.max(0));
+        put_i32(&mut payload, x11_to_wl_coord(min_size.0.max(0), scale));
+        put_i32(&mut payload, x11_to_wl_coord(min_size.1.max(0), scale));
         encode_wl_message(
             &mut out,
             state.xdg_toplevel_id,
@@ -1448,8 +1715,8 @@ impl WlProxyState {
         );
 
         payload.clear();
-        put_i32(&mut payload, max_size.0.max(0));
-        put_i32(&mut payload, max_size.1.max(0));
+        put_i32(&mut payload, x11_to_wl_coord(max_size.0.max(0), scale));
+        put_i32(&mut payload, x11_to_wl_coord(max_size.1.max(0), scale));
         encode_wl_message(
             &mut out,
             state.xdg_toplevel_id,
@@ -1616,8 +1883,16 @@ impl WlProxyState {
         let mut out = Vec::new();
         Self::encode_null_attach_commit(&mut out, wl_surface_id);
 
-        let positioner_id =
-            self.encode_positioner_setup(&mut out, xdg_wm_base_id, rel_x, rel_y, width, height);
+        let scale = self.scale_for_surface(wl_surface_id);
+        let positioner_id = self.encode_positioner_setup(
+            &mut out,
+            xdg_wm_base_id,
+            rel_x,
+            rel_y,
+            width,
+            height,
+            scale,
+        );
         let xdg_surface_id = self.alloc_id();
         let xdg_popup_id = self.alloc_id();
         let mut payload = Vec::with_capacity(12);
@@ -1641,6 +1916,8 @@ impl WlProxyState {
 
         // xdg_positioner.destroy()
         encode_wl_message(&mut out, positioner_id, XDG_POSITIONER_REQ_DESTROY, &[]);
+
+        self.attach_surface_scale_objects(&mut out, wl_surface_id);
 
         // wl_surface.commit()
         encode_wl_message(&mut out, wl_surface_id, WL_SURFACE_REQ_COMMIT, &[]);
@@ -1691,9 +1968,17 @@ impl WlProxyState {
             return Vec::new();
         };
 
+        let scale = self.scale_for_surface(wl_surface_id);
         let mut out = Vec::new();
-        let positioner_id =
-            self.encode_positioner_setup(&mut out, xdg_wm_base_id, rel_x, rel_y, width, height);
+        let positioner_id = self.encode_positioner_setup(
+            &mut out,
+            xdg_wm_base_id,
+            rel_x,
+            rel_y,
+            width,
+            height,
+            scale,
+        );
         let token = self.next_reposition_token;
         self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
 
@@ -1721,6 +2006,7 @@ impl WlProxyState {
             encode_wl_message(out, popup.xdg_popup_id, XDG_POPUP_REQ_DESTROY, &[]);
             encode_wl_message(out, popup.xdg_surface_id, XDG_SURFACE_REQ_DESTROY, &[]);
         }
+        self.destroy_surface_scale_objects(sid, out);
     }
 
     fn destroy_popup_subtree(&mut self, sid: u32, out: &mut Vec<u8>) {
@@ -1786,6 +2072,7 @@ impl WlProxyState {
         }
         encode_wl_message(&mut out, state.xdg_toplevel_id, XDG_TOPLEVEL_REQ_DESTROY, &[]);
         encode_wl_message(&mut out, state.xdg_surface_id, XDG_SURFACE_REQ_DESTROY, &[]);
+        self.destroy_surface_scale_objects(wl_surface_id, &mut out);
         out
     }
 
@@ -1881,6 +2168,45 @@ impl WlProxyState {
         );
         Some(out)
     }
+}
+
+pub fn x11_to_wl_coord(v: i32, scale_120: u32) -> i32 {
+    if scale_120 == 0 || scale_120 == 120 {
+        return v;
+    }
+    ((i64::from(v) * 120 + (i64::from(scale_120) / 2) * i64::from(v.signum()))
+        / i64::from(scale_120))
+    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+pub fn wl_to_x11_coord(v: i32, scale_120: u32) -> i32 {
+    if scale_120 == 0 || scale_120 == 120 {
+        return v;
+    }
+    ((i64::from(v) * i64::from(scale_120) + 60 * i64::from(v.signum())) / 120)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn scale_wl_fixed(fixed: i32, scale_120: u32) -> i32 {
+    if scale_120 == 0 || scale_120 == 120 {
+        return fixed;
+    }
+    ((i64::from(fixed) * i64::from(scale_120) + 60 * i64::from(fixed.signum())) / 120)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn scale_payload_fixed_pair(
+    payload: &[u8],
+    off_x: usize,
+    off_y: usize,
+    scale_120: u32,
+) -> io::Result<Vec<u8>> {
+    let x = read_i32(payload, off_x)?;
+    let y = read_i32(payload, off_y)?;
+    let mut out = payload.to_vec();
+    out[off_x..off_x + 4].copy_from_slice(&scale_wl_fixed(x, scale_120).to_ne_bytes());
+    out[off_y..off_y + 4].copy_from_slice(&scale_wl_fixed(y, scale_120).to_ne_bytes());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -4107,5 +4433,415 @@ mod tests {
         assert_eq!(syn_msgs2.len(), 1);
         assert_eq!(syn_msgs2[0].obj_id, token_id_no_req);
         assert_eq!(syn_msgs2[0].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY);
+    }
+
+    #[test]
+    fn fractional_scale_scales_pointer_configure_and_viewport() {
+        // Coordinate conversion & extreme clamping (no i32 wrap on max_size near i32::MAX)
+        assert_eq!(x11_to_wl_coord(0, 180), 0);
+        assert_eq!(x11_to_wl_coord(1200, 180), 800);
+        assert_eq!(x11_to_wl_coord(-15, 180), -10);
+        assert_eq!(wl_to_x11_coord(800, 180), 1200);
+        assert_eq!(wl_to_x11_coord(-10, 180), -15);
+        assert_eq!(x11_to_wl_coord(i32::MAX, 60), i32::MAX);
+        assert_eq!(x11_to_wl_coord(i32::MIN, 60), i32::MIN);
+        assert_eq!(wl_to_x11_coord(i32::MAX, 240), i32::MAX);
+        assert_eq!(wl_to_x11_coord(i32::MIN, 240), i32::MIN);
+
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        // Advertise wp_viewporter & wp_fractional_scale_manager_v1 first: both must be hidden
+        // from downstream while xwayland_shell_v1 is still injected and XWM binds both.
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 1, "wp_viewporter", 1);
+        encode_global(&mut up, 2, 2, "wp_fractional_scale_manager_v1", 1);
+        encode_global(&mut up, 2, 3, "xdg_wm_base", 5);
+        encode_global(&mut up, 2, 4, "wl_seat", 7);
+        let (to_down, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+
+        let down_msgs = parse_all(&to_down);
+        let down_ifaces: Vec<String> = down_msgs
+            .iter()
+            .map(|m| read_string(&m.payload, 4).unwrap().0.to_string())
+            .collect();
+        assert_eq!(
+            down_ifaces,
+            vec!["xwayland_shell_v1", "xdg_wm_base", "wl_seat"]
+        );
+
+        let syn_up_msgs = parse_all(&syn_up);
+        let mut bound_ids = HashMap::new();
+        for m in &syn_up_msgs {
+            assert_eq!(m.opcode, WL_REGISTRY_REQ_BIND);
+            let (iface, next) = read_string(&m.payload, 4).unwrap();
+            let ver = read_u32(&m.payload, next).unwrap();
+            let id = read_u32(&m.payload, next + 4).unwrap();
+            bound_ids.insert(iface.to_string(), (ver, id));
+        }
+        assert_eq!(bound_ids["wp_viewporter"].0, 1);
+        assert_eq!(bound_ids["wp_fractional_scale_manager_v1"].0, 1);
+        let xdg_wm_base_id = bound_ids["xdg_wm_base"].1;
+        let vp_mgr_id = bound_ids["wp_viewporter"].1;
+        let fs_mgr_id = bound_ids["wp_fractional_scale_manager_v1"].1;
+
+        // Bind xwayland_shell_v1 and mark surface 20 unconfigured; bind wl_seat#50 -> pointer#52, touch#54
+        let mut ds = Vec::new();
+        encode_bind(
+            &mut ds,
+            2,
+            XWAYLAND_SHELL_GLOBAL_NAME,
+            "xwayland_shell_v1",
+            1,
+            10,
+        );
+        p.clear();
+        put_u32(&mut p, 11);
+        put_u32(&mut p, 20);
+        encode_wl_message(&mut ds, 10, XWAYLAND_SHELL_REQ_GET_XWAYLAND_SURFACE, &p);
+        encode_bind(&mut ds, 2, 4, "wl_seat", 7, 50);
+        p.clear();
+        put_u32(&mut p, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &p);
+        p.clear();
+        put_u32(&mut p, 54);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_TOUCH, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        // Create toplevel 20: attaches wp_viewport and wp_fractional_scale_v1 before initial commit.
+        let create_bytes = proxy.create_toplevel(
+            20,
+            &ToplevelParams {
+                title: "Scaled",
+                app_id: "scaled",
+                min_size: (300, 150),
+                max_size: (i32::MAX, 900),
+                ..Default::default()
+            },
+        );
+        let create_msgs = parse_all(&create_bytes);
+        let xdg_surface_20 = read_u32(&create_msgs[2].payload, 0).unwrap();
+        let xdg_toplevel_20 = read_u32(&create_msgs[3].payload, 0).unwrap();
+        let get_vp_idx = create_msgs
+            .iter()
+            .position(|m| m.obj_id == vp_mgr_id && m.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT)
+            .expect("get_viewport should be emitted");
+        let get_fs_idx = create_msgs
+            .iter()
+            .position(|m| {
+                m.obj_id == fs_mgr_id
+                    && m.opcode == WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE
+            })
+            .expect("get_fractional_scale should be emitted");
+        let commit_idx = create_msgs.len() - 1;
+        assert_eq!(create_msgs[commit_idx].obj_id, 20);
+        assert_eq!(create_msgs[commit_idx].opcode, WL_SURFACE_REQ_COMMIT);
+        assert!(get_vp_idx < commit_idx);
+        assert!(get_fs_idx < commit_idx);
+        let vp_20 = read_u32(&create_msgs[get_vp_idx].payload, 0).unwrap();
+        let fs_20 = read_u32(&create_msgs[get_fs_idx].payload, 0).unwrap();
+        assert_eq!(read_u32(&create_msgs[get_vp_idx].payload, 4).unwrap(), 20);
+        assert_eq!(read_u32(&create_msgs[get_fs_idx].payload, 4).unwrap(), 20);
+
+        // At 1x (120), update_surface_viewport is a zero-overhead no-op.
+        assert!(proxy.update_surface_viewport(20, 1200, 900).is_empty());
+
+        // Compositor sends preferred_scale(180) (1.5x) -> emits ScaleChanged, never forwarded downstream.
+        let mut up_scale = Vec::new();
+        p.clear();
+        put_u32(&mut p, 180);
+        encode_wl_message(
+            &mut up_scale,
+            fs_20,
+            WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE,
+            &p,
+        );
+        let (to_down, _, _, ev) = proxy.process_upstream(&up_scale, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        assert!(matches!(
+            ev.as_slice(),
+            [WlProxyEvent::ScaleChanged {
+                wl_surface_id: 20,
+                scale_120: 180,
+                global_changed: true,
+            }]
+        ));
+
+        // Duplicate preferred_scale(180) emits nothing.
+        let (_, _, _, ev_dup) = proxy.process_upstream(&up_scale, Vec::new()).unwrap();
+        assert!(ev_dup.is_empty());
+
+        // While unconfigured, update_surface_viewport emits set_destination(800, 600) without commit,
+        // and repeats are deduplicated.
+        let vp_pre = parse_all(&proxy.update_surface_viewport(20, 1200, 900));
+        assert_eq!(vp_pre.len(), 1);
+        assert_eq!(vp_pre[0].obj_id, vp_20);
+        assert_eq!(vp_pre[0].opcode, WP_VIEWPORT_REQ_SET_DESTINATION);
+        assert_eq!(read_i32(&vp_pre[0].payload, 0).unwrap(), 800);
+        assert_eq!(read_i32(&vp_pre[0].payload, 4).unwrap(), 600);
+        assert!(proxy.update_surface_viewport(20, 1200, 900).is_empty());
+
+        // Size hints scale X11 -> Wayland logical (and clamp cleanly without wrapping negative).
+        let hints = parse_all(&proxy.update_toplevel_size_hints(20, (300, 150), (i32::MAX, 900)));
+        assert_eq!(hints.len(), 2);
+        assert_eq!(read_i32(&hints[0].payload, 0).unwrap(), 200);
+        assert_eq!(read_i32(&hints[0].payload, 4).unwrap(), 100);
+        assert_eq!(
+            read_i32(&hints[1].payload, 0).unwrap(),
+            x11_to_wl_coord(i32::MAX, 180)
+        );
+        assert_eq!(read_i32(&hints[1].payload, 4).unwrap(), 600);
+
+        // Compositor configure(800x600 logical) -> ToplevelConfigure(1200x900 X11) and marks configured.
+        let mut up_cfg = Vec::new();
+        p.clear();
+        put_i32(&mut p, 800);
+        put_i32(&mut p, 600);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_cfg, xdg_toplevel_20, XDG_TOPLEVEL_EVT_CONFIGURE, &p);
+        p.clear();
+        put_u32(&mut p, 77);
+        encode_wl_message(&mut up_cfg, xdg_surface_20, XDG_SURFACE_EVT_CONFIGURE, &p);
+        let (_, _, _, cfg_ev) = proxy.process_upstream(&up_cfg, Vec::new()).unwrap();
+        assert!(matches!(
+            cfg_ev.as_slice(),
+            [WlProxyEvent::ToplevelConfigure {
+                wl_surface_id: 20,
+                width: 1200,
+                height: 900,
+                ..
+            }]
+        ));
+
+        // Now configured: update_surface_viewport appends wl_surface.commit().
+        let vp_post = parse_all(&proxy.update_surface_viewport(20, 1500, 1200));
+        assert_eq!(vp_post.len(), 2);
+        assert_eq!(vp_post[0].obj_id, vp_20);
+        assert_eq!(vp_post[0].opcode, WP_VIEWPORT_REQ_SET_DESTINATION);
+        assert_eq!(read_i32(&vp_post[0].payload, 0).unwrap(), 1000);
+        assert_eq!(read_i32(&vp_post[0].payload, 4).unwrap(), 800);
+        assert_eq!(vp_post[1].obj_id, 20);
+        assert_eq!(vp_post[1].opcode, WL_SURFACE_REQ_COMMIT);
+
+        // Create popup 21: positioner scales (150, 90, 300, 180) -> (100, 60, 200, 120),
+        // and reposition scales (300, 150, 360, 240) -> (200, 100, 240, 160).
+        let popup_msgs = parse_all(&proxy.create_popup(21, 20, 150, 90, 300, 180));
+        let pos_id = read_u32(
+            &popup_msgs
+                .iter()
+                .find(|m| m.obj_id == xdg_wm_base_id && m.opcode == XDG_WM_BASE_REQ_CREATE_POSITIONER)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let set_size_msg = popup_msgs
+            .iter()
+            .find(|m| m.obj_id == pos_id && m.opcode == XDG_POSITIONER_REQ_SET_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&set_size_msg.payload, 0).unwrap(), 200);
+        assert_eq!(read_i32(&set_size_msg.payload, 4).unwrap(), 120);
+        let set_anchor_msg = popup_msgs
+            .iter()
+            .find(|m| m.obj_id == pos_id && m.opcode == XDG_POSITIONER_REQ_SET_ANCHOR_RECT)
+            .unwrap();
+        assert_eq!(read_i32(&set_anchor_msg.payload, 0).unwrap(), 100);
+        assert_eq!(read_i32(&set_anchor_msg.payload, 4).unwrap(), 60);
+        let vp_21 = read_u32(
+            &popup_msgs
+                .iter()
+                .find(|m| m.obj_id == vp_mgr_id && m.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let fs_21 = read_u32(
+            &popup_msgs
+                .iter()
+                .find(|m| {
+                    m.obj_id == fs_mgr_id
+                        && m.opcode == WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE
+                })
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+
+        let repo_msgs = parse_all(&proxy.reposition_popup(21, 300, 150, 360, 240));
+        let repo_pos_id = read_u32(
+            &repo_msgs
+                .iter()
+                .find(|m| m.obj_id == xdg_wm_base_id && m.opcode == XDG_WM_BASE_REQ_CREATE_POSITIONER)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let repo_size = repo_msgs
+            .iter()
+            .find(|m| m.obj_id == repo_pos_id && m.opcode == XDG_POSITIONER_REQ_SET_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&repo_size.payload, 0).unwrap(), 240);
+        assert_eq!(read_i32(&repo_size.payload, 4).unwrap(), 160);
+        let repo_anchor = repo_msgs
+            .iter()
+            .find(|m| m.obj_id == repo_pos_id && m.opcode == XDG_POSITIONER_REQ_SET_ANCHOR_RECT)
+            .unwrap();
+        assert_eq!(read_i32(&repo_anchor.payload, 0).unwrap(), 200);
+        assert_eq!(read_i32(&repo_anchor.payload, 4).unwrap(), 100);
+
+        // Popup configure scales back to X11 coords.
+        let xdg_surface_21 = read_u32(
+            &popup_msgs
+                .iter()
+                .find(|m| m.obj_id == xdg_wm_base_id && m.opcode == XDG_WM_BASE_REQ_GET_XDG_SURFACE)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let xdg_popup_21 = read_u32(
+            &popup_msgs
+                .iter()
+                .find(|m| m.obj_id == xdg_surface_21 && m.opcode == XDG_SURFACE_REQ_GET_POPUP)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let mut up_popup_cfg = Vec::new();
+        p.clear();
+        put_i32(&mut p, 100);
+        put_i32(&mut p, 60);
+        put_i32(&mut p, 200);
+        put_i32(&mut p, 120);
+        encode_wl_message(&mut up_popup_cfg, xdg_popup_21, XDG_POPUP_EVT_CONFIGURE, &p);
+        p.clear();
+        put_u32(&mut p, 78);
+        encode_wl_message(&mut up_popup_cfg, xdg_surface_21, XDG_SURFACE_EVT_CONFIGURE, &p);
+        let (_, _, _, popup_ev) = proxy.process_upstream(&up_popup_cfg, Vec::new()).unwrap();
+        assert!(matches!(
+            popup_ev.as_slice(),
+            [WlProxyEvent::PopupConfigure {
+                wl_surface_id: 21,
+                x: 150,
+                y: 90,
+                width: 300,
+                height: 180,
+            }]
+        ));
+
+        // Fresh popup enter deferred + scaled, flushed with scaled motion.
+        let mut up_enter = Vec::new();
+        p.clear();
+        put_u32(&mut p, 200);
+        put_u32(&mut p, 21);
+        put_i32(&mut p, 10 << 8);
+        put_i32(&mut p, 20 << 8);
+        encode_wl_message(&mut up_enter, 52, WL_POINTER_EVT_ENTER, &p);
+        let (to_down_enter, _, _, _) = proxy.process_upstream(&up_enter, Vec::new()).unwrap();
+        assert!(to_down_enter.is_empty());
+
+        let mut up_motion = Vec::new();
+        p.clear();
+        put_u32(&mut p, 201);
+        put_i32(&mut p, 30 << 8);
+        put_i32(&mut p, 40 << 8);
+        encode_wl_message(&mut up_motion, 52, WL_POINTER_EVT_MOTION, &p);
+        let (to_down_pm, _, _, _) = proxy.process_upstream(&up_motion, Vec::new()).unwrap();
+        let pm_msgs = parse_all(&to_down_pm);
+        assert_eq!(pm_msgs.len(), 2);
+        assert_eq!(pm_msgs[0].opcode, WL_POINTER_EVT_ENTER);
+        assert_eq!(read_i32(&pm_msgs[0].payload, 8).unwrap(), 15 << 8);
+        assert_eq!(read_i32(&pm_msgs[0].payload, 12).unwrap(), 30 << 8);
+        assert_eq!(pm_msgs[1].opcode, WL_POINTER_EVT_MOTION);
+        assert_eq!(read_i32(&pm_msgs[1].payload, 4).unwrap(), 45 << 8);
+        assert_eq!(read_i32(&pm_msgs[1].payload, 8).unwrap(), 60 << 8);
+
+        // Pointer leave clears focus so subsequent motion is unscaled.
+        let mut up_leave = Vec::new();
+        p.clear();
+        put_u32(&mut p, 202);
+        put_u32(&mut p, 21);
+        encode_wl_message(&mut up_leave, 52, WL_POINTER_EVT_LEAVE, &p);
+        proxy.process_upstream(&up_leave, Vec::new()).unwrap();
+        let (to_down_unfocused, _, _, _) = proxy.process_upstream(&up_motion, Vec::new()).unwrap();
+        let unfocused_msgs = parse_all(&to_down_unfocused);
+        assert_eq!(read_i32(&unfocused_msgs[0].payload, 4).unwrap(), 30 << 8);
+
+        // Touch down/motion scale by surface scale; touch up clears tracking.
+        let mut up_touch = Vec::new();
+        p.clear();
+        put_u32(&mut p, 300);
+        put_u32(&mut p, 10);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 7);
+        put_i32(&mut p, 10 << 8);
+        put_i32(&mut p, 20 << 8);
+        encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_DOWN, &p);
+        p.clear();
+        put_u32(&mut p, 11);
+        put_i32(&mut p, 7);
+        put_i32(&mut p, 20 << 8);
+        put_i32(&mut p, 30 << 8);
+        encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_MOTION, &p);
+        p.clear();
+        put_u32(&mut p, 301);
+        put_u32(&mut p, 12);
+        put_i32(&mut p, 7);
+        encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_UP, &p);
+        p.clear();
+        put_u32(&mut p, 13);
+        put_i32(&mut p, 7);
+        put_i32(&mut p, 20 << 8);
+        put_i32(&mut p, 30 << 8);
+        encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_MOTION, &p);
+
+        let (to_down_touch, _, _, _) = proxy.process_upstream(&up_touch, Vec::new()).unwrap();
+        let touch_msgs = parse_all(&to_down_touch);
+        assert_eq!(touch_msgs.len(), 4);
+        assert_eq!(read_i32(&touch_msgs[0].payload, 16).unwrap(), 15 << 8);
+        assert_eq!(read_i32(&touch_msgs[0].payload, 20).unwrap(), 30 << 8);
+        assert_eq!(read_i32(&touch_msgs[1].payload, 8).unwrap(), 30 << 8);
+        assert_eq!(read_i32(&touch_msgs[1].payload, 12).unwrap(), 45 << 8);
+        assert_eq!(read_i32(&touch_msgs[3].payload, 8).unwrap(), 20 << 8);
+        assert_eq!(read_i32(&touch_msgs[3].payload, 12).unwrap(), 30 << 8);
+
+        // Returning to 1x (120) emits set_destination(-1, -1) + commit, then deduplicates.
+        let mut up_1x = Vec::new();
+        p.clear();
+        put_u32(&mut p, 120);
+        encode_wl_message(&mut up_1x, fs_20, WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE, &p);
+        let (_, _, _, ev_1x) = proxy.process_upstream(&up_1x, Vec::new()).unwrap();
+        assert!(matches!(
+            ev_1x.as_slice(),
+            [WlProxyEvent::ScaleChanged {
+                wl_surface_id: 20,
+                scale_120: 120,
+                global_changed: true,
+            }]
+        ));
+        let vp_reset = parse_all(&proxy.update_surface_viewport(20, 1500, 1200));
+        assert_eq!(vp_reset.len(), 2);
+        assert_eq!(vp_reset[0].opcode, WP_VIEWPORT_REQ_SET_DESTINATION);
+        assert_eq!(read_i32(&vp_reset[0].payload, 0).unwrap(), -1);
+        assert_eq!(read_i32(&vp_reset[0].payload, 4).unwrap(), -1);
+        assert_eq!(vp_reset[1].opcode, WL_SURFACE_REQ_COMMIT);
+        assert!(proxy.update_surface_viewport(20, 1500, 1200).is_empty());
+
+        // Destroying toplevel 20 destroys both child popup 21's and toplevel 20's viewport & fractional_scale.
+        let destroy_msgs = parse_all(&proxy.destroy_toplevel(20));
+        let destroyed: Vec<(u32, u16)> =
+            destroy_msgs.iter().map(|m| (m.obj_id, m.opcode)).collect();
+        assert!(destroyed.contains(&(vp_21, WP_VIEWPORT_REQ_DESTROY)));
+        assert!(destroyed.contains(&(fs_21, WP_FRACTIONAL_SCALE_V1_REQ_DESTROY)));
+        assert!(destroyed.contains(&(vp_20, WP_VIEWPORT_REQ_DESTROY)));
+        assert!(destroyed.contains(&(fs_20, WP_FRACTIONAL_SCALE_V1_REQ_DESTROY)));
     }
 }

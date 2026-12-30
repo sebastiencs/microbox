@@ -331,6 +331,27 @@ impl XwmModel {
                         x11_wm.on_surface_pointer_enter(wl_surface_id);
                     }
                 }
+                WlProxyEvent::ScaleChanged {
+                    wl_surface_id,
+                    scale_120,
+                    global_changed,
+                } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        if global_changed {
+                            x11_wm.set_dpi_scale(scale_120);
+                        }
+                        let vp_bytes =
+                            x11_wm.on_surface_scale_changed(wl_surface_id, &mut state.wl_proxy);
+                        if !vp_bytes.is_empty() {
+                            state.upstream_tx.enqueue(
+                                Direction::Upstream,
+                                vp_bytes,
+                                Vec::new(),
+                                dispatcher,
+                            );
+                        }
+                    }
+                }
                 WlProxyEvent::SelectionOffer { kind, mime_types } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
                         x11_wm.on_wayland_selection_offer(kind, mime_types);

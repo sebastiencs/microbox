@@ -657,6 +657,24 @@ impl<C: Connection> X11Wm<C> {
         let _ = self.conn.flush();
     }
 
+    pub fn on_surface_scale_changed(
+        &mut self,
+        wl_surface_id: u32,
+        wl_proxy: &mut WlProxyState,
+    ) -> Vec<u8> {
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let Some(state) = self.windows.get(&win) else {
+            return Vec::new();
+        };
+        wl_proxy.update_surface_viewport(
+            wl_surface_id,
+            i32::from(state.width),
+            i32::from(state.height),
+        )
+    }
+
     pub fn atoms(&self) -> &X11Atoms {
         &self.atoms
     }
@@ -1084,6 +1102,7 @@ impl<C: Connection> X11Wm<C> {
                         continue;
                     }
                     let mut reposition_info = None;
+                    let mut viewport_info = None;
                     {
                         let state = self.windows.entry(e.window).or_default();
                         let geom_changed = (e.x, e.y, e.width, e.height)
@@ -1093,6 +1112,15 @@ impl<C: Connection> X11Wm<C> {
                         state.y = e.y;
                         state.width = e.width;
                         state.height = e.height;
+                        if (state.toplevel_created || state.popup_created)
+                            && let Some(wl_surface_id) = state.wl_surface_id
+                        {
+                            viewport_info = Some((
+                                wl_surface_id,
+                                i32::from(state.width),
+                                i32::from(state.height),
+                            ));
+                        }
                         if state.popup_created {
                             if state.last_configured_geom == Some((e.x, e.y, e.width, e.height)) {
                                 state.last_configured_geom = None;
@@ -1115,6 +1143,13 @@ impl<C: Connection> X11Wm<C> {
                             rel_y,
                             i32::from(e.width),
                             i32::from(e.height),
+                        ));
+                    }
+                    if let Some((wl_surface_id, w, h)) = viewport_info {
+                        out.extend_from_slice(&wl_proxy.update_surface_viewport(
+                            wl_surface_id,
+                            w,
+                            h,
                         ));
                     }
                 }
@@ -1943,7 +1978,7 @@ impl<C: Connection> X11Wm<C> {
                 let rel_y = i32::from(state.y) - i32::from(parent_y);
                 let width = i32::from(state.width);
                 let height = i32::from(state.height);
-                let bytes = wl_proxy.create_popup(
+                let mut bytes = wl_proxy.create_popup(
                     wl_surface_id,
                     parent_surface_id,
                     rel_x,
@@ -1956,6 +1991,11 @@ impl<C: Connection> X11Wm<C> {
                 {
                     state.popup_created = true;
                     state.popup_parent = Some(parent_win);
+                    bytes.extend_from_slice(&wl_proxy.update_surface_viewport(
+                        wl_surface_id,
+                        i32::from(state.width),
+                        i32::from(state.height),
+                    ));
                 }
                 return bytes;
             }
@@ -1995,6 +2035,11 @@ impl<C: Connection> X11Wm<C> {
             if fullscreen {
                 bytes.extend_from_slice(&wl_proxy.set_toplevel_fullscreen(wl_surface_id, true));
             }
+            bytes.extend_from_slice(&wl_proxy.update_surface_viewport(
+                wl_surface_id,
+                i32::from(state.width),
+                i32::from(state.height),
+            ));
         }
         bytes
     }
@@ -6390,5 +6435,238 @@ mod tests {
             extract_prop_data(&clamped_reqs, 0x100, atoms.resource_manager),
             b"*antialias:\t1\nXft.dpi:\t48\n"
         );
+    }
+
+    #[test]
+    fn scale_change_updates_xsettings_and_viewport() {
+        use crate::wire::{parse_wl_messages, put_string, put_u32, read_i32, read_u32};
+        use crate::wl_proxy::{
+            WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, WL_REGISTRY_EVT_GLOBAL,
+            WL_REGISTRY_REQ_BIND, WL_SURFACE_REQ_COMMIT, WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE,
+            WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE, WP_VIEWPORTER_REQ_GET_VIEWPORT,
+            WP_VIEWPORT_REQ_SET_DESTINATION, WlProxyEvent, XDG_SURFACE_EVT_CONFIGURE,
+            XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+        };
+
+        let parse_all = |bytes: &[u8]| {
+            let mut buf = bytes.to_vec();
+            let msgs = parse_wl_messages(&mut buf).unwrap();
+            assert!(buf.is_empty());
+            msgs
+        };
+
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).expect("X11Wm::init should succeed");
+        let atoms = *wm.atoms();
+        let _ = wm.conn().take_requests();
+
+        // Set up WlProxyState with xdg_wm_base, wp_viewporter, wp_fractional_scale_manager_v1.
+        let mut wl_proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        crate::wire::encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "xdg_wm_base", 5),
+            (2, "wp_viewporter", 1),
+            (3, "wp_fractional_scale_manager_v1", 1),
+        ] {
+            p.clear();
+            put_u32(&mut p, name);
+            put_string(&mut p, iface);
+            put_u32(&mut p, ver);
+            crate::wire::encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &p);
+        }
+        let (_, syn_up, _, _) = wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_msgs = parse_all(&syn_up);
+        let mut vp_mgr_id = 0;
+        let mut fs_mgr_id = 0;
+        for m in &syn_msgs {
+            assert_eq!(m.opcode, WL_REGISTRY_REQ_BIND);
+            let (iface, next) = crate::wire::read_string(&m.payload, 4).unwrap();
+            let id = read_u32(&m.payload, next + 4).unwrap();
+            if iface == "wp_viewporter" {
+                vp_mgr_id = id;
+            } else if iface == "wp_fractional_scale_manager_v1" {
+                fs_mgr_id = id;
+            }
+        }
+        assert_ne!(vp_mgr_id, 0);
+        assert_ne!(fs_mgr_id, 0);
+
+        // Create and map X11 window 0x200 at 1200x900, then pair with wl_surface#20.
+        wm.conn().push_event(
+            CreateNotifyEvent {
+                response_type: 16,
+                sequence: 1,
+                parent: 0x100,
+                window: 0x200,
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 900,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 2,
+                parent: 0x100,
+                window: 0x200,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x200,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([42, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+
+        let create_bytes = wm.on_wl_surface_serial(20, 42, &mut wl_proxy);
+        let create_msgs = parse_all(&create_bytes);
+        let xdg_surface_20 = read_u32(
+            &create_msgs
+                .iter()
+                .find(|m| m.opcode == XDG_WM_BASE_REQ_GET_XDG_SURFACE)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let vp_20 = read_u32(
+            &create_msgs
+                .iter()
+                .find(|m| m.obj_id == vp_mgr_id && m.opcode == WP_VIEWPORTER_REQ_GET_VIEWPORT)
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        let fs_20 = read_u32(
+            &create_msgs
+                .iter()
+                .find(|m| {
+                    m.obj_id == fs_mgr_id
+                        && m.opcode == WP_FRACTIONAL_SCALE_MANAGER_V1_REQ_GET_FRACTIONAL_SCALE
+                })
+                .unwrap()
+                .payload,
+            0,
+        )
+        .unwrap();
+        assert!(
+            !create_msgs
+                .iter()
+                .any(|m| m.obj_id == vp_20 && m.opcode == WP_VIEWPORT_REQ_SET_DESTINATION)
+        );
+
+        // Configure surface 20 so viewport updates emit wl_surface.commit.
+        let mut cfg = Vec::new();
+        p.clear();
+        put_u32(&mut p, 10);
+        crate::wire::encode_wl_message(&mut cfg, xdg_surface_20, XDG_SURFACE_EVT_CONFIGURE, &p);
+        wl_proxy.process_upstream(&cfg, Vec::new()).unwrap();
+        let _ = wm.conn().take_requests();
+
+        // Preferred scale 180 (1.5x) updates XSETTINGS/RESOURCE_MANAGER and emits viewport 800x600 + commit.
+        let mut scale_ev = Vec::new();
+        p.clear();
+        put_u32(&mut p, 180);
+        crate::wire::encode_wl_message(
+            &mut scale_ev,
+            fs_20,
+            WP_FRACTIONAL_SCALE_V1_EVT_PREFERRED_SCALE,
+            &p,
+        );
+        let (_, _, _, evs) = wl_proxy.process_upstream(&scale_ev, Vec::new()).unwrap();
+        assert!(matches!(
+            evs.as_slice(),
+            [WlProxyEvent::ScaleChanged {
+                wl_surface_id: 20,
+                scale_120: 180,
+                global_changed: true,
+            }]
+        ));
+        wm.set_dpi_scale(180);
+        let x11_reqs = wm.conn().take_requests();
+        assert!(x11_reqs.iter().any(|r| {
+            r.opcode == 18
+                && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap())
+                    == atoms.xsettings_settings
+        }));
+        assert!(x11_reqs.iter().any(|r| {
+            r.opcode == 18
+                && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap())
+                    == atoms.resource_manager
+                && {
+                    let len = u32::from_ne_bytes(r.bytes[20..24].try_into().unwrap()) as usize;
+                    &r.bytes[24..24 + len] == b"Xft.dpi:\t144\n"
+                }
+        }));
+
+        let vp_msgs = parse_all(&wm.on_surface_scale_changed(20, &mut wl_proxy));
+        assert_eq!(vp_msgs.len(), 2);
+        assert_eq!(vp_msgs[0].obj_id, vp_20);
+        assert_eq!(vp_msgs[0].opcode, WP_VIEWPORT_REQ_SET_DESTINATION);
+        assert_eq!(read_i32(&vp_msgs[0].payload, 0).unwrap(), 800);
+        assert_eq!(read_i32(&vp_msgs[0].payload, 4).unwrap(), 600);
+        assert_eq!(vp_msgs[1].obj_id, 20);
+        assert_eq!(vp_msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+
+        // ConfigureNotify resizing 0x200 to 1500x1200 updates viewport to 1000x800 + commit;
+        // repeated ConfigureNotify with same geometry is deduplicated.
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 3,
+                event: 0x100,
+                window: 0x200,
+                above_sibling: 0,
+                x: 0,
+                y: 0,
+                width: 1500,
+                height: 1200,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        let resize_msgs = parse_all(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(resize_msgs.len(), 2);
+        assert_eq!(resize_msgs[0].obj_id, vp_20);
+        assert_eq!(resize_msgs[0].opcode, WP_VIEWPORT_REQ_SET_DESTINATION);
+        assert_eq!(read_i32(&resize_msgs[0].payload, 0).unwrap(), 1000);
+        assert_eq!(read_i32(&resize_msgs[0].payload, 4).unwrap(), 800);
+        assert_eq!(resize_msgs[1].obj_id, 20);
+        assert_eq!(resize_msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 4,
+                event: 0x100,
+                window: 0x200,
+                above_sibling: 0,
+                x: 0,
+                y: 0,
+                width: 1500,
+                height: 1200,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
     }
 }
