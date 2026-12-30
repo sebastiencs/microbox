@@ -32,6 +32,8 @@ pub const GUEST_GRANTS_DIR: &str = "/run/microbox-grants";
 pub const GUEST_SHIM_BIN_DIR: &str = "/run/microbox-bin";
 pub const GUEST_THEME_JSON_PATH: &str = "/run/microbox-theme.json";
 pub const GUEST_PORTAL_READY_PATH: &str = "/run/user/1000/microbox-portal.ready";
+pub const GUEST_USER_SHARE_DIR: &str = "/run/microbox-user-share";
+pub const GUEST_FONTCONFIG_FILE: &str = "/run/microbox-fonts.conf";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -121,6 +123,12 @@ pub struct GuestLaunchConfig {
     pub file_chooser: bool,
     #[serde(default)]
     pub theme: Option<ThemeSnapshot>,
+    #[serde(default)]
+    pub user_fonts: bool,
+    #[serde(default)]
+    pub user_themes: bool,
+    #[serde(default)]
+    pub xwayland: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +221,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -263,6 +274,9 @@ mod tests {
 
         let mut wayland_vmm_spec = vmm_spec.clone();
         wayland_vmm_spec.guest_config.wayland = true;
+        wayland_vmm_spec.guest_config.user_fonts = true;
+        wayland_vmm_spec.guest_config.user_themes = true;
+        wayland_vmm_spec.guest_config.xwayland = true;
         wayland_vmm_spec.wayland_socket =
             Some(PathBuf::from("/run/user/1000/microbox/dev.wayland"));
         wayland_vmm_spec.wl_proxy_binary_path =
@@ -336,6 +350,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -381,6 +398,9 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 theme: None,
+                user_fonts: false,
+                user_themes: false,
+                xwayland: false,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -422,6 +442,9 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 theme: None,
+                user_fonts: false,
+                user_themes: false,
+                xwayland: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -477,6 +500,9 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 theme: None,
+                user_fonts: false,
+                user_themes: false,
+                xwayland: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -547,6 +573,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: Some(populated),
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
         let guest_json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
         let guest_decoded: GuestLaunchConfig =

@@ -480,6 +480,9 @@ pub fn build_launch_spec(
         notifications: profile.notifications,
         file_chooser: profile.file_chooser,
         theme: if profile.wayland { host_theme } else { None },
+        user_fonts: profile.user_fonts,
+        user_themes: profile.user_themes,
+        xwayland: profile.xwayland,
     };
 
     Ok(VmmLaunchSpec {
@@ -699,6 +702,9 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -837,6 +843,9 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -967,6 +976,9 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
         let spec = build_launch_spec(
             &profile,

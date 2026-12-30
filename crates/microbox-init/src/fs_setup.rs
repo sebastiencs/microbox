@@ -628,6 +628,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -686,6 +689,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -743,6 +749,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -811,6 +820,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -936,6 +948,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         // 1. gpu: false + Venus -> omitted
@@ -1037,6 +1052,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: Some(theme.clone()),
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

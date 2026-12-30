@@ -886,6 +886,9 @@ mod tests {
             notifications: false,
             file_chooser: false,
             theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         };
 
         let mut param_env = BTreeMap::new();

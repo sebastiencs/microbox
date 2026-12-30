@@ -106,6 +106,10 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    if spec.guest_config.xwayland && !spec.guest_config.wayland {
+        return Err("guest_config.xwayland requires guest_config.wayland to be enabled".to_string());
+    }
+
     if spec.gpu_drm != spec.guest_config.gpu {
         return Err(format!(
             "gpu_drm ({}) must match guest_config.gpu ({})",
@@ -427,6 +431,9 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 theme: None,
+                user_fonts: false,
+                user_themes: false,
+                xwayland: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -603,6 +610,14 @@ mod tests {
         enabled_valid.wl_proxy_binary_path = Some(wl_proxy);
         enabled_valid.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
         assert!(validate_vmm_launch_spec(&enabled_valid).is_ok());
+
+        let mut xwayland_without_wayland = sample_spec();
+        xwayland_without_wayland.guest_config.xwayland = true;
+        assert!(validate_vmm_launch_spec(&xwayland_without_wayland).is_err());
+
+        let mut xwayland_with_wayland = enabled_valid;
+        xwayland_with_wayland.guest_config.xwayland = true;
+        assert!(validate_vmm_launch_spec(&xwayland_with_wayland).is_ok());
     }
 
     #[test]

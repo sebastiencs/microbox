@@ -104,6 +104,9 @@ pub struct Profile {
     pub open_uri: bool,             // default: false
     pub notifications: bool,        // default: false
     pub file_chooser: bool,         // default: false
+    pub user_fonts: bool,           // default: false
+    pub user_themes: bool,          // default: false
+    pub xwayland: bool,             // default: false
 }
 
 impl Profile {
@@ -130,6 +133,9 @@ impl Profile {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
         }
     }
 }
@@ -339,6 +345,13 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         return Err(ProfileError::InvalidValue {
             field: "microphone",
             reason: "microphone requires audio #true".to_string(),
+        });
+    }
+
+    if profile.xwayland && !profile.wayland {
+        return Err(ProfileError::InvalidValue {
+            field: "xwayland",
+            reason: "xwayland requires wayland to be enabled".to_string(),
         });
     }
 
@@ -718,7 +731,8 @@ mod kdl_parser {
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
                 | "wayland" | "gpu" | "gpu-backend" | "clipboard" | "audio" | "microphone"
-                | "open-uri" | "notifications" | "file-chooser" => {
+                | "open-uri" | "notifications" | "file-chooser" | "user-fonts" | "user-themes"
+                | "xwayland" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -840,6 +854,15 @@ mod kdl_parser {
                         "file-chooser" => {
                             profile.file_chooser = single_bool_arg(node, "file-chooser")?;
                         }
+                        "user-fonts" => {
+                            profile.user_fonts = single_bool_arg(node, "user-fonts")?;
+                        }
+                        "user-themes" => {
+                            profile.user_themes = single_bool_arg(node, "user-themes")?;
+                        }
+                        "xwayland" => {
+                            profile.xwayland = single_bool_arg(node, "xwayland")?;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -897,6 +920,9 @@ mod tests {
         assert!(!minimal.open_uri);
         assert!(!minimal.notifications);
         assert!(!minimal.file_chooser);
+        assert!(!minimal.user_fonts);
+        assert!(!minimal.user_themes);
+        assert!(!minimal.xwayland);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -916,6 +942,9 @@ mod tests {
             open-uri #true
             notifications #true
             file-chooser #true
+            user-fonts #true
+            user-themes #true
+            xwayland #true
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -950,6 +979,9 @@ mod tests {
         assert!(full.open_uri);
         assert!(full.notifications);
         assert!(full.file_chooser);
+        assert!(full.user_fonts);
+        assert!(full.user_themes);
+        assert!(full.xwayland);
         assert_eq!(
             full.mounts,
             vec![
@@ -1006,6 +1038,9 @@ mod tests {
             "open-uri #true\nopen-uri #false",
             "notifications #true\nnotifications #false",
             "file-chooser #true\nfile-chooser #false",
+            "user-fonts #true\nuser-fonts #false",
+            "user-themes #true\nuser-themes #false",
+            "xwayland #true\nxwayland #false",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -1058,6 +1093,12 @@ mod tests {
             "notifications",
             "file-chooser \"true\"",
             "file-chooser",
+            "user-fonts \"true\"",
+            "user-fonts",
+            "user-themes \"true\"",
+            "user-themes",
+            "xwayland \"true\"",
+            "xwayland",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
@@ -1083,6 +1124,24 @@ mod tests {
         ));
         mic_no_audio.audio = true;
         validate_profile(&mic_no_audio).expect("microphone with audio #true validates");
+
+        let mut xwayland_no_wayland = parse_profile_kdl(
+            "xwayland-only",
+            r#"
+                command "/usr/bin/sh"
+                xwayland #true
+            "#,
+        )
+        .expect("xwayland without wayland parses before validation");
+        assert!(matches!(
+            validate_profile(&xwayland_no_wayland),
+            Err(ProfileError::InvalidValue {
+                field: "xwayland",
+                ..
+            })
+        ));
+        xwayland_no_wayland.wayland = true;
+        validate_profile(&xwayland_no_wayland).expect("xwayland with wayland #true validates");
 
         let bad_syntax = parse_profile_kdl("p", "vcpus \"not-an-int");
         assert!(matches!(bad_syntax, Err(ProfileError::KdlParse(_))));
