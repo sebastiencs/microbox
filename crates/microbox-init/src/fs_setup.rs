@@ -17,6 +17,12 @@ use crate::net::render_resolv_conf_for_network;
 
 pub const FEDORA_CA_BUNDLE: &str = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
 
+const FLATPAK_CA_BUNDLE: &str = "/usr/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
+const FLATPAK_VENUS_VK_ICD: &str =
+    "/usr/lib/x86_64-linux-gnu/GL/default/vulkan/icd.d/virtio_icd.x86_64.json";
+const FLATPAK_FONTS_DIR: &str = "/usr/etc/fonts";
+const FLATPAK_GL_PARENT: &str = "/usr/lib/x86_64-linux-gnu/GL";
+
 pub(crate) const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 pub(crate) const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
 const DEFAULT_TERM: &str = "xterm-256color";
@@ -97,7 +103,13 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
     env.insert("LOGNAME".to_string(), SANDBOX_USER.to_string());
     env.insert("PATH".to_string(), default_path);
     env.insert("TERM".to_string(), DEFAULT_TERM.to_string());
-    env.insert("SSL_CERT_FILE".to_string(), FEDORA_CA_BUNDLE.to_string());
+    let ssl_cert_file = if Path::new(FLATPAK_CA_BUNDLE).is_file() {
+        FLATPAK_CA_BUNDLE
+    } else {
+        FEDORA_CA_BUNDLE
+    };
+    env.insert("SSL_CERT_FILE".to_string(), ssl_cert_file.to_string());
+    env.insert("APPIMAGE_EXTRACT_AND_RUN".to_string(), "1".to_string());
 
     if let GuestNetworkConfig::AllowlistProxy { listen_port, .. } = cfg.network {
         let proxy_url = format!("http://127.0.0.1:{listen_port}");
@@ -152,6 +164,11 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         );
         if Path::new(VENUS_VK_ICD).is_file() {
             env.insert("VK_DRIVER_FILES".to_string(), VENUS_VK_ICD.to_string());
+        } else if Path::new(FLATPAK_VENUS_VK_ICD).is_file() {
+            env.insert(
+                "VK_DRIVER_FILES".to_string(),
+                FLATPAK_VENUS_VK_ICD.to_string(),
+            );
         }
     }
 
@@ -252,13 +269,27 @@ fn mount_fs(
 
 fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::Result<()> {
     let newroot = Path::new("/newroot");
+    let mut mounted_gl_tmpfs = false;
     for m in mounts {
         if m.target.starts_with("/run") != run_targets {
             continue;
         }
         let rel = m.target.strip_prefix("/").unwrap_or(&m.target);
         let target = newroot.join(rel);
-        fs::create_dir_all(&target)?;
+        if m.target.starts_with(FLATPAK_GL_PARENT)
+            && m.target != Path::new(FLATPAK_GL_PARENT)
+            && !mounted_gl_tmpfs
+        {
+            let gl_parent = newroot.join(FLATPAK_GL_PARENT.trim_start_matches('/'));
+            if !gl_parent.is_dir() {
+                fs::create_dir_all(&gl_parent)?;
+            }
+            mount_fs("tmpfs", &gl_parent, "tmpfs", 0, Some("size=1M,mode=0755"))?;
+            mounted_gl_tmpfs = true;
+        }
+        if !target.is_dir() {
+            fs::create_dir_all(&target)?;
+        }
         let mut flags: libc::c_ulong = 0;
         if m.read_only {
             flags |= libc::MS_RDONLY;
@@ -392,7 +423,6 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 "etc/pki/tls/certs",
                 "etc/ssl",
                 "etc/ssl/certs",
-                "etc/fonts",
                 "home",
                 "home/sandbox",
                 "proc",
@@ -463,13 +493,25 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 write_mode(&etc.join("ld.so.cache"), cache, 0o644)?;
             }
 
+            let ca_bundle_target = if newroot
+                .join("usr/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
+                .is_file()
+            {
+                FLATPAK_CA_BUNDLE
+            } else {
+                FEDORA_CA_BUNDLE
+            };
             for link_path in [
                 "etc/ssl/cert.pem",
                 "etc/pki/tls/cert.pem",
                 "etc/ssl/certs/ca-bundle.crt",
                 "etc/ssl/certs/ca-certificates.crt",
             ] {
-                unix_fs::symlink(FEDORA_CA_BUNDLE, newroot.join(link_path))?;
+                unix_fs::symlink(ca_bundle_target, newroot.join(link_path))?;
+            }
+
+            if newroot.join("usr/etc/fonts").is_dir() && !newroot.join("etc/fonts").exists() {
+                unix_fs::symlink(FLATPAK_FONTS_DIR, newroot.join("etc/fonts"))?;
             }
 
             if let Some(ref tz) = cfg.timezone_link {
@@ -1239,5 +1281,52 @@ mod tests {
         let fonts_conf = render_user_fonts_conf();
         assert!(fonts_conf.contains("<include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"));
         assert!(fonts_conf.contains("<dir>/run/microbox-user-share/fonts</dir>"));
+    }
+
+    #[test]
+    fn build_child_env_sets_appimage_extract_and_run_default() {
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: false,
+            network: GuestNetworkConfig::None,
+            wayland: false,
+            gpu: false,
+            gpu_backend: GpuBackend::Venus,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+            theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
+        };
+
+        let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            built.get("APPIMAGE_EXTRACT_AND_RUN").map(String::as_str),
+            Some("1")
+        );
+
+        cfg.env
+            .insert("APPIMAGE_EXTRACT_AND_RUN".to_string(), "0".to_string());
+        let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            overridden
+                .get("APPIMAGE_EXTRACT_AND_RUN")
+                .map(String::as_str),
+            Some("0")
+        );
     }
 }
