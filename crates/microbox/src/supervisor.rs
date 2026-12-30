@@ -401,6 +401,7 @@ pub fn build_launch_spec(
         has_ld_so_cache: ld_so_cache_path.is_some(),
         session_mode,
         network,
+        wayland: false,
     };
 
     Ok(VmmLaunchSpec {
@@ -414,6 +415,8 @@ pub fn build_launch_spec(
         console_log_path,
         net,
         vsock_proxy_socket,
+        wayland_socket: None,
+        wl_proxy_binary_path: None,
     })
 }
 
@@ -603,6 +606,7 @@ mod tests {
             env,
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            wayland: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -725,6 +729,7 @@ mod tests {
             env: BTreeMap::new(),
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            wayland: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -832,6 +837,7 @@ mod tests {
             env: BTreeMap::new(),
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            wayland: false,
         };
         let spec = build_launch_spec(
             &profile,

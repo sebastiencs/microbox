@@ -20,6 +20,8 @@ pub const GUEST_NET_IP: [u8; 4] = [192, 0, 2, 2];
 pub const GUEST_NET_MASK: [u8; 4] = [255, 255, 255, 0];
 pub const GUEST_NET_GATEWAY: [u8; 4] = [192, 0, 2, 1];
 pub const PASTA_DNS_FORWARD_IP: &str = "169.254.53.1";
+pub const GUEST_XDG_RUNTIME_DIR: &str = "/run/user/1000";
+pub const GUEST_WAYLAND_DISPLAY: &str = "wayland-0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -69,6 +71,8 @@ pub struct GuestLaunchConfig {
     pub session_mode: bool,
     #[serde(default)]
     pub network: GuestNetworkConfig,
+    #[serde(default)]
+    pub wayland: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +99,10 @@ pub struct VmmLaunchSpec {
     pub net: Option<VmmNetConfig>,
     #[serde(default)]
     pub vsock_proxy_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub wayland_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub wl_proxy_binary_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -134,6 +142,7 @@ mod tests {
             has_ld_so_cache: true,
             session_mode: false,
             network: GuestNetworkConfig::None,
+            wayland: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -165,12 +174,26 @@ mod tests {
             console_log_path: None,
             net: None,
             vsock_proxy_socket: None,
+            wayland_socket: None,
+            wl_proxy_binary_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
         let vmm_decoded: VmmLaunchSpec =
             serde_json::from_str(&vmm_json).expect("deserialize VmmLaunchSpec");
         assert_eq!(vmm_decoded, vmm_spec);
+
+        let mut wayland_vmm_spec = vmm_spec.clone();
+        wayland_vmm_spec.guest_config.wayland = true;
+        wayland_vmm_spec.wayland_socket =
+            Some(PathBuf::from("/run/user/1000/microbox/dev.wayland"));
+        wayland_vmm_spec.wl_proxy_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        let wayland_vmm_json =
+            serde_json::to_string(&wayland_vmm_spec).expect("serialize wayland VmmLaunchSpec");
+        let wayland_vmm_decoded: VmmLaunchSpec =
+            serde_json::from_str(&wayland_vmm_json).expect("deserialize wayland VmmLaunchSpec");
+        assert_eq!(wayland_vmm_decoded, wayland_vmm_spec);
 
         let custom_guest = GuestLaunchConfig {
             rootfs_mode: RootfsMode::Custom(PathBuf::from("/var/lib/oci/alpine")),
@@ -186,6 +209,7 @@ mod tests {
             has_ld_so_cache: false,
             session_mode: true,
             network: GuestNetworkConfig::None,
+            wayland: false,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -222,6 +246,7 @@ mod tests {
                 has_ld_so_cache: false,
                 session_mode: true,
                 network: network.clone(),
+                wayland: false,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -254,6 +279,7 @@ mod tests {
                     gateway: GUEST_NET_GATEWAY,
                     dns: GUEST_NET_GATEWAY,
                 },
+                wayland: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -263,6 +289,8 @@ mod tests {
                 mac: [0x02, 0x12, 0x34, 0x56, 0x78, 0x9a],
             }),
             vsock_proxy_socket: None,
+            wayland_socket: None,
+            wl_proxy_binary_path: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -292,12 +320,15 @@ mod tests {
                     listen_port: GUEST_PROXY_PORT,
                     vsock_port: VSOCK_PROXY_PORT,
                 },
+                wayland: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
             console_log_path: None,
             net: None,
             vsock_proxy_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.proxy")),
+            wayland_socket: None,
+            wl_proxy_binary_path: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

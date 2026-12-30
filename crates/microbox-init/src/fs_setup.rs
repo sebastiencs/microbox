@@ -420,6 +420,7 @@ mod tests {
             has_ld_so_cache: false,
             session_mode: false,
             network: GuestNetworkConfig::None,
+            wayland: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -469,6 +470,7 @@ mod tests {
                 listen_port: 3128,
                 vsock_port: 5001,
             },
+            wayland: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

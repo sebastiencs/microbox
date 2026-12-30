@@ -275,6 +275,7 @@ mod tests {
                 has_ld_so_cache: false,
                 session_mode: false,
                 network: GuestNetworkConfig::None,
+                wayland: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -286,6 +287,8 @@ mod tests {
             console_log_path: None,
             net: None,
             vsock_proxy_socket: None,
+            wayland_socket: None,
+            wl_proxy_binary_path: None,
         }
     }
 

@@ -78,6 +78,7 @@ pub struct Profile {
     pub env: BTreeMap<String, String>,
     pub network: NetworkMode, // default: Internet
     pub allow_hosts: Vec<String>,
+    pub wayland: bool, // default: false
 }
 
 impl Profile {
@@ -95,6 +96,7 @@ impl Profile {
             env: BTreeMap::new(),
             network: NetworkMode::Internet,
             allow_hosts: Vec::new(),
+            wayland: false,
         }
     }
 }
@@ -396,6 +398,11 @@ pub fn profile_proxy_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, Pro
     profile_runtime_file(runtime_dir, name, "proxy")
 }
 
+/// Returns the host-side Wayland security-context listener path `<runtime_dir>/<name>.wayland`.
+pub fn profile_wayland_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "wayland")
+}
+
 #[cfg(feature = "kdl")]
 mod kdl_parser {
     use super::*;
@@ -464,6 +471,24 @@ mod kdl_parser {
             .ok_or_else(|| ProfileError::InvalidValue {
                 field,
                 reason: "expected an integer argument".to_string(),
+            })
+    }
+
+    fn single_bool_arg(node: &KdlNode, field: &'static str) -> Result<bool, ProfileError> {
+        ensure_no_children(node, field)?;
+        let args = positional_entries(node, field)?;
+        if args.len() != 1 {
+            return Err(ProfileError::InvalidValue {
+                field,
+                reason: format!("expected 1 boolean argument, got {}", args.len()),
+            });
+        }
+        args[0]
+            .value()
+            .as_bool()
+            .ok_or_else(|| ProfileError::InvalidValue {
+                field,
+                reason: "expected a boolean argument".to_string(),
             })
     }
 
@@ -636,7 +661,8 @@ mod kdl_parser {
         for node in doc.nodes() {
             let directive = node.name().value();
             match directive {
-                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network" => {
+                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
+                | "wayland" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -706,6 +732,9 @@ mod kdl_parser {
                                 }
                             };
                         }
+                        "wayland" => {
+                            profile.wayland = single_bool_arg(node, "wayland")?;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -754,6 +783,7 @@ mod tests {
         assert!(minimal.env.is_empty());
         assert_eq!(minimal.network, NetworkMode::Internet);
         assert!(minimal.allow_hosts.is_empty());
+        assert!(!minimal.wayland);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -764,6 +794,7 @@ mod tests {
             home "/tmp/fake-home"
             network "allowlist"
             allow-hosts "api.anthropic.com" "*.github.com"
+            wayland #true
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -789,6 +820,7 @@ mod tests {
             full.allow_hosts,
             vec!["api.anthropic.com".to_string(), "*.github.com".to_string()]
         );
+        assert!(full.wayland);
         assert_eq!(
             full.mounts,
             vec![
@@ -836,6 +868,7 @@ mod tests {
             "rootfs \"host-filtered\"\nrootfs \"/tmp/r\"",
             "home \"/tmp/h1\"\nhome \"/tmp/h2\"",
             "network \"none\"\nnetwork \"internet\"",
+            "wayland #true\nwayland #false",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -853,6 +886,11 @@ mod tests {
             "workdir \"relative/path\"",
             "workdir \"/workspace/../escape\"",
             "workdir \"/workspace/./sub\"",
+            "wayland \"true\"",
+            "wayland 1",
+            "wayland",
+            "wayland #true #false",
+            "wayland #true { child 1; }",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
@@ -1002,6 +1040,10 @@ mod tests {
             profile_proxy_path(runtime_dir, "dev-box").unwrap(),
             PathBuf::from("/run/user/1000/microbox/dev-box.proxy")
         );
+        assert_eq!(
+            profile_wayland_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.wayland")
+        );
 
         for invalid in ["", ".", "..", "../escape", "foo/bar"] {
             assert!(profile_socket_path(runtime_dir, invalid).is_err());
@@ -1010,6 +1052,7 @@ mod tests {
             assert!(profile_log_path(runtime_dir, invalid).is_err());
             assert!(profile_passt_path(runtime_dir, invalid).is_err());
             assert!(profile_proxy_path(runtime_dir, invalid).is_err());
+            assert!(profile_wayland_path(runtime_dir, invalid).is_err());
         }
 
         let fallback = default_runtime_dir(1000);
