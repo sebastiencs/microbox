@@ -7,17 +7,18 @@ use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::path::Path;
 
 use microbox_core::{
-    GUEST_DBUS_SOCKET, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR,
-    GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend,
-    GuestLaunchConfig, GuestMount, GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
-    ThemeSnapshot,
+    GUEST_DBUS_SOCKET, GUEST_FONTCONFIG_FILE, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET,
+    GUEST_SHIM_BIN_DIR, GUEST_THEME_JSON_PATH, GUEST_USER_SHARE_DIR, GUEST_WAYLAND_DISPLAY,
+    GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount, GuestNetworkConfig,
+    RootfsMode, SANDBOX_HOME, SANDBOX_USER, ThemeSnapshot,
 };
 
 use crate::net::render_resolv_conf_for_network;
 
 pub const FEDORA_CA_BUNDLE: &str = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
 
-const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+pub(crate) const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+pub(crate) const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
 const DEFAULT_TERM: &str = "xterm-256color";
 
 /// Renders a minimal `/etc/passwd` containing `root` and the sandbox user.
@@ -149,7 +150,6 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
             "MESA_LOADER_DRIVER_OVERRIDE".to_string(),
             "zink".to_string(),
         );
-        const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
         if Path::new(VENUS_VK_ICD).is_file() {
             env.insert("VK_DRIVER_FILES".to_string(), VENUS_VK_ICD.to_string());
         }
@@ -178,6 +178,24 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         if let Some(cursor_size) = theme.cursor_size.filter(|&n| (1..=256).contains(&n)) {
             env.insert("XCURSOR_SIZE".to_string(), cursor_size.to_string());
         }
+    }
+
+    if cfg.user_themes || cfg.user_fonts {
+        env.insert(
+            "XDG_DATA_DIRS".to_string(),
+            format!("{GUEST_USER_SHARE_DIR}:/usr/local/share:/usr/share"),
+        );
+    }
+
+    if cfg.user_fonts {
+        env.insert(
+            "FONTCONFIG_FILE".to_string(),
+            GUEST_FONTCONFIG_FILE.to_string(),
+        );
+    }
+
+    if cfg.xwayland {
+        env.insert("DISPLAY".to_string(), ":0".to_string());
     }
 
     for (key, value) in &cfg.env {
@@ -300,6 +318,27 @@ pub fn write_pulse_client_conf() -> io::Result<()> {
     write_mode(
         Path::new(GUEST_PULSE_CLIENT_CONF),
         b"enable-shm = no\n",
+        0o644,
+    )
+}
+
+/// Renders `/run/microbox-fonts.conf` including system `/etc/fonts/fonts.conf` plus `/run/microbox-user-share/fonts`.
+pub fn render_user_fonts_conf() -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n\
+         <!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n\
+         <fontconfig>\n  \
+           <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n  \
+           <dir>{GUEST_USER_SHARE_DIR}/fonts</dir>\n\
+         </fontconfig>\n"
+    )
+}
+
+/// Writes `/run/microbox-fonts.conf` (`0o644`).
+pub fn write_user_fonts_conf() -> io::Result<()> {
+    write_mode(
+        Path::new(GUEST_FONTCONFIG_FILE),
+        render_user_fonts_conf().as_bytes(),
         0o644,
     )
 }
@@ -1109,5 +1148,89 @@ mod tests {
             overridden.get("XCURSOR_SIZE").map(String::as_str),
             Some("48")
         );
+    }
+
+    #[test]
+    fn build_child_env_sets_user_share_and_xwayland_vars() {
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: false,
+            network: GuestNetworkConfig::None,
+            wayland: false,
+            gpu: false,
+            gpu_backend: GpuBackend::Venus,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+            theme: None,
+            user_fonts: false,
+            user_themes: false,
+            xwayland: false,
+        };
+
+        let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert!(!base.contains_key("XDG_DATA_DIRS"));
+        assert!(!base.contains_key("FONTCONFIG_FILE"));
+        assert!(!base.contains_key("DISPLAY"));
+
+        cfg.user_themes = true;
+        let themes_only: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            themes_only.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/run/microbox-user-share:/usr/local/share:/usr/share")
+        );
+        assert!(!themes_only.contains_key("FONTCONFIG_FILE"));
+        assert!(!themes_only.contains_key("DISPLAY"));
+
+        cfg.user_themes = false;
+        cfg.user_fonts = true;
+        let fonts_only: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            fonts_only.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/run/microbox-user-share:/usr/local/share:/usr/share")
+        );
+        assert_eq!(
+            fonts_only.get("FONTCONFIG_FILE").map(String::as_str),
+            Some(GUEST_FONTCONFIG_FILE)
+        );
+        assert!(!fonts_only.contains_key("DISPLAY"));
+
+        cfg.xwayland = true;
+        let xwayland_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(xwayland_env.get("DISPLAY").map(String::as_str), Some(":0"));
+
+        cfg.env
+            .insert("XDG_DATA_DIRS".to_string(), "/custom/share".to_string());
+        cfg.env.insert(
+            "FONTCONFIG_FILE".to_string(),
+            "/custom/fonts.conf".to_string(),
+        );
+        cfg.env.insert("DISPLAY".to_string(), ":99".to_string());
+        let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            overridden.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/custom/share")
+        );
+        assert_eq!(
+            overridden.get("FONTCONFIG_FILE").map(String::as_str),
+            Some("/custom/fonts.conf")
+        );
+        assert_eq!(overridden.get("DISPLAY").map(String::as_str), Some(":99"));
+
+        let fonts_conf = render_user_fonts_conf();
+        assert!(fonts_conf.contains("<include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"));
+        assert!(fonts_conf.contains("<dir>/run/microbox-user-share/fonts</dir>"));
     }
 }
