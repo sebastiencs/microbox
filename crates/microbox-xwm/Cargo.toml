@@ -1,0 +1,16 @@
+[package]
+name = "microbox-xwm"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+libc = "0.2.192"
+tema-runner = { path = "../../../tema/crates/tema-runner" }
+x11rb = { version = "0.14.0", default-features = false }
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
