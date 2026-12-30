@@ -1,2 +1,3 @@
 /target
 crates/microbox-init/target
+crates/microbox-wl-proxy/target
