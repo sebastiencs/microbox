@@ -704,7 +704,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let portal_bin = dbus_portal_enabled
         .then(|| resolve_binary("microbox-portal", args.portal, "MICROBOX_PORTAL"))
         .transpose()?;
-    let portal_socket = portal_enabled
+    let portal_socket = dbus_portal_enabled
         .then(|| profile_portal_path(&runtime_dir, &profile.name))
         .transpose()?;
     let grants_dir = profile

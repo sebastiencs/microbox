@@ -425,12 +425,13 @@ pub fn build_launch_spec(
         ));
     }
     let portal_enabled = profile.open_uri || profile.notifications || profile.file_chooser;
-    if portal_enabled != portal_socket.is_some() {
+    let dbus_portal_enabled = profile.wayland || portal_enabled;
+    if dbus_portal_enabled != portal_socket.is_some() {
         return Err(SupervisorError::Protocol(
-            "portal_socket must be provided if and only if a portal bridge is enabled".to_string(),
+            "portal_socket must be provided if and only if wayland or a portal bridge is enabled"
+                .to_string(),
         ));
     }
-    let dbus_portal_enabled = profile.wayland || portal_enabled;
     if dbus_portal_enabled != portal_binary_path.is_some() {
         return Err(SupervisorError::Protocol(
             "portal_binary_path must be provided if and only if wayland or a portal bridge is enabled"
@@ -1249,6 +1250,7 @@ mod tests {
 
         let wl_sock = tmp.path().join("wl-box.wayland");
         let wl_proxy = PathBuf::from("/usr/libexec/microbox-wl-proxy");
+        let portal_sock = tmp.path().join("wl-box.portal");
         let portal_bin = PathBuf::from("/opt/microbox/microbox-portal");
 
         assert!(matches!(
@@ -1267,7 +1269,7 @@ mod tests {
                 None,
                 Some(wl_proxy.clone()),
                 None,
-                None,
+                Some(portal_sock.clone()),
                 None,
                 None,
                 Some(portal_bin.clone()),
@@ -1292,7 +1294,7 @@ mod tests {
                 Some(wl_sock.clone()),
                 None,
                 None,
-                None,
+                Some(portal_sock.clone()),
                 None,
                 None,
                 Some(portal_bin.clone()),
@@ -1317,10 +1319,35 @@ mod tests {
                 Some(wl_sock.clone()),
                 Some(wl_proxy.clone()),
                 None,
+                Some(portal_sock.clone()),
+                None,
+                None,
+                None,
+                &HostUserSharePaths::default(),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
                 None,
                 None,
                 None,
                 None,
+                Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
@@ -1341,7 +1368,7 @@ mod tests {
             Some(wl_sock.clone()),
             Some(wl_proxy.clone()),
             None,
-            None,
+            Some(portal_sock.clone()),
             None,
             None,
             Some(portal_bin.clone()),
@@ -1351,6 +1378,7 @@ mod tests {
         assert!(enabled_spec.guest_config.wayland);
         assert_eq!(enabled_spec.wayland_socket, Some(wl_sock.clone()));
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
+        assert_eq!(enabled_spec.vsock_portal_socket, Some(portal_sock.clone()));
         assert_eq!(enabled_spec.portal_binary_path, Some(portal_bin.clone()));
         assert!(!enabled_spec.guest_config.gpu);
         assert!(!enabled_spec.gpu_drm);
@@ -1378,7 +1406,7 @@ mod tests {
             Some(wl_sock.clone()),
             Some(wl_proxy.clone()),
             None,
-            None,
+            Some(portal_sock),
             None,
             None,
             Some(portal_bin),
@@ -1771,7 +1799,7 @@ mod tests {
             Some(tmp.path().join("wl.wayland")),
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy")),
             None,
-            None,
+            Some(tmp.path().join("wl.portal")),
             None,
             Some(sample_theme.clone()),
             Some(PathBuf::from("/opt/microbox/microbox-portal")),

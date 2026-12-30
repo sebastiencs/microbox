@@ -985,7 +985,7 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         )
         .map_err(|e| format!("start audio vsock relay: {e}"))?;
     }
-    if portal_enabled {
+    if dbus_portal_enabled {
         net::start_unix_to_vsock_relay(
             Path::new(GUEST_PORTAL_SOCKET),
             cfg.uid,

@@ -400,8 +400,8 @@ pub fn create_empty_staged_save_file(
     Ok((staged_name, guest_path))
 }
 
-/// Spawns a bounded `inotify` `IN_CLOSE_WRITE` watcher on `grants_dir` that copies
-/// `staged_name` out to `dest_host_file` whenever the guest closes it after writing.
+/// Spawns a bounded `inotify` `IN_CLOSE_WRITE | IN_MOVED_TO` watcher on `grants_dir` that copies
+/// `staged_name` out to `dest_host_file` whenever the guest closes it after writing or atomically renames it into place.
 pub fn spawn_save_file_inotify_watcher(
     grants_dir: PathBuf,
     staged_name: String,
@@ -431,7 +431,7 @@ pub fn spawn_save_file_inotify_watcher(
         libc::inotify_add_watch(
             inotify_fd.as_raw_fd(),
             grants_cstr.as_ptr(),
-            libc::IN_CLOSE_WRITE,
+            libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
         )
     };
     if wd < 0 {
@@ -519,8 +519,14 @@ pub fn spawn_save_file_inotify_watcher(
                     }
                     let raw_name = &buf[header_end..next_offset];
                     let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
-                    if (ev.mask & libc::IN_CLOSE_WRITE) != 0 && name == staged_name.as_bytes() {
-                        let _ = copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file);
+                    if (ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO)) != 0
+                        && name == staged_name.as_bytes()
+                    {
+                        if let Err(err) =
+                            copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file)
+                        {
+                            eprintln!("microbox: save-file copy-out failed for `{staged_name}`: {err}");
+                        }
                     }
                     if (ev.mask & libc::IN_IGNORED) != 0 {
                         break 'watcher;
@@ -2358,6 +2364,61 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         };
         assert!(copied, "timed out waiting for inotify copy-out to dest_file");
+
+        stop.store(true, Ordering::Release);
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let drained = loop {
+            if active_watchers.load(Ordering::Acquire) == 0 {
+                break true;
+            }
+            if Instant::now() >= drain_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(drained, "timed out waiting for active_watchers to drain to 0");
+    }
+
+    #[test]
+    fn save_file_watcher_captures_atomic_rename() {
+        let dir = TempDir::new("inotify-save-atomic");
+        let grants_dir = dir.path().join("grants");
+        let dest_dir = dir.path().join("dest");
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        let staged_name = "doc.txt".to_string();
+        let dest_host_file = dest_dir.join("out.txt");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        spawn_save_file_inotify_watcher(
+            grants_dir.clone(),
+            staged_name.clone(),
+            dest_host_file.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&active_watchers),
+        )
+        .expect("spawn inotify watcher");
+        assert_eq!(active_watchers.load(Ordering::Acquire), 1);
+
+        let tmp_path = grants_dir.join(".doc.txt.tmp");
+        fs::write(&tmp_path, b"atomic-content").expect("write temp file");
+        fs::rename(&tmp_path, grants_dir.join(&staged_name)).expect("atomic rename");
+
+        let copy_deadline = Instant::now() + Duration::from_secs(2);
+        let copied = loop {
+            if fs::read(&dest_host_file).ok().as_deref() == Some(b"atomic-content") {
+                break true;
+            }
+            if Instant::now() >= copy_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            copied,
+            "timed out waiting for inotify copy-out after atomic rename"
+        );
 
         stop.store(true, Ordering::Release);
         let drain_deadline = Instant::now() + Duration::from_secs(2);

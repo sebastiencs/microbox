@@ -134,13 +134,14 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
     let portal_enabled = spec.guest_config.open_uri
         || spec.guest_config.notifications
         || spec.guest_config.file_chooser;
-    if portal_enabled != spec.vsock_portal_socket.is_some() {
+    let dbus_portal_enabled = spec.guest_config.wayland || portal_enabled;
+    if dbus_portal_enabled != spec.vsock_portal_socket.is_some() {
         return Err(
-            "vsock_portal_socket must be set if and only if a portal bridge is enabled".to_string(),
+            "vsock_portal_socket must be set if and only if wayland or a portal bridge is enabled"
+                .to_string(),
         );
     }
 
-    let dbus_portal_enabled = spec.guest_config.wayland || portal_enabled;
     if dbus_portal_enabled != spec.portal_binary_path.is_some() {
         return Err(
             "portal_binary_path must be set if and only if wayland or a portal bridge is enabled"
@@ -608,8 +609,13 @@ mod tests {
         enabled_valid.guest_config.wayland = true;
         enabled_valid.wayland_socket = Some(wl_sock);
         enabled_valid.wl_proxy_binary_path = Some(wl_proxy);
+        enabled_valid.vsock_portal_socket = Some(PathBuf::from("/tmp/test.portal"));
         enabled_valid.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
         assert!(validate_vmm_launch_spec(&enabled_valid).is_ok());
+
+        let mut enabled_missing_portal_sock = enabled_valid.clone();
+        enabled_missing_portal_sock.vsock_portal_socket = None;
+        assert!(validate_vmm_launch_spec(&enabled_missing_portal_sock).is_err());
 
         let mut xwayland_without_wayland = sample_spec();
         xwayland_without_wayland.guest_config.xwayland = true;
@@ -640,6 +646,7 @@ mod tests {
         gpu_and_wayland.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
         gpu_and_wayland.wl_proxy_binary_path =
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        gpu_and_wayland.vsock_portal_socket = Some(PathBuf::from("/tmp/test.portal"));
         gpu_and_wayland.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
         gpu_and_wayland.guest_config.gpu = true;
         gpu_and_wayland.gpu_drm = true;
@@ -721,7 +728,16 @@ mod tests {
         wayland_missing_portal_bin.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
         wayland_missing_portal_bin.wl_proxy_binary_path =
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        wayland_missing_portal_bin.vsock_portal_socket = Some(portal_sock.clone());
         assert!(validate_vmm_launch_spec(&wayland_missing_portal_bin).is_err());
+
+        let mut wayland_missing_portal_sock = sample_spec();
+        wayland_missing_portal_sock.guest_config.wayland = true;
+        wayland_missing_portal_sock.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
+        wayland_missing_portal_sock.wl_proxy_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        wayland_missing_portal_sock.portal_binary_path = Some(portal_bin.clone());
+        assert!(validate_vmm_launch_spec(&wayland_missing_portal_sock).is_err());
 
         let mut open_uri_valid = sample_spec();
         open_uri_valid.guest_config.open_uri = true;
