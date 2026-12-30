@@ -15,13 +15,14 @@ use std::time::Duration;
 use microbox_core::{
     ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_READY_PATH, GUEST_PORTAL_SOCKET,
     GUEST_PULSE_SOCKET, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR,
-    GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
-    VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame, write_json_frame,
+    GpuBackend, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest,
+    PortalResponse, SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
+    write_json_frame,
 };
 
 use crate::fs_setup::{
-    build_child_env, mount_virtual_filesystems, path_to_cstring, pivot_to_newroot, setup_newroot,
-    to_cstring,
+    DEFAULT_PATH, VENUS_VK_ICD, build_child_env, mount_virtual_filesystems, path_to_cstring,
+    pivot_to_newroot, setup_newroot, to_cstring,
 };
 
 /// Ensures fds 0/1/2 are open before Rust's runtime runs `sanitize_standard_fds()`.
@@ -288,6 +289,7 @@ fn spawn_guest_daemon_and_wait_socket(
     name: &str,
     exe: &Path,
     args: &[&str],
+    env_vars: &[(&str, &str)],
     socket_path: &Path,
     uid: u32,
     gid: u32,
@@ -303,7 +305,15 @@ fn spawn_guest_daemon_and_wait_socket(
         .map(|s| s.as_ptr())
         .chain(std::iter::once(std::ptr::null()))
         .collect();
-    let envp_ptrs: [*const libc::c_char; 1] = [std::ptr::null()];
+    let mut env_cstrs = Vec::with_capacity(env_vars.len());
+    for (k, v) in env_vars {
+        env_cstrs.push(to_cstring(&format!("{k}={v}"))?);
+    }
+    let envp_ptrs: Vec<*const libc::c_char> = env_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
 
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
@@ -402,9 +412,49 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
         "microbox-wl-proxy",
         Path::new(WL_PROXY_BIN),
         &["--socket", socket_str, "--clipboard", clipboard_arg],
+        &[],
         &socket_path,
         uid,
         gid,
+    )
+}
+
+fn start_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<()> {
+    const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
+    const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
+    const X11_SOCKET_PATH: &str = "/tmp/.X11-unix/X0";
+
+    let bin = Path::new(XWAYLAND_BIN);
+    if !bin.is_file() {
+        eprintln!("microbox-init: warning: {XWAYLAND_BIN} not found; skipping rootless Xwayland");
+        return Ok(());
+    }
+
+    let x11_dir = Path::new(X11_UNIX_DIR);
+    fs::create_dir_all(x11_dir)?;
+    fs::set_permissions(x11_dir, fs::Permissions::from_mode(0o1777))?;
+
+    let mut env_vars = vec![
+        ("HOME", SANDBOX_HOME),
+        ("PATH", DEFAULT_PATH),
+        ("XDG_RUNTIME_DIR", GUEST_XDG_RUNTIME_DIR),
+        ("WAYLAND_DISPLAY", GUEST_WAYLAND_DISPLAY),
+    ];
+    if cfg.gpu && cfg.gpu_backend == GpuBackend::Venus {
+        env_vars.push(("MESA_LOADER_DRIVER_OVERRIDE", "zink"));
+        if Path::new(VENUS_VK_ICD).is_file() {
+            env_vars.push(("VK_DRIVER_FILES", VENUS_VK_ICD));
+        }
+    }
+
+    spawn_guest_daemon_and_wait_socket(
+        "Xwayland",
+        bin,
+        &[":0", "-rootless", "-noreset", "-nolisten", "tcp"],
+        &env_vars,
+        Path::new(X11_SOCKET_PATH),
+        cfg.uid,
+        cfg.gid,
     )
 }
 
@@ -428,6 +478,7 @@ fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<bool> {
         "dbus-daemon",
         bin,
         &[&config_flag, "--nofork"],
+        &[],
         Path::new(GUEST_DBUS_SOCKET),
         uid,
         gid,
@@ -464,6 +515,7 @@ fn start_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<()> {
         "microbox-portal",
         Path::new(PORTAL_BIN),
         &args,
+        &[],
         Path::new(GUEST_PORTAL_READY_PATH),
         cfg.uid,
         cfg.gid,
@@ -555,6 +607,13 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     if cfg.wayland {
         start_guest_wayland_proxy(cfg.uid, cfg.gid, cfg.clipboard)
             .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;
+    }
+    if cfg.user_fonts {
+        fs_setup::write_user_fonts_conf()
+            .map_err(|e| format!("write_user_fonts_conf: {e}"))?;
+    }
+    if cfg.xwayland {
+        start_guest_xwayland(&cfg).map_err(|e| format!("start_guest_xwayland: {e}"))?;
     }
     if cfg.audio {
         fs_setup::write_pulse_client_conf().map_err(|e| format!("write_pulse_client_conf: {e}"))?;
