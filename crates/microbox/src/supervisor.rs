@@ -357,6 +357,7 @@ pub fn build_launch_spec(
     grants_dir: Option<PathBuf>,
     host_theme: Option<ThemeSnapshot>,
     portal_binary_path: Option<PathBuf>,
+    xwm_binary_path: Option<PathBuf>,
     host_user_share: &HostUserSharePaths,
     flatpak: Option<&crate::flatpak::ResolvedFlatpak>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
@@ -563,6 +564,11 @@ pub fn build_launch_spec(
                 .to_string(),
         ));
     }
+    if profile.xwayland != xwm_binary_path.is_some() {
+        return Err(SupervisorError::Protocol(
+            "xwm_binary_path must be provided if and only if xwayland is enabled".to_string(),
+        ));
+    }
     if profile.file_chooser != grants_dir.is_some() {
         return Err(SupervisorError::Protocol(
             "grants_dir must be provided if and only if file_chooser is enabled".to_string(),
@@ -695,6 +701,7 @@ pub fn build_launch_spec(
         vsock_portal_socket: portal_socket,
         grants_dir,
         portal_binary_path,
+        xwm_binary_path,
     })
 }
 
@@ -925,6 +932,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1069,6 +1077,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1141,6 +1150,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1190,6 +1200,7 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
             None,
             None,
             None,
@@ -1263,6 +1274,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1280,6 +1292,7 @@ mod tests {
             Some(tmp.path().join("a.vsock")),
             None,
             Some(tmp.path().join("a.passt")),
+            None,
             None,
             None,
             None,
@@ -1335,6 +1348,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1353,6 +1367,7 @@ mod tests {
             None,
             None,
             Some(tmp.path().join("b.proxy")),
+            None,
             None,
             None,
             None,
@@ -1414,6 +1429,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1440,6 +1456,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1463,6 +1480,7 @@ mod tests {
                 Some(wl_proxy.clone()),
                 None,
                 Some(portal_sock.clone()),
+                None,
                 None,
                 None,
                 None,
@@ -1492,6 +1510,35 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                None,
+                &HostUserSharePaths::default(),
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        let xwm_bin = PathBuf::from("/opt/microbox/microbox-xwm");
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
+                None,
+                Some(portal_sock.clone()),
+                None,
+                None,
+                Some(portal_bin.clone()),
+                Some(xwm_bin.clone()),
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1517,6 +1564,7 @@ mod tests {
             None,
             None,
             Some(portal_bin.clone()),
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1526,6 +1574,7 @@ mod tests {
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
         assert_eq!(enabled_spec.vsock_portal_socket, Some(portal_sock.clone()));
         assert_eq!(enabled_spec.portal_binary_path, Some(portal_bin.clone()));
+        assert_eq!(enabled_spec.xwm_binary_path, None);
         assert!(!enabled_spec.guest_config.gpu);
         assert!(!enabled_spec.gpu_drm);
         assert_eq!(enabled_spec.guest_config.gpu_backend, GpuBackend::Venus);
@@ -1537,6 +1586,33 @@ mod tests {
 
         profile.gpu = true;
         profile.clipboard = ClipboardPolicy::Bidirectional;
+        profile.xwayland = true;
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
+                None,
+                Some(portal_sock.clone()),
+                None,
+                None,
+                Some(portal_bin.clone()),
+                None,
+                &HostUserSharePaths::default(),
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
         let gpu_wayland_spec = build_launch_spec(
             &profile,
             &home,
@@ -1556,11 +1632,14 @@ mod tests {
             None,
             None,
             Some(portal_bin),
+            Some(xwm_bin.clone()),
             &HostUserSharePaths::default(),
             None,
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
+        assert!(gpu_wayland_spec.guest_config.xwayland);
+        assert_eq!(gpu_wayland_spec.xwm_binary_path, Some(xwm_bin));
         assert!(gpu_wayland_spec.guest_config.gpu);
         assert!(gpu_wayland_spec.gpu_drm);
         assert_eq!(gpu_wayland_spec.guest_config.gpu_backend, GpuBackend::Venus);
@@ -1571,6 +1650,7 @@ mod tests {
         );
 
         profile.wayland = false;
+        profile.xwayland = false;
         profile.gpu_backend = GpuBackend::Drm;
         profile.clipboard = ClipboardPolicy::Disabled;
         let disabled_spec = build_launch_spec(
@@ -1587,6 +1667,7 @@ mod tests {
             None,
             Some(wl_sock),
             Some(wl_proxy),
+            None,
             None,
             None,
             None,
@@ -1653,6 +1734,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1678,6 +1760,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1703,6 +1786,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1726,6 +1810,7 @@ mod tests {
                 Some(audio_sock.clone()),
                 Some(portal_sock.clone()),
                 Some(grants_dir.clone()),
+                None,
                 None,
                 None,
                 &HostUserSharePaths::default(),
@@ -1757,6 +1842,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1779,6 +1865,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_sock.clone()),
+                None,
                 None,
                 None,
                 None,
@@ -1807,6 +1894,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 None,
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1832,6 +1920,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                None,
                 &HostUserSharePaths::default(),
                 None,
             ),
@@ -1857,6 +1946,7 @@ mod tests {
             Some(grants_dir.clone()),
             None,
             Some(portal_bin.clone()),
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1933,6 +2023,7 @@ mod tests {
             None,
             Some(sample_theme.clone()),
             None,
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1961,6 +2052,7 @@ mod tests {
             None,
             Some(sample_theme.clone()),
             Some(PathBuf::from("/opt/microbox/microbox-portal")),
+            None,
             &HostUserSharePaths::default(),
             None,
         )
@@ -1999,6 +2091,7 @@ mod tests {
             None,
             &HostEtcPaths::default(),
             false,
+            None,
             None,
             None,
             None,
@@ -2066,6 +2159,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &host_user_share,
             None,
         )
@@ -2097,6 +2191,7 @@ mod tests {
             None,
             &HostEtcPaths::default(),
             false,
+            None,
             None,
             None,
             None,
@@ -2184,6 +2279,7 @@ mod tests {
             None,
             None,
             Some(PathBuf::from("/opt/microbox/microbox-portal")),
+            None,
             &HostUserSharePaths::default(),
             Some(&resolved),
         )

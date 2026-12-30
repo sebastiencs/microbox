@@ -330,6 +330,11 @@ pub fn stage_portal_binary(portal_bytes: &[u8]) -> io::Result<()> {
     write_mode(Path::new("/newroot/run/microbox-portal"), portal_bytes, 0o755)
 }
 
+/// Stages the static `microbox-xwm` binary into `/newroot/run/microbox-xwm` (`0o755`).
+pub fn stage_xwm_binary(xwm_bytes: &[u8]) -> io::Result<()> {
+    write_mode(Path::new("/newroot/run/microbox-xwm"), xwm_bytes, 0o755)
+}
+
 /// Writes serialized `ThemeSnapshot` JSON to `/run/microbox-theme.json` (`0o644`).
 pub fn write_theme_json(theme: &ThemeSnapshot) -> io::Result<()> {
     let bytes = serde_json::to_vec(theme).map_err(io::Error::other)?;
