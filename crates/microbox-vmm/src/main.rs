@@ -301,9 +301,9 @@ mod tests {
     use std::path::PathBuf;
 
     use microbox_core::{
-        GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
-        RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
-        VmmNetConfig,
+        ClipboardPolicy, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
+        GuestLaunchConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT,
+        VmmFsShare, VmmNetConfig,
     };
 
     use super::*;
@@ -330,6 +330,7 @@ mod tests {
                 network: GuestNetworkConfig::None,
                 wayland: false,
                 gpu: false,
+                clipboard: ClipboardPolicy::FocusedPaste,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),

@@ -838,7 +838,9 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microbox_core::{GuestNetworkConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID};
+    use microbox_core::{
+        ClipboardPolicy, GuestNetworkConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -876,6 +878,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let mut param_env = BTreeMap::new();

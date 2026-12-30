@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::RootfsMode;
+use crate::profile::{ClipboardPolicy, RootfsMode};
 
 pub const SANDBOX_UID: u32 = 1000;
 pub const SANDBOX_GID: u32 = 1000;
@@ -75,6 +75,8 @@ pub struct GuestLaunchConfig {
     pub wayland: bool,
     #[serde(default)]
     pub gpu: bool,
+    #[serde(default)]
+    pub clipboard: ClipboardPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +150,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -203,6 +206,7 @@ mod tests {
 
         let mut gpu_vmm_spec = wayland_vmm_spec.clone();
         gpu_vmm_spec.guest_config.gpu = true;
+        gpu_vmm_spec.guest_config.clipboard = ClipboardPolicy::Bidirectional;
         gpu_vmm_spec.gpu_drm = true;
         let gpu_vmm_json =
             serde_json::to_string(&gpu_vmm_spec).expect("serialize gpu VmmLaunchSpec");
@@ -211,6 +215,21 @@ mod tests {
         assert_eq!(gpu_vmm_decoded, gpu_vmm_spec);
         assert!(gpu_vmm_decoded.guest_config.gpu);
         assert!(gpu_vmm_decoded.gpu_drm);
+        assert_eq!(
+            gpu_vmm_decoded.guest_config.clipboard,
+            ClipboardPolicy::Bidirectional
+        );
+
+        for policy in [
+            ClipboardPolicy::FocusedPaste,
+            ClipboardPolicy::Bidirectional,
+            ClipboardPolicy::Disabled,
+        ] {
+            let policy_json = serde_json::to_string(&policy).expect("serialize ClipboardPolicy");
+            let policy_decoded: ClipboardPolicy =
+                serde_json::from_str(&policy_json).expect("deserialize ClipboardPolicy");
+            assert_eq!(policy_decoded, policy);
+        }
 
         let custom_guest = GuestLaunchConfig {
             rootfs_mode: RootfsMode::Custom(PathBuf::from("/var/lib/oci/alpine")),
@@ -228,6 +247,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -266,6 +286,7 @@ mod tests {
                 network: network.clone(),
                 wayland: false,
                 gpu: false,
+                clipboard: ClipboardPolicy::FocusedPaste,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -300,6 +321,7 @@ mod tests {
                 },
                 wayland: false,
                 gpu: false,
+                clipboard: ClipboardPolicy::FocusedPaste,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -343,6 +365,7 @@ mod tests {
                 },
                 wayland: false,
                 gpu: false,
+                clipboard: ClipboardPolicy::FocusedPaste,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),

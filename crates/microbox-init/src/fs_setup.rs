@@ -400,7 +400,7 @@ pub fn pivot_to_newroot() -> io::Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use microbox_core::{SANDBOX_GID, SANDBOX_UID};
+    use microbox_core::{ClipboardPolicy, SANDBOX_GID, SANDBOX_UID};
 
     use super::*;
 
@@ -443,6 +443,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -494,6 +495,7 @@ mod tests {
             },
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -544,6 +546,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

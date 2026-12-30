@@ -5,9 +5,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
-    GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID,
-    SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    ClipboardPolicy, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
+    GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
+    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
+    VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -421,6 +422,7 @@ pub fn build_launch_spec(
         network,
         wayland: profile.wayland,
         gpu: profile.gpu,
+        clipboard: ClipboardPolicy::FocusedPaste,
     };
 
     Ok(VmmLaunchSpec {
@@ -628,6 +630,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let host_etc = HostEtcPaths {
@@ -754,6 +757,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
 
         let host_etc = HostEtcPaths {
@@ -867,6 +871,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         };
         let spec = build_launch_spec(
             &profile,

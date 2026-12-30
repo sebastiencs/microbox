@@ -65,6 +65,15 @@ pub enum NetworkMode {
     Allowlist,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardPolicy {
+    #[default]
+    FocusedPaste,
+    Bidirectional,
+    Disabled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
@@ -78,8 +87,9 @@ pub struct Profile {
     pub env: BTreeMap<String, String>,
     pub network: NetworkMode, // default: Internet
     pub allow_hosts: Vec<String>,
-    pub wayland: bool, // default: false
-    pub gpu: bool,     // default: false
+    pub wayland: bool,              // default: false
+    pub gpu: bool,                  // default: false
+    pub clipboard: ClipboardPolicy, // default: FocusedPaste
 }
 
 impl Profile {
@@ -99,6 +109,7 @@ impl Profile {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
         }
     }
 }
@@ -664,7 +675,7 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "wayland" | "gpu" => {
+                | "wayland" | "gpu" | "clipboard" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -740,6 +751,22 @@ mod kdl_parser {
                         "gpu" => {
                             profile.gpu = single_bool_arg(node, "gpu")?;
                         }
+                        "clipboard" => {
+                            let val = single_string_arg(node, "clipboard")?;
+                            profile.clipboard = match val {
+                                "focused-paste" => ClipboardPolicy::FocusedPaste,
+                                "bidirectional" => ClipboardPolicy::Bidirectional,
+                                "disabled" => ClipboardPolicy::Disabled,
+                                other => {
+                                    return Err(ProfileError::InvalidValue {
+                                        field: "clipboard",
+                                        reason: format!(
+                                            "unknown clipboard policy `{other}` (expected focused-paste, bidirectional, or disabled)"
+                                        ),
+                                    });
+                                }
+                            };
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -790,6 +817,7 @@ mod tests {
         assert!(minimal.allow_hosts.is_empty());
         assert!(!minimal.wayland);
         assert!(!minimal.gpu);
+        assert_eq!(minimal.clipboard, ClipboardPolicy::FocusedPaste);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -802,6 +830,7 @@ mod tests {
             allow-hosts "api.anthropic.com" "*.github.com"
             wayland #true
             gpu #true
+            clipboard "bidirectional"
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -829,6 +858,7 @@ mod tests {
         );
         assert!(full.wayland);
         assert!(full.gpu);
+        assert_eq!(full.clipboard, ClipboardPolicy::Bidirectional);
         assert_eq!(
             full.mounts,
             vec![
@@ -878,6 +908,7 @@ mod tests {
             "network \"none\"\nnetwork \"internet\"",
             "wayland #true\nwayland #false",
             "gpu #true\ngpu #false",
+            "clipboard \"focused-paste\"\nclipboard \"disabled\"",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -905,6 +936,12 @@ mod tests {
             "gpu",
             "gpu #true #false",
             "gpu #true { child 1; }",
+            "clipboard \"always\"",
+            "clipboard 1",
+            "clipboard #true",
+            "clipboard",
+            "clipboard \"disabled\" \"bidirectional\"",
+            "clipboard \"disabled\" { child 1; }",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
