@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 gpu-drm = ["krun/gpu-virglrenderer"]
+gpu-virgl = ["gpu-drm"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
