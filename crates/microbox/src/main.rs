@@ -9,6 +9,7 @@ mod session_client;
 mod session_daemon;
 mod supervisor;
 mod theme;
+mod tray_bridge;
 mod wayland_ctx;
 mod wayland_dnd_proxy;
 
