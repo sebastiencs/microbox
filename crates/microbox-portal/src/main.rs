@@ -9,6 +9,7 @@ use microbox_core::proto::{
     PortalRequest, PortalResponse, SettingValue, read_json_frame, write_json_frame,
 };
 use microbox_core::spec::ThemeSnapshot;
+use microbox_portal::secrets_store::SecretStore;
 use tema_dbus::address::BusAddress;
 use tema_dbus::bridge::{command_bridge, CommandSender};
 use tema_dbus::bus::{
@@ -29,19 +30,21 @@ use tema_runner::{
 };
 
 mod portal_io;
+mod secrets_dbus;
 
 use crate::portal_io::{
     encode_file_uri, extract_oauth_redirect_port, load_theme_best_effort, parse_args,
     portal_roundtrip, replay_oauth_callback_to_guest, signal_ready_fd, write_ready_file,
 };
 
-struct PortalState {
+pub(crate) struct PortalState {
     pending_replies: BTreeMap<u64, ReplyHandle<PortalState>>,
     next_seq: u64,
     cmd_tx: CommandSender<PortalCommand>,
     portal_sock: PathBuf,
     pub settings: SettingsStore,
     portal_notifications: BTreeMap<String, u32>,
+    pub(crate) secrets: Option<secrets_dbus::SecretsRuntime>,
 }
 
 impl RunnerState for PortalState {
@@ -113,6 +116,7 @@ impl Model for PortalAppModel {
         match action {
             PortalAppAction::MethodCall(received) => {
                 self.server.dispatch_method_call(state, received, dispatcher);
+                secrets_dbus::flush_secret_ops(&mut self.server, state);
             }
             PortalAppAction::NameAcquired(res) => {
                 let msg = res.map_err(|err| {
@@ -1130,6 +1134,14 @@ fn spawn_settings_subscriber(portal_sock: PathBuf, cmd_tx: CommandSender<PortalC
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args_os())?;
     let theme = load_theme_best_effort(args.theme_json.as_deref());
+    let secrets = match args.secrets_dir {
+        Some(ref dir) => {
+            let store = SecretStore::load_or_init(dir)
+                .map_err(|e| format!("init secret store {}: {e}", dir.display()))?;
+            Some(secrets_dbus::SecretsRuntime::new(store))
+        }
+        None => None,
+    };
 
     let conn_id = DbusConnectionId::new(1);
     let addr = BusAddress::UnixPath(args.bus.clone());
@@ -1191,6 +1203,10 @@ fn run() -> Result<(), String> {
     if args.notifications {
         names.push("org.freedesktop.Notifications");
     }
+    if let Some(ref rt) = secrets {
+        secrets_dbus::export_initial_secret_objects(&mut server, rt);
+        names.push(secrets_dbus::SECRETS_BUS_NAME);
+    }
 
     let app_model = PortalAppModel {
         conn_id,
@@ -1207,6 +1223,7 @@ fn run() -> Result<(), String> {
         portal_sock: args.portal_sock.clone(),
         settings: SettingsStore::from_theme(theme.as_ref()),
         portal_notifications: BTreeMap::new(),
+        secrets,
     };
 
     let mut runner = Runner::with_state(state);
@@ -1503,6 +1520,7 @@ mod tests {
             portal_sock: PathBuf::from("/tmp/portal.sock"),
             settings: SettingsStore::from_theme(None),
             portal_notifications: BTreeMap::new(),
+            secrets: None,
         };
 
         let handler = PortalNotificationHandler;

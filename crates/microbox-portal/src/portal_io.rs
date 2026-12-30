@@ -20,6 +20,7 @@ pub(crate) struct CliArgs {
     pub(crate) theme_json: Option<PathBuf>,
     pub(crate) ready_file: Option<PathBuf>,
     pub(crate) ready_fd: Option<RawFd>,
+    pub(crate) secrets_dir: Option<PathBuf>,
     pub(crate) open_uri: bool,
     pub(crate) notifications: bool,
     pub(crate) file_chooser: bool,
@@ -38,6 +39,7 @@ where
     let mut theme_json: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
     let mut ready_fd: Option<RawFd> = None;
+    let mut secrets_dir: Option<PathBuf> = None;
     let mut open_uri = false;
     let mut notifications = false;
     let mut file_chooser = false;
@@ -82,6 +84,12 @@ where
                 }
                 ready_fd = Some(fd);
             }
+            "--secrets-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --secrets-dir".to_string())?;
+                secrets_dir = Some(PathBuf::from(val));
+            }
             "--open-uri" => open_uri = true,
             "--notifications" => notifications = true,
             "--file-chooser" => file_chooser = true,
@@ -99,6 +107,7 @@ where
         theme_json,
         ready_file,
         ready_fd,
+        secrets_dir,
         open_uri,
         notifications,
         file_chooser,
@@ -350,10 +359,21 @@ mod tests {
 
         let parsed = parse_args(base).expect("parse without --ready-fd");
         assert_eq!(parsed.ready_fd, None);
+        assert_eq!(parsed.secrets_dir, None);
 
-        let parsed = parse_args(base.into_iter().chain(["--ready-fd", "3"]))
-            .expect("parse valid --ready-fd 3");
+        let parsed = parse_args(base.into_iter().chain([
+            "--ready-fd",
+            "3",
+            "--secrets-dir",
+            "/home/sandbox/.local/share/microbox-secrets",
+        ]))
+        .expect("parse valid --ready-fd 3 and --secrets-dir");
         assert_eq!(parsed.ready_fd, Some(3));
+        assert_eq!(
+            parsed.secrets_dir,
+            Some(PathBuf::from("/home/sandbox/.local/share/microbox-secrets"))
+        );
+        assert!(parse_args(base.into_iter().chain(["--secrets-dir"])).is_err());
 
         for bad in ["0", "1", "2", "-1", "abc", ""] {
             assert!(

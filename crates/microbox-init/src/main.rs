@@ -862,6 +862,8 @@ fn spawn_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<Option<Pendi
         GUEST_DBUS_SOCKET,
         "--portal-sock",
         GUEST_PORTAL_SOCKET,
+        "--secrets-dir",
+        "/home/sandbox/.local/share/microbox-secrets",
     ];
     if cfg.theme.is_some() {
         args.push("--theme-json");
