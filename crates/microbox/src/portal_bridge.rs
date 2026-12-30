@@ -2268,6 +2268,7 @@ fn handle_portal_request(
         PortalRequest::SubscribeSettings => {
             err_resp("subscribe-settings must be handled on connection")
         }
+        PortalRequest::TraySubscribe => err_resp("tray-subscribe must be handled on connection"),
         PortalRequest::OAuthResponse { .. } => {
             err_resp("unexpected oauth-response outside active OAuth relay")
         }

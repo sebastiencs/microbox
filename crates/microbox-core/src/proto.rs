@@ -207,9 +207,369 @@ pub enum PortalRequest {
         current_filter: Option<FileFilter>,
     },
     SubscribeSettings,
+    TraySubscribe,
     OAuthResponse {
         response: Vec<u8>,
     },
+}
+
+pub const MAX_TRAY_ITEMS: usize = 32;
+pub const MAX_TRAY_PIXMAPS_PER_ITEM: usize = 2;
+pub const MAX_TRAY_PIXMAP_DIM: i32 = 128;
+pub const MAX_TRAY_PIXMAP_BYTES: usize = 64 * 1024;
+pub const MAX_TRAY_MENU_DEPTH: usize = 8;
+pub const MAX_TRAY_MENU_NODES: usize = 256;
+pub const MAX_TRAY_ICON_DATA_BYTES: usize = 32 * 1024;
+pub const MAX_TRAY_MENU_TOTAL_ICON_BYTES: usize = 256 * 1024;
+pub const MAX_TRAY_STR_LEN: usize = 512;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_neg_one() -> i32 {
+    -1
+}
+
+mod serde_base64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub(super) fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+
+            out.push(TABLE[(triple >> 18) & 0x3f] as char);
+            out.push(TABLE[(triple >> 12) & 0x3f] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(triple >> 6) & 0x3f] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[triple & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn decode_char(b: u8) -> Result<u8, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character"),
+        }
+    }
+
+    pub(super) fn decode(s: &str) -> Result<Vec<u8>, &'static str> {
+        let raw = s.as_bytes();
+        if raw.len() % 4 != 0 {
+            return Err("invalid base64 length");
+        }
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let pad = if raw[raw.len() - 1] == b'=' {
+            if raw[raw.len() - 2] == b'=' {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+
+        let mut out = Vec::with_capacity((raw.len() / 4) * 3 - pad);
+        let (chunks, _) = raw.as_chunks::<4>();
+        let last_idx = chunks.len() - 1;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let v0 = decode_char(chunk[0])?;
+            let v1 = decode_char(chunk[1])?;
+            let is_last = idx == last_idx;
+
+            let v2 = if is_last && pad == 2 {
+                if chunk[2] != b'=' {
+                    return Err("invalid base64 padding");
+                }
+                0
+            } else {
+                decode_char(chunk[2])?
+            };
+
+            let v3 = if is_last && pad >= 1 {
+                if chunk[3] != b'=' {
+                    return Err("invalid base64 padding");
+                }
+                0
+            } else {
+                decode_char(chunk[3])?
+            };
+
+            let triple =
+                ((v0 as u32) << 18) | ((v1 as u32) << 12) | ((v2 as u32) << 6) | (v3 as u32);
+            out.push(((triple >> 16) & 0xff) as u8);
+            if !(is_last && pad == 2) {
+                out.push(((triple >> 8) & 0xff) as u8);
+            }
+            if !(is_last && pad >= 1) {
+                out.push((triple & 0xff) as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        decode(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_opt_base64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => serializer.serialize_some(&super::serde_base64::encode(b)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            Some(s) => super::serde_base64::decode(&s)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayPixmap {
+    pub width: i32,
+    pub height: i32,
+    #[serde(with = "serde_base64")]
+    pub argb32: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayItemSnapshot {
+    pub item_id: u64,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub icon_name: String,
+    #[serde(default)]
+    pub icon_pixmap: Vec<TrayPixmap>,
+    #[serde(default)]
+    pub attention_icon_name: String,
+    #[serde(default)]
+    pub attention_icon_pixmap: Vec<TrayPixmap>,
+    #[serde(default)]
+    pub tooltip_title: String,
+    #[serde(default)]
+    pub tooltip_body: String,
+    #[serde(default)]
+    pub has_menu: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayMenuNode {
+    pub id: i32,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub is_separator: bool,
+    #[serde(default)]
+    pub toggle_type: Option<String>,
+    #[serde(default = "default_neg_one")]
+    pub toggle_state: i32,
+    #[serde(default)]
+    pub icon_name: Option<String>,
+    #[serde(default, with = "serde_opt_base64")]
+    pub icon_data: Option<Vec<u8>>,
+    #[serde(default)]
+    pub shortcut: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub children_display: Option<String>,
+    #[serde(default)]
+    pub children: Vec<TrayMenuNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TrayGuestMsg {
+    UpsertItem(TrayItemSnapshot),
+    RemoveItem { item_id: u64 },
+    MenuLayoutUpdated { item_id: u64, revision: u32 },
+    MenuLayoutReply { req_id: u64, revision: u32, root: Option<TrayMenuNode> },
+    MenuAboutToShowReply { req_id: u64, need_update: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TrayHostMsg {
+    Activate { item_id: u64, x: i32, y: i32 },
+    SecondaryActivate { item_id: u64, x: i32, y: i32 },
+    Scroll { item_id: u64, delta: i32, orientation: String },
+    MenuAboutToShow { req_id: u64, item_id: u64, menu_item_id: i32 },
+    MenuGetLayout { req_id: u64, item_id: u64, parent_id: i32, recursion_depth: i32 },
+    MenuEvent { item_id: u64, menu_item_id: i32, event_id: String, timestamp: u32 },
+}
+
+pub fn sanitize_tray_str(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(' '),
+            c if c == '\0' || c.is_control() => None,
+            c => Some(c),
+        })
+        .take(MAX_TRAY_STR_LEN)
+        .collect()
+}
+
+pub fn sanitize_tray_pixmap(pm: &TrayPixmap) -> Option<TrayPixmap> {
+    if pm.width < 1
+        || pm.width > MAX_TRAY_PIXMAP_DIM
+        || pm.height < 1
+        || pm.height > MAX_TRAY_PIXMAP_DIM
+    {
+        return None;
+    }
+    let expected = (pm.width as usize)
+        .checked_mul(pm.height as usize)?
+        .checked_mul(4)?;
+    if expected > MAX_TRAY_PIXMAP_BYTES || pm.argb32.len() != expected {
+        return None;
+    }
+    Some(TrayPixmap {
+        width: pm.width,
+        height: pm.height,
+        argb32: pm.argb32.clone(),
+    })
+}
+
+pub fn sanitize_tray_item_snapshot(snap: &TrayItemSnapshot) -> TrayItemSnapshot {
+    let status = match snap.status.as_str() {
+        "Active" | "Passive" | "NeedsAttention" => snap.status.clone(),
+        _ => "Active".to_string(),
+    };
+    TrayItemSnapshot {
+        item_id: snap.item_id,
+        id: sanitize_tray_str(&snap.id),
+        title: sanitize_tray_str(&snap.title),
+        status,
+        icon_name: sanitize_tray_str(&snap.icon_name),
+        icon_pixmap: snap
+            .icon_pixmap
+            .iter()
+            .filter_map(sanitize_tray_pixmap)
+            .take(MAX_TRAY_PIXMAPS_PER_ITEM)
+            .collect(),
+        attention_icon_name: sanitize_tray_str(&snap.attention_icon_name),
+        attention_icon_pixmap: snap
+            .attention_icon_pixmap
+            .iter()
+            .filter_map(sanitize_tray_pixmap)
+            .take(MAX_TRAY_PIXMAPS_PER_ITEM)
+            .collect(),
+        tooltip_title: sanitize_tray_str(&snap.tooltip_title),
+        tooltip_body: sanitize_tray_str(&snap.tooltip_body),
+        has_menu: snap.has_menu,
+    }
+}
+
+fn sanitize_tray_menu_node_rec(
+    node: &TrayMenuNode,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    remaining_icon_bytes: &mut usize,
+) -> TrayMenuNode {
+    let icon_data = node.icon_data.as_ref().and_then(|bytes| {
+        if !bytes.is_empty()
+            && bytes.len() <= MAX_TRAY_ICON_DATA_BYTES
+            && bytes.len() <= *remaining_icon_bytes
+        {
+            *remaining_icon_bytes -= bytes.len();
+            Some(bytes.clone())
+        } else {
+            None
+        }
+    });
+
+    let shortcut = node.shortcut.as_ref().map(|chords| {
+        chords
+            .iter()
+            .take(4)
+            .map(|keys| keys.iter().take(8).map(|k| sanitize_tray_str(k)).collect())
+            .collect()
+    });
+
+    let mut children = Vec::new();
+    if depth < MAX_TRAY_MENU_DEPTH {
+        for child in &node.children {
+            if *remaining_nodes == 0 {
+                break;
+            }
+            *remaining_nodes -= 1;
+            children.push(sanitize_tray_menu_node_rec(
+                child,
+                depth + 1,
+                remaining_nodes,
+                remaining_icon_bytes,
+            ));
+        }
+    }
+
+    TrayMenuNode {
+        id: node.id,
+        label: sanitize_tray_str(&node.label),
+        enabled: node.enabled,
+        visible: node.visible,
+        is_separator: node.is_separator,
+        toggle_type: node.toggle_type.as_deref().map(sanitize_tray_str),
+        toggle_state: node.toggle_state,
+        icon_name: node.icon_name.as_deref().map(sanitize_tray_str),
+        icon_data,
+        shortcut,
+        children_display: node.children_display.as_deref().map(sanitize_tray_str),
+        children,
+    }
+}
+
+pub fn sanitize_tray_menu_node(node: &TrayMenuNode) -> TrayMenuNode {
+    let mut remaining_nodes = MAX_TRAY_MENU_NODES.saturating_sub(1);
+    let mut remaining_icon_bytes = MAX_TRAY_MENU_TOTAL_ICON_BYTES;
+    sanitize_tray_menu_node_rec(node, 0, &mut remaining_nodes, &mut remaining_icon_bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +885,7 @@ mod tests {
                 current_filter: None,
             },
             PortalRequest::SubscribeSettings,
+            PortalRequest::TraySubscribe,
             PortalRequest::OAuthResponse {
                 response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec(),
             },
@@ -708,5 +1069,338 @@ mod tests {
             })
             .collect();
         assert_eq!(sanitize_file_filters(&all_valid).len(), MAX_FILE_FILTERS);
+    }
+
+    #[test]
+    fn tray_messages_base64_json_roundtrip() {
+        let req = PortalRequest::TraySubscribe;
+        let mut req_buf = Vec::new();
+        write_json_frame(&mut req_buf, &req).expect("write TraySubscribe");
+        let decoded_req: Option<PortalRequest> =
+            read_json_frame(&mut Cursor::new(&req_buf)).expect("read TraySubscribe");
+        assert_eq!(decoded_req, Some(req));
+
+        // Test base64 roundtrip across lengths 0, 1, 2, 3, 4, 16 via TrayPixmap and icon_data.
+        for len in [0usize, 1, 2, 3, 4, 16] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let pm = TrayPixmap {
+                width: 2,
+                height: 2,
+                argb32: bytes.clone(),
+            };
+            let json = serde_json::to_string(&pm).expect("serialize TrayPixmap");
+            let back: TrayPixmap = serde_json::from_str(&json).expect("deserialize TrayPixmap");
+            assert_eq!(back, pm);
+        }
+
+        // Reject invalid base64 length/characters.
+        assert!(serde_json::from_str::<TrayPixmap>(
+            r#"{"width":1,"height":1,"argb32":"abc"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<TrayPixmap>(
+            r#"{"width":1,"height":1,"argb32":"ab*d"}"#
+        )
+        .is_err());
+
+        let guest_msgs = vec![
+            TrayGuestMsg::UpsertItem(TrayItemSnapshot {
+                item_id: 1,
+                id: "spotify".to_string(),
+                title: "Spotify".to_string(),
+                status: "Active".to_string(),
+                icon_name: "spotify-client".to_string(),
+                icon_pixmap: vec![TrayPixmap {
+                    width: 2,
+                    height: 2,
+                    argb32: vec![0xff; 16],
+                }],
+                attention_icon_name: String::new(),
+                attention_icon_pixmap: vec![TrayPixmap {
+                    width: 1,
+                    height: 1,
+                    argb32: vec![1, 2, 3, 4],
+                }],
+                tooltip_title: "Spotify".to_string(),
+                tooltip_body: "Playing".to_string(),
+                has_menu: true,
+            }),
+            TrayGuestMsg::RemoveItem { item_id: 1 },
+            TrayGuestMsg::MenuLayoutUpdated {
+                item_id: 1,
+                revision: 5,
+            },
+            TrayGuestMsg::MenuLayoutReply {
+                req_id: 99,
+                revision: 5,
+                root: Some(TrayMenuNode {
+                    id: 0,
+                    label: String::new(),
+                    enabled: true,
+                    visible: true,
+                    is_separator: false,
+                    toggle_type: None,
+                    toggle_state: -1,
+                    icon_name: None,
+                    icon_data: None,
+                    shortcut: None,
+                    children_display: Some("submenu".to_string()),
+                    children: vec![TrayMenuNode {
+                        id: 10,
+                        label: "Quit".to_string(),
+                        enabled: true,
+                        visible: true,
+                        is_separator: false,
+                        toggle_type: Some("checkmark".to_string()),
+                        toggle_state: 1,
+                        icon_name: Some("application-exit".to_string()),
+                        icon_data: Some(vec![0x89, 0x50, 0x4e, 0x47, 0x0d]),
+                        shortcut: Some(vec![vec!["Control".to_string(), "q".to_string()]]),
+                        children_display: None,
+                        children: Vec::new(),
+                    }],
+                }),
+            },
+            TrayGuestMsg::MenuLayoutReply {
+                req_id: 100,
+                revision: 0,
+                root: None,
+            },
+            TrayGuestMsg::MenuAboutToShowReply {
+                req_id: 101,
+                need_update: true,
+            },
+        ];
+
+        let mut g_buf = Vec::new();
+        for msg in &guest_msgs {
+            write_json_frame(&mut g_buf, msg).expect("write TrayGuestMsg");
+        }
+        let mut g_cur = Cursor::new(&g_buf);
+        for expected in &guest_msgs {
+            let decoded: Option<TrayGuestMsg> =
+                read_json_frame(&mut g_cur).expect("read TrayGuestMsg");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, TrayGuestMsg>(&mut g_cur).expect("EOF"),
+            None
+        );
+
+        let host_msgs = vec![
+            TrayHostMsg::Activate {
+                item_id: 1,
+                x: 10,
+                y: 20,
+            },
+            TrayHostMsg::SecondaryActivate {
+                item_id: 1,
+                x: 11,
+                y: 22,
+            },
+            TrayHostMsg::Scroll {
+                item_id: 1,
+                delta: -120,
+                orientation: "vertical".to_string(),
+            },
+            TrayHostMsg::MenuAboutToShow {
+                req_id: 7,
+                item_id: 1,
+                menu_item_id: 0,
+            },
+            TrayHostMsg::MenuGetLayout {
+                req_id: 8,
+                item_id: 1,
+                parent_id: 0,
+                recursion_depth: -1,
+            },
+            TrayHostMsg::MenuEvent {
+                item_id: 1,
+                menu_item_id: 10,
+                event_id: "clicked".to_string(),
+                timestamp: 12345,
+            },
+        ];
+
+        let mut h_buf = Vec::new();
+        for msg in &host_msgs {
+            write_json_frame(&mut h_buf, msg).expect("write TrayHostMsg");
+        }
+        let mut h_cur = Cursor::new(&h_buf);
+        for expected in &host_msgs {
+            let decoded: Option<TrayHostMsg> =
+                read_json_frame(&mut h_cur).expect("read TrayHostMsg");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, TrayHostMsg>(&mut h_cur).expect("EOF"),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitize_tray_enforces_bounds_and_invalid_pixmaps() {
+        let long = "x".repeat(MAX_TRAY_STR_LEN + 50);
+        let cleaned = sanitize_tray_str(&format!("a\0b\nc\td\x07{long}"));
+        assert_eq!(cleaned.chars().count(), MAX_TRAY_STR_LEN);
+        assert!(cleaned.starts_with("ab c d"));
+        assert!(!cleaned.contains('\0'));
+        assert!(!cleaned.contains('\x07'));
+
+        let bad_dims = TrayPixmap {
+            width: MAX_TRAY_PIXMAP_DIM + 1,
+            height: 1,
+            argb32: vec![0; (MAX_TRAY_PIXMAP_DIM as usize + 1) * 4],
+        };
+        let zero_dim = TrayPixmap {
+            width: 0,
+            height: 4,
+            argb32: Vec::new(),
+        };
+        let mismatched = TrayPixmap {
+            width: 2,
+            height: 2,
+            argb32: vec![0; 12],
+        };
+        let valid_1 = TrayPixmap {
+            width: 1,
+            height: 1,
+            argb32: vec![1, 2, 3, 4],
+        };
+        let valid_2 = TrayPixmap {
+            width: 2,
+            height: 2,
+            argb32: vec![5; 16],
+        };
+        let valid_3 = TrayPixmap {
+            width: 4,
+            height: 4,
+            argb32: vec![9; 64],
+        };
+
+        let snap = TrayItemSnapshot {
+            item_id: 42,
+            id: "id\0\n".to_string(),
+            title: "Title\t\x01".to_string(),
+            status: "BogusStatus".to_string(),
+            icon_name: "icon\x1b".to_string(),
+            icon_pixmap: vec![
+                bad_dims,
+                zero_dim,
+                mismatched,
+                valid_1.clone(),
+                valid_2.clone(),
+                valid_3,
+            ],
+            attention_icon_name: "attn\0".to_string(),
+            attention_icon_pixmap: vec![valid_1.clone(), valid_2.clone()],
+            tooltip_title: "tip\n1".to_string(),
+            tooltip_body: "body\t2".to_string(),
+            has_menu: true,
+        };
+        let s_snap = sanitize_tray_item_snapshot(&snap);
+        assert_eq!(s_snap.id, "id ");
+        assert_eq!(s_snap.title, "Title ");
+        assert_eq!(s_snap.status, "Active");
+        assert_eq!(s_snap.icon_name, "icon");
+        assert_eq!(s_snap.icon_pixmap, vec![valid_1, valid_2]);
+        assert_eq!(s_snap.attention_icon_name, "attn");
+        assert_eq!(s_snap.attention_icon_pixmap.len(), MAX_TRAY_PIXMAPS_PER_ITEM);
+        assert_eq!(s_snap.tooltip_title, "tip 1");
+        assert_eq!(s_snap.tooltip_body, "body 2");
+
+        // Depth cap (MAX_TRAY_MENU_DEPTH = 8)
+        let mut deep = TrayMenuNode {
+            id: 12,
+            label: "leaf".to_string(),
+            enabled: true,
+            visible: true,
+            is_separator: false,
+            toggle_type: None,
+            toggle_state: -1,
+            icon_name: None,
+            icon_data: None,
+            shortcut: None,
+            children_display: None,
+            children: Vec::new(),
+        };
+        for i in (0..12).rev() {
+            deep = TrayMenuNode {
+                id: i,
+                label: format!("lvl{i}"),
+                enabled: true,
+                visible: true,
+                is_separator: false,
+                toggle_type: None,
+                toggle_state: -1,
+                icon_name: None,
+                icon_data: None,
+                shortcut: None,
+                children_display: None,
+                children: vec![deep],
+            };
+        }
+        let s_deep = sanitize_tray_menu_node(&deep);
+        let mut depth = 0usize;
+        let mut cur = &s_deep;
+        while let Some(child) = cur.children.first() {
+            depth += 1;
+            cur = child;
+        }
+        assert_eq!(depth, MAX_TRAY_MENU_DEPTH);
+
+        // Node count cap (256) and tree-wide icon_data cap (256 KiB)
+        let many_children: Vec<TrayMenuNode> = (1..=300)
+            .map(|i| TrayMenuNode {
+                id: i,
+                label: format!("item-{i}\0"),
+                enabled: true,
+                visible: true,
+                is_separator: false,
+                toggle_type: None,
+                toggle_state: -1,
+                icon_name: None,
+                icon_data: Some(vec![0xab; MAX_TRAY_ICON_DATA_BYTES]),
+                shortcut: Some(vec![vec!["Ctrl\n".to_string(); 12]; 6]),
+                children_display: None,
+                children: Vec::new(),
+            })
+            .collect();
+        let wide_root = TrayMenuNode {
+            id: 0,
+            label: "root".to_string(),
+            enabled: true,
+            visible: true,
+            is_separator: false,
+            toggle_type: None,
+            toggle_state: -1,
+            icon_name: None,
+            icon_data: Some(vec![0xcd; MAX_TRAY_ICON_DATA_BYTES + 1]),
+            shortcut: None,
+            children_display: None,
+            children: many_children,
+        };
+        let s_wide = sanitize_tray_menu_node(&wide_root);
+        assert!(s_wide.icon_data.is_none()); // > MAX_TRAY_ICON_DATA_BYTES
+        assert_eq!(1 + s_wide.children.len(), MAX_TRAY_MENU_NODES);
+        let total_icon_bytes: usize = s_wide
+            .children
+            .iter()
+            .filter_map(|c| c.icon_data.as_ref().map(Vec::len))
+            .sum();
+        assert_eq!(total_icon_bytes, MAX_TRAY_MENU_TOTAL_ICON_BYTES);
+        let first_sc = s_wide.children[0].shortcut.as_ref().unwrap();
+        assert_eq!(first_sc.len(), 4);
+        assert_eq!(first_sc[0].len(), 8);
+        assert_eq!(first_sc[0][0], "Ctrl ");
+
+        let msg = TrayGuestMsg::MenuLayoutReply {
+            req_id: 1,
+            revision: 1,
+            root: Some(s_wide),
+        };
+        let mut frame_buf = Vec::new();
+        write_json_frame(&mut frame_buf, &msg).expect("write bounded menu reply");
+        assert!(frame_buf.len() < MAX_FRAME_LEN);
     }
 }
