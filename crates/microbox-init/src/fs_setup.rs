@@ -9,7 +9,7 @@ use std::path::Path;
 use microbox_core::{
     GUEST_DBUS_SOCKET, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR,
     GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount,
-    GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
+    GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER, ThemeSnapshot,
 };
 
 use crate::net::render_resolv_conf_for_network;
@@ -37,6 +37,47 @@ pub fn render_hosts(hostname: &str) -> String {
 /// Renders `/etc/nsswitch.conf` for local file passwd/group and hosts resolution.
 pub fn render_nsswitch() -> &'static str {
     "passwd: files\ngroup: files\nhosts: files dns\n"
+}
+
+fn sanitize_guest_theme_str(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Renders a `[Settings]` INI file for `/etc/gtk-3.0/settings.ini` and `/etc/gtk-4.0/settings.ini`.
+pub fn render_gtk_settings_ini(theme: &ThemeSnapshot) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::from("[Settings]\n");
+    let dark = u8::from(theme.prefer_dark);
+    let _ = writeln!(out, "gtk-application-prefer-dark-theme={dark}");
+    if let Some(gtk_theme) = theme.gtk_theme.as_deref().and_then(sanitize_guest_theme_str) {
+        let _ = writeln!(out, "gtk-theme-name={gtk_theme}");
+    }
+    if let Some(icon_theme) = theme.icon_theme.as_deref().and_then(sanitize_guest_theme_str) {
+        let _ = writeln!(out, "gtk-icon-theme-name={icon_theme}");
+    }
+    if let Some(cursor_theme) = theme
+        .cursor_theme
+        .as_deref()
+        .and_then(sanitize_guest_theme_str)
+    {
+        let _ = writeln!(out, "gtk-cursor-theme-name={cursor_theme}");
+    }
+    if let Some(cursor_size) = theme.cursor_size.filter(|&n| (1..=256).contains(&n)) {
+        let _ = writeln!(out, "gtk-cursor-theme-size={cursor_size}");
+    }
+    if let Some(font_name) = theme.font_name.as_deref().and_then(sanitize_guest_theme_str) {
+        let _ = writeln!(out, "gtk-font-name={font_name}");
+    }
+    out
 }
 
 /// Builds the child process environment with sandbox defaults plus `cfg.env` overrides.
@@ -106,6 +147,31 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
         if Path::new(VENUS_VK_ICD).is_file() {
             env.insert("VK_DRIVER_FILES".to_string(), VENUS_VK_ICD.to_string());
+        }
+    }
+
+    if let Some(ref theme) = cfg.theme {
+        if let Some(gtk_theme) = theme.gtk_theme.as_deref().and_then(sanitize_guest_theme_str) {
+            let value = if theme.prefer_dark
+                && !gtk_theme.contains(':')
+                && !gtk_theme.ends_with("-dark")
+                && !gtk_theme.ends_with("-Dark")
+            {
+                format!("{gtk_theme}:dark")
+            } else {
+                gtk_theme.to_string()
+            };
+            env.insert("GTK_THEME".to_string(), value);
+        }
+        if let Some(cursor_theme) = theme
+            .cursor_theme
+            .as_deref()
+            .and_then(sanitize_guest_theme_str)
+        {
+            env.insert("XCURSOR_THEME".to_string(), cursor_theme.to_string());
+        }
+        if let Some(cursor_size) = theme.cursor_size.filter(|&n| (1..=256).contains(&n)) {
+            env.insert("XCURSOR_SIZE".to_string(), cursor_size.to_string());
         }
     }
 
@@ -353,6 +419,15 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
 
             if let Some(ref tz) = cfg.timezone_link {
                 unix_fs::symlink(tz, etc.join("localtime"))?;
+            }
+
+            if let Some(ref theme) = cfg.theme {
+                let settings_ini = render_gtk_settings_ini(theme);
+                for gtk_dir in ["gtk-3.0", "gtk-4.0"] {
+                    let dir_path = etc.join(gtk_dir);
+                    fs::create_dir_all(&dir_path)?;
+                    write_mode(&dir_path.join("settings.ini"), settings_ini.as_bytes(), 0o644)?;
+                }
             }
         }
         RootfsMode::Custom(_) => {
@@ -834,6 +909,127 @@ mod tests {
                 .get("MESA_LOADER_DRIVER_OVERRIDE")
                 .map(String::as_str),
             Some("llvmpipe")
+        );
+    }
+
+    #[test]
+    fn render_gtk_settings_ini_and_build_child_env_theme_overrides() {
+        let theme = ThemeSnapshot {
+            color_scheme: Some(1),
+            accent_color_rgb: Some([1000, 2000, 3000]),
+            contrast: Some(0),
+            prefer_dark: true,
+            gtk_theme: Some("  Adwaita  ".to_string()),
+            icon_theme: Some("Papirus-Dark".to_string()),
+            cursor_theme: Some("Bibata-Modern-Classic".to_string()),
+            cursor_size: Some(24),
+            font_name: Some("Inter 11".to_string()),
+        };
+
+        let ini = render_gtk_settings_ini(&theme);
+        assert_eq!(
+            ini,
+            "[Settings]\n\
+             gtk-application-prefer-dark-theme=1\n\
+             gtk-theme-name=Adwaita\n\
+             gtk-icon-theme-name=Papirus-Dark\n\
+             gtk-cursor-theme-name=Bibata-Modern-Classic\n\
+             gtk-cursor-theme-size=24\n\
+             gtk-font-name=Inter 11\n"
+        );
+
+        let unsafe_theme = ThemeSnapshot {
+            color_scheme: None,
+            accent_color_rgb: None,
+            contrast: None,
+            prefer_dark: false,
+            gtk_theme: Some("Adwaita\n[Other]".to_string()),
+            icon_theme: Some("   ".to_string()),
+            cursor_theme: Some("bad\0cursor".to_string()),
+            cursor_size: Some(0),
+            font_name: Some("Font\rName".to_string()),
+        };
+        assert_eq!(
+            render_gtk_settings_ini(&unsafe_theme),
+            "[Settings]\ngtk-application-prefer-dark-theme=0\n"
+        );
+
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: false,
+            network: GuestNetworkConfig::None,
+            wayland: true,
+            gpu: false,
+            gpu_backend: GpuBackend::Venus,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+            theme: Some(theme.clone()),
+        };
+
+        let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            built.get("GTK_THEME").map(String::as_str),
+            Some("Adwaita:dark")
+        );
+        assert_eq!(
+            built.get("XCURSOR_THEME").map(String::as_str),
+            Some("Bibata-Modern-Classic")
+        );
+        assert_eq!(built.get("XCURSOR_SIZE").map(String::as_str), Some("24"));
+
+        // Already suffixed or colonized GTK_THEME should not get double `:dark`
+        cfg.theme.as_mut().unwrap().gtk_theme = Some("Breeze-Dark".to_string());
+        let dark_suffix: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            dark_suffix.get("GTK_THEME").map(String::as_str),
+            Some("Breeze-Dark")
+        );
+
+        cfg.theme.as_mut().unwrap().gtk_theme = Some("Adwaita:light".to_string());
+        let colon_suffix: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            colon_suffix.get("GTK_THEME").map(String::as_str),
+            Some("Adwaita:light")
+        );
+
+        // Unsafe theme values are omitted from env
+        cfg.theme = Some(unsafe_theme);
+        let sanitized_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert!(!sanitized_env.contains_key("GTK_THEME"));
+        assert!(!sanitized_env.contains_key("XCURSOR_THEME"));
+        assert!(!sanitized_env.contains_key("XCURSOR_SIZE"));
+
+        // Profile env overrides take precedence over theme defaults
+        cfg.theme = Some(theme);
+        cfg.env
+            .insert("GTK_THEME".to_string(), "CustomTheme".to_string());
+        cfg.env
+            .insert("XCURSOR_SIZE".to_string(), "48".to_string());
+        let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            overridden.get("GTK_THEME").map(String::as_str),
+            Some("CustomTheme")
+        );
+        assert_eq!(
+            overridden.get("XCURSOR_THEME").map(String::as_str),
+            Some("Bibata-Modern-Classic")
+        );
+        assert_eq!(
+            overridden.get("XCURSOR_SIZE").map(String::as_str),
+            Some("48")
         );
     }
 }
