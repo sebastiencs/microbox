@@ -284,6 +284,7 @@ pub fn mount_virtual_filesystems() -> io::Result<()> {
         create_char_node(Path::new("/newroot/dev/urandom"), 1, 9, 0o666)?;
         create_char_node(Path::new("/newroot/dev/tty"), 5, 0, 0o666)?;
         create_char_node(Path::new("/newroot/dev/console"), 5, 1, 0o600)?;
+        create_char_node(Path::new("/newroot/dev/ptmx"), 5, 2, 0o666)?;
     }
 
     fs::create_dir_all("/newroot/dev/pts")?;
@@ -394,6 +395,7 @@ mod tests {
             mounts: Vec::new(),
             timezone_link: None,
             has_ld_so_cache: false,
+            session_mode: false,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

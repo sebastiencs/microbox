@@ -1,0 +1,848 @@
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use microbox_core::{
+    ExecParams, FrameKind, GuestControl, GuestLaunchConfig, GuestProcInfo, VSOCK_EXEC_PORT,
+    read_frame, read_json_frame, write_frame, write_json_frame,
+};
+
+use crate::fs_setup::{build_child_env, path_to_cstring, to_cstring};
+use crate::{ResolvedExe, resolve_executable, shutdown};
+
+const OUTPUT_CHUNK_SIZE: usize = 32 * 1024;
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct SessionRegistry {
+    next_id: u64,
+    ever_handled_exec: bool,
+    shutdown_requested: bool,
+    procs: BTreeMap<u64, GuestProcInfo>,
+}
+
+impl SessionRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            ever_handled_exec: false,
+            shutdown_requested: false,
+            procs: BTreeMap::new(),
+        }
+    }
+}
+
+type SharedRegistry = Arc<(Mutex<SessionRegistry>, Condvar)>;
+
+struct VsockConn {
+    fd: OwnedFd,
+    write_lock: Mutex<()>,
+}
+
+impl VsockConn {
+    fn new(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn write_frame(&self, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
+        let _guard = self.write_lock.lock().expect("vsock write lock poisoned");
+        let mut writer = FdWriter(self.fd.as_raw_fd());
+        write_frame(&mut writer, kind, payload)
+    }
+
+    fn write_json(&self, msg: &GuestControl) -> io::Result<()> {
+        let _guard = self.write_lock.lock().expect("vsock write lock poisoned");
+        let mut writer = FdWriter(self.fd.as_raw_fd());
+        write_json_frame(&mut writer, msg)
+    }
+}
+
+struct FdReader(RawFd);
+
+impl Read for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
+struct FdWriter(RawFd);
+
+impl Write for FdWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns `true` when the session VM should power off.
+pub fn should_auto_shutdown(
+    ever_handled_exec: bool,
+    active_count: usize,
+    shutdown_requested: bool,
+) -> bool {
+    shutdown_requested || (ever_handled_exec && active_count == 0)
+}
+
+fn bind_vsock_listener() -> io::Result<OwnedFd> {
+    let raw_fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as _;
+    addr.svm_port = VSOCK_EXEC_PORT;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+
+    let bind_rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if bind_rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if unsafe { libc::listen(fd.as_raw_fd(), 32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(fd)
+}
+
+fn merge_child_env(
+    cfg: &GuestLaunchConfig,
+    param_env: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut env: BTreeMap<String, String> = build_child_env(cfg).into_iter().collect();
+    for (k, v) in param_env {
+        env.insert(k.clone(), v.clone());
+    }
+    env.into_iter().collect()
+}
+
+fn mark_exec_handled(registry: &SharedRegistry) {
+    let (lock, cvar) = &**registry;
+    let mut reg = lock.lock().expect("session registry lock poisoned");
+    reg.ever_handled_exec = true;
+    cvar.notify_all();
+}
+
+struct PtyPair {
+    master: OwnedFd,
+    slave: OwnedFd,
+}
+
+fn open_pty(uid: u32, gid: u32, cols: u16, rows: u16) -> io::Result<PtyPair> {
+    let master_raw = unsafe {
+        libc::open(
+            c"/dev/ptmx".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if master_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+
+    let unlock: libc::c_int = 0;
+    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK as _, &unlock) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut pty_num: libc::c_uint = 0;
+    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN as _, &mut pty_num) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let slave_path = format!("/dev/pts/{pty_num}");
+    let slave_cstr = to_cstring(&slave_path)?;
+    let slave_raw = unsafe {
+        libc::open(
+            slave_cstr.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    if unsafe { libc::fchown(slave.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fchmod(slave.as_raw_fd(), 0o600) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    set_winsize(master.as_raw_fd(), cols, rows);
+
+    Ok(PtyPair { master, slave })
+}
+
+fn set_winsize(fd: RawFd, cols: u16, rows: u16) {
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws);
+    }
+}
+
+fn create_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+enum ChildIo {
+    Tty(PtyPair),
+    Pipes {
+        stdin_r: OwnedFd,
+        stdin_w: OwnedFd,
+        stdout_r: OwnedFd,
+        stdout_w: OwnedFd,
+        stderr_r: OwnedFd,
+        stderr_w: OwnedFd,
+    },
+}
+
+fn spawn_output_reader(
+    fd: Arc<OwnedFd>,
+    conn: Arc<VsockConn>,
+    kind: FrameKind,
+    treat_eio_as_eof: bool,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; OUTPUT_CHUNK_SIZE];
+        loop {
+            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if treat_eio_as_eof && err.raw_os_error() == Some(libc::EIO) {
+                    break;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            if conn.write_frame(kind, &buf[..n as usize]).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn write_all_fd(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    FdWriter(fd).write_all(data)
+}
+
+fn handle_exec(
+    cfg: &GuestLaunchConfig,
+    registry: &SharedRegistry,
+    conn: Arc<VsockConn>,
+    params: ExecParams,
+) {
+    if params.command.is_empty() || params.command[0].is_empty() {
+        let _ = conn.write_json(&GuestControl::Error {
+            message: "exec command is empty".to_string(),
+        });
+        drop(conn);
+        mark_exec_handled(registry);
+        return;
+    }
+
+    let child_env = merge_child_env(cfg, &params.env);
+    let exe_cstr = match resolve_executable(&params.command[0], &child_env) {
+        Ok(ResolvedExe::Path(cstr)) => cstr,
+        Ok(ResolvedExe::NotFound(code)) => {
+            let msg = format!("microbox-init: command not found: {}\n", params.command[0]);
+            let stream_kind = if params.tty {
+                FrameKind::StdoutData
+            } else {
+                FrameKind::StderrData
+            };
+            let _ = conn.write_frame(stream_kind, msg.as_bytes());
+            let _ = conn.write_json(&GuestControl::Exited { code });
+            drop(conn);
+            mark_exec_handled(registry);
+            return;
+        }
+        Err(err) => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: format!("resolve executable: {err}"),
+            });
+            drop(conn);
+            mark_exec_handled(registry);
+            return;
+        }
+    };
+
+    let workdir_cstr = match path_to_cstring(&params.workdir) {
+        Ok(cstr) => cstr,
+        Err(err) => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: format!("invalid workdir: {err}"),
+            });
+            drop(conn);
+            mark_exec_handled(registry);
+            return;
+        }
+    };
+
+    let argv_cstrs: Vec<CString> = match params
+        .command
+        .iter()
+        .map(|arg| to_cstring(arg))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: format!("invalid argv: {err}"),
+            });
+            drop(conn);
+            mark_exec_handled(registry);
+            return;
+        }
+    };
+    let argv_ptrs: Vec<*const libc::c_char> = argv_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+
+    let envp_cstrs: Vec<CString> = match child_env
+        .iter()
+        .map(|(k, v)| to_cstring(&format!("{k}={v}")))
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: format!("invalid env: {err}"),
+            });
+            drop(conn);
+            mark_exec_handled(registry);
+            return;
+        }
+    };
+    let envp_ptrs: Vec<*const libc::c_char> = envp_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+
+    let child_io = if params.tty {
+        match open_pty(cfg.uid, cfg.gid, params.cols, params.rows) {
+            Ok(pair) => ChildIo::Tty(pair),
+            Err(err) => {
+                let _ = conn.write_json(&GuestControl::Error {
+                    message: format!("open pty: {err}"),
+                });
+                drop(conn);
+                mark_exec_handled(registry);
+                return;
+            }
+        }
+    } else {
+        match (create_pipe(), create_pipe(), create_pipe()) {
+            (Ok((stdin_r, stdin_w)), Ok((stdout_r, stdout_w)), Ok((stderr_r, stderr_w))) => {
+                ChildIo::Pipes {
+                    stdin_r,
+                    stdin_w,
+                    stdout_r,
+                    stdout_w,
+                    stderr_r,
+                    stderr_w,
+                }
+            }
+            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                let _ = conn.write_json(&GuestControl::Error {
+                    message: format!("create pipes: {err}"),
+                });
+                drop(conn);
+                mark_exec_handled(registry);
+                return;
+            }
+        }
+    };
+
+    let child_pid = unsafe { libc::fork() };
+    if child_pid < 0 {
+        let err = io::Error::last_os_error();
+        let _ = conn.write_json(&GuestControl::Error {
+            message: format!("fork: {err}"),
+        });
+        drop(child_io);
+        drop(conn);
+        mark_exec_handled(registry);
+        return;
+    }
+
+    if child_pid == 0 {
+        // Post-fork child: perform zero heap allocations and exit via libc::_exit on failure.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+
+        match &child_io {
+            ChildIo::Tty(pair) => {
+                let master_raw = pair.master.as_raw_fd();
+                let slave_raw = pair.slave.as_raw_fd();
+                unsafe {
+                    if master_raw > libc::STDERR_FILENO {
+                        let _ = libc::close(master_raw);
+                    }
+                    if libc::setsid() < 0 {
+                        libc::_exit(125);
+                    }
+                    if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0 as libc::c_int) < 0 {
+                        libc::_exit(125);
+                    }
+                    if libc::dup2(slave_raw, libc::STDIN_FILENO) < 0
+                        || libc::dup2(slave_raw, libc::STDOUT_FILENO) < 0
+                        || libc::dup2(slave_raw, libc::STDERR_FILENO) < 0
+                    {
+                        libc::_exit(125);
+                    }
+                    if slave_raw > libc::STDERR_FILENO {
+                        let _ = libc::close(slave_raw);
+                    }
+                }
+            }
+            ChildIo::Pipes {
+                stdin_r,
+                stdin_w,
+                stdout_r,
+                stdout_w,
+                stderr_r,
+                stderr_w,
+            } => unsafe {
+                let _ = libc::setpgid(0, 0);
+                if libc::dup2(stdin_r.as_raw_fd(), libc::STDIN_FILENO) < 0
+                    || libc::dup2(stdout_w.as_raw_fd(), libc::STDOUT_FILENO) < 0
+                    || libc::dup2(stderr_w.as_raw_fd(), libc::STDERR_FILENO) < 0
+                {
+                    libc::_exit(125);
+                }
+                for fd in [
+                    stdin_r.as_raw_fd(),
+                    stdin_w.as_raw_fd(),
+                    stdout_r.as_raw_fd(),
+                    stdout_w.as_raw_fd(),
+                    stderr_r.as_raw_fd(),
+                    stderr_w.as_raw_fd(),
+                ] {
+                    if fd > libc::STDERR_FILENO {
+                        let _ = libc::close(fd);
+                    }
+                }
+            },
+        }
+
+        if unsafe { libc::chdir(workdir_cstr.as_ptr()) } != 0 {
+            const MSG: &[u8] = b"microbox-init: chdir failed\n";
+            unsafe {
+                let _ = libc::write(libc::STDERR_FILENO, MSG.as_ptr().cast(), MSG.len());
+                libc::_exit(125);
+            }
+        }
+
+        let gid = cfg.gid as libc::gid_t;
+        let uid = cfg.uid as libc::uid_t;
+        if unsafe { libc::setgroups(1, &gid) } != 0 {
+            unsafe { libc::_exit(126) };
+        }
+        if unsafe { libc::setgid(gid) } != 0 {
+            unsafe { libc::_exit(126) };
+        }
+        if unsafe { libc::setuid(uid) } != 0 {
+            unsafe { libc::_exit(126) };
+        }
+
+        unsafe {
+            libc::execve(exe_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+        }
+        let code = if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            127
+        } else {
+            126
+        };
+        unsafe { libc::_exit(code) };
+    }
+
+    // Parent: drop slave / child pipe ends immediately so EOF propagates on child exit.
+    let (master_opt, mut stdin_w_opt, mut readers) = match child_io {
+        ChildIo::Tty(pair) => {
+            drop(pair.slave);
+            let master = Arc::new(pair.master);
+            let reader = spawn_output_reader(
+                Arc::clone(&master),
+                Arc::clone(&conn),
+                FrameKind::StdoutData,
+                true,
+            );
+            (Some(master), None, vec![reader])
+        }
+        ChildIo::Pipes {
+            stdin_r,
+            stdin_w,
+            stdout_r,
+            stdout_w,
+            stderr_r,
+            stderr_w,
+        } => {
+            drop(stdin_r);
+            drop(stdout_w);
+            drop(stderr_w);
+            let stdout_reader = spawn_output_reader(
+                Arc::new(stdout_r),
+                Arc::clone(&conn),
+                FrameKind::StdoutData,
+                false,
+            );
+            let stderr_reader = spawn_output_reader(
+                Arc::new(stderr_r),
+                Arc::clone(&conn),
+                FrameKind::StderrData,
+                false,
+            );
+            (None, Some(stdin_w), vec![stdout_reader, stderr_reader])
+        }
+    };
+
+    let proc_id = {
+        let (lock, cvar) = &**registry;
+        let mut reg = lock.lock().expect("session registry lock poisoned");
+        let id = reg.next_id;
+        reg.next_id += 1;
+        reg.ever_handled_exec = true;
+        reg.procs.insert(
+            id,
+            GuestProcInfo {
+                id,
+                pid: child_pid,
+                command: params.command,
+            },
+        );
+        cvar.notify_all();
+        id
+    };
+
+    let _ = conn.write_json(&GuestControl::Started {
+        id: proc_id,
+        pid: child_pid,
+    });
+
+    let wait_conn = Arc::clone(&conn);
+    let wait_registry = Arc::clone(registry);
+    thread::spawn(move || {
+        let exit_code = loop {
+            let mut status: libc::c_int = 0;
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+            if waited < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break 125;
+            }
+            if libc::WIFEXITED(status) {
+                break libc::WEXITSTATUS(status);
+            }
+            if libc::WIFSIGNALED(status) {
+                break 128 + libc::WTERMSIG(status);
+            }
+            break 125;
+        };
+
+        for handle in readers.drain(..) {
+            let _ = handle.join();
+        }
+
+        let _ = wait_conn.write_json(&GuestControl::Exited { code: exit_code });
+        unsafe {
+            libc::shutdown(wait_conn.fd.as_raw_fd(), libc::SHUT_RDWR);
+        }
+
+        let (lock, cvar) = &*wait_registry;
+        let mut reg = lock.lock().expect("session registry lock poisoned");
+        reg.procs.remove(&proc_id);
+        cvar.notify_all();
+    });
+
+    let mut reader = FdReader(conn.fd.as_raw_fd());
+    loop {
+        match read_frame(&mut reader) {
+            Ok(None) | Err(_) => break,
+            Ok(Some((FrameKind::StdinData, payload))) => {
+                if let Some(ref master) = master_opt {
+                    let _ = write_all_fd(master.as_raw_fd(), &payload);
+                } else if let Some(ref stdin_w) = stdin_w_opt {
+                    if write_all_fd(stdin_w.as_raw_fd(), &payload).is_err() {
+                        stdin_w_opt = None;
+                    }
+                }
+            }
+            Ok(Some((FrameKind::ControlJson, payload))) => {
+                let Ok(ctrl) = serde_json::from_slice::<GuestControl>(&payload) else {
+                    continue;
+                };
+                match ctrl {
+                    GuestControl::StdinEof => {
+                        if !params.tty {
+                            stdin_w_opt = None;
+                        }
+                    }
+                    GuestControl::Resize { cols, rows } => {
+                        if let Some(ref master) = master_opt {
+                            set_winsize(master.as_raw_fd(), cols, rows);
+                        }
+                    }
+                    GuestControl::Signal { sig } => {
+                        if sig > 0 {
+                            unsafe {
+                                libc::kill(-child_pid, sig);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some((FrameKind::StdoutData | FrameKind::StderrData, _))) => {}
+        }
+    }
+}
+
+fn handle_connection(cfg: &GuestLaunchConfig, registry: &SharedRegistry, raw_fd: RawFd) {
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let conn = Arc::new(VsockConn::new(owned_fd));
+
+    let initial = {
+        let mut reader = FdReader(conn.fd.as_raw_fd());
+        read_json_frame::<_, GuestControl>(&mut reader)
+    };
+
+    let msg = match initial {
+        Ok(Some(msg)) => msg,
+        Ok(None) => return,
+        Err(err) => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: format!("invalid control frame: {err}"),
+            });
+            return;
+        }
+    };
+
+    match msg {
+        GuestControl::Status => {
+            let active_procs: Vec<GuestProcInfo> = {
+                let (lock, _) = &**registry;
+                let reg = lock.lock().expect("session registry lock poisoned");
+                reg.procs.values().cloned().collect()
+            };
+            let _ = conn.write_json(&GuestControl::StatusReply { active_procs });
+        }
+        GuestControl::Shutdown => {
+            let (lock, cvar) = &**registry;
+            let mut reg = lock.lock().expect("session registry lock poisoned");
+            for proc in reg.procs.values() {
+                if proc.pid > 0 {
+                    unsafe {
+                        libc::kill(-proc.pid, libc::SIGTERM);
+                    }
+                }
+            }
+            reg.shutdown_requested = true;
+            cvar.notify_all();
+        }
+        GuestControl::Exec(params) => {
+            handle_exec(cfg, registry, conn, params);
+        }
+        _ => {
+            let _ = conn.write_json(&GuestControl::Error {
+                message: "unexpected initial control message".to_string(),
+            });
+        }
+    }
+}
+
+/// Runs the `AF_VSOCK` session server on `VSOCK_EXEC_PORT` until shutdown or auto-poweroff.
+pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
+    let listen_fd = match bind_vsock_listener() {
+        Ok(fd) => fd,
+        Err(err) => {
+            eprintln!("microbox-init: bind AF_VSOCK port {VSOCK_EXEC_PORT}: {err}");
+            shutdown(Some(exit_code_fd), 125);
+        }
+    };
+
+    let registry: SharedRegistry = Arc::new((Mutex::new(SessionRegistry::new()), Condvar::new()));
+
+    let watcher_registry = Arc::clone(&registry);
+    thread::spawn(move || {
+        let (lock, cvar) = &*watcher_registry;
+        let mut reg = lock.lock().expect("session registry lock poisoned");
+        while !should_auto_shutdown(
+            reg.ever_handled_exec,
+            reg.procs.len(),
+            reg.shutdown_requested,
+        ) {
+            reg = cvar.wait(reg).expect("session registry lock poisoned");
+        }
+
+        if reg.shutdown_requested && !reg.procs.is_empty() {
+            let deadline = Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+            while !reg.procs.is_empty() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_reg, timeout_res) = cvar
+                    .wait_timeout(reg, remaining)
+                    .expect("session registry lock poisoned");
+                reg = next_reg;
+                if timeout_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        drop(reg);
+
+        shutdown(Some(exit_code_fd), 0);
+    });
+
+    let cfg = Arc::new(cfg.clone());
+    loop {
+        let conn_fd = unsafe {
+            libc::accept4(
+                listen_fd.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if conn_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("microbox-init: accept4 vsock: {err}");
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+            ) {
+                shutdown(Some(exit_code_fd), 125);
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let conn_cfg = Arc::clone(&cfg);
+        let conn_registry = Arc::clone(&registry);
+        thread::spawn(move || {
+            handle_connection(&conn_cfg, &conn_registry, conn_fd);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microbox_core::{RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID};
+    use std::path::PathBuf;
+
+    #[test]
+    fn should_auto_shutdown_requires_at_least_one_exec_or_explicit_shutdown() {
+        assert!(!should_auto_shutdown(false, 0, false));
+        assert!(!should_auto_shutdown(false, 1, false));
+        assert!(!should_auto_shutdown(true, 1, false));
+        assert!(!should_auto_shutdown(true, 3, false));
+
+        assert!(should_auto_shutdown(true, 0, false));
+        assert!(should_auto_shutdown(false, 0, true));
+        assert!(should_auto_shutdown(false, 2, true));
+        assert!(should_auto_shutdown(true, 1, true));
+    }
+
+    #[test]
+    fn merge_child_env_overrides_cfg_env_with_exec_params() {
+        let mut cfg_env = BTreeMap::new();
+        cfg_env.insert("FOO".to_string(), "from-cfg".to_string());
+        cfg_env.insert("BAR".to_string(), "only-cfg".to_string());
+
+        let cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: Vec::new(),
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: cfg_env,
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: true,
+        };
+
+        let mut param_env = BTreeMap::new();
+        param_env.insert("FOO".to_string(), "from-exec".to_string());
+        param_env.insert("TERM".to_string(), "screen-256color".to_string());
+
+        let merged: BTreeMap<String, String> =
+            merge_child_env(&cfg, &param_env).into_iter().collect();
+        assert_eq!(merged.get("FOO").map(String::as_str), Some("from-exec"));
+        assert_eq!(merged.get("BAR").map(String::as_str), Some("only-cfg"));
+        assert_eq!(
+            merged.get("TERM").map(String::as_str),
+            Some("screen-256color")
+        );
+    }
+}

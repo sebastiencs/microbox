@@ -1,4 +1,5 @@
 mod fs_setup;
+mod session;
 
 use std::ffi::CString;
 use std::fs;
@@ -184,12 +185,15 @@ fn wire_stdio(exit_code_fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-enum ResolvedExe {
+pub(crate) enum ResolvedExe {
     Path(CString),
     NotFound(i32),
 }
 
-fn resolve_executable(program: &str, env: &[(String, String)]) -> io::Result<ResolvedExe> {
+pub(crate) fn resolve_executable(
+    program: &str,
+    env: &[(String, String)],
+) -> io::Result<ResolvedExe> {
     if program.contains('/') {
         return Ok(ResolvedExe::Path(to_cstring(program)?));
     }
@@ -231,7 +235,7 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     let cfg: GuestLaunchConfig = serde_json::from_slice(&config_bytes)
         .map_err(|e| format!("parse /microbox-config.json: {e}"))?;
 
-    if cfg.command.is_empty() || cfg.command[0].is_empty() {
+    if !cfg.session_mode && (cfg.command.is_empty() || cfg.command[0].is_empty()) {
         return Err("guest command is empty".to_string());
     }
 
@@ -255,6 +259,10 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
     *stdio_wired = true;
+
+    if cfg.session_mode {
+        session::run_session_server(&cfg, exit_code_fd);
+    }
 
     let child_env = build_child_env(&cfg);
     let exe_cstr = match resolve_executable(&cfg.command[0], &child_env)
@@ -300,6 +308,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
 
     if child_pid == 0 {
         // Post-fork child: perform zero heap allocations and exit via libc::_exit on failure.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
         if unsafe { libc::chdir(workdir_cstr.as_ptr()) } != 0 {
             const MSG: &[u8] = b"microbox-init: chdir failed\n";
             unsafe {
@@ -365,7 +376,7 @@ fn report_fatal_error(msg: &str, stdio_wired: bool) {
     }
 }
 
-fn shutdown(exit_code_fd: Option<RawFd>, code: i32) -> ! {
+pub(crate) fn shutdown(exit_code_fd: Option<RawFd>, code: i32) -> ! {
     if let Some(fd) = exit_code_fd {
         unsafe {
             libc::ioctl(fd, KRUN_EXIT_CODE_IOCTL as _, code as libc::c_int);
