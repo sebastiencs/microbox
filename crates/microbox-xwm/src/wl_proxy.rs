@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::OwnedFd;
 
 use crate::wire::{
     encode_wl_message, parse_wl_messages, put_i32, put_string, put_u32, read_array, read_i32,
@@ -75,10 +76,39 @@ pub const WL_SURFACE_REQ_DAMAGE_BUFFER: u16 = 9;
 pub const WL_SURFACE_REQ_OFFSET: u16 = 10;
 pub const WL_SURFACE_REQ_GET_RELEASE: u16 = 11;
 
+pub const WL_SEAT_REQ_GET_POINTER: u16 = 0;
+pub const WL_SEAT_REQ_GET_KEYBOARD: u16 = 1;
+pub const WL_SEAT_REQ_GET_TOUCH: u16 = 2;
+pub const WL_POINTER_EVT_ENTER: u16 = 0;
+pub const WL_POINTER_EVT_BUTTON: u16 = 3;
+pub const WL_KEYBOARD_EVT_KEYMAP: u16 = 0;
+pub const WL_KEYBOARD_EVT_ENTER: u16 = 1;
+pub const WL_KEYBOARD_EVT_LEAVE: u16 = 2;
+pub const WL_KEYBOARD_EVT_KEY: u16 = 3;
+pub const WL_TOUCH_EVT_DOWN: u16 = 0;
+
+pub const ZWP_LINUX_DMABUF_V1_REQ_GET_DEFAULT_FEEDBACK: u16 = 2;
+pub const ZWP_LINUX_DMABUF_V1_REQ_GET_SURFACE_FEEDBACK: u16 = 3;
+pub const ZWP_LINUX_DMABUF_FEEDBACK_V1_EVT_FORMAT_TABLE: u16 = 1;
+
+pub const WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE: u16 = 0;
+pub const WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE: u16 = 1;
+pub const WL_DATA_DEVICE_REQ_SET_SELECTION: u16 = 1;
+pub const WL_DATA_DEVICE_EVT_DATA_OFFER: u16 = 0;
+pub const WL_DATA_DEVICE_EVT_ENTER: u16 = 1;
+pub const WL_DATA_DEVICE_EVT_SELECTION: u16 = 5;
+pub const WL_DATA_OFFER_REQ_RECEIVE: u16 = 1;
+pub const WL_DATA_OFFER_REQ_DESTROY: u16 = 2;
+pub const WL_DATA_OFFER_EVT_OFFER: u16 = 0;
+pub const WL_DATA_SOURCE_REQ_OFFER: u16 = 0;
+pub const WL_DATA_SOURCE_REQ_DESTROY: u16 = 1;
+pub const WL_DATA_SOURCE_EVT_SEND: u16 = 1;
+pub const WL_DATA_SOURCE_EVT_CANCELLED: u16 = 2;
+
 pub const XWM_ID_START: u32 = 0xFD00_0000;
 pub const XWM_ID_MAX: u32 = 0xFDFF_FFFF;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum WlProxyEvent {
     SurfaceSerial { wl_surface_id: u32, serial: u64 },
     ToplevelConfigure {
@@ -89,6 +119,10 @@ pub enum WlProxyEvent {
     },
     ToplevelClose { wl_surface_id: u32 },
     PopupDone { wl_surface_id: u32 },
+    SelectionOffer { mime_types: Vec<String> },
+    SelectionCleared,
+    DataSourceSend { mime_type: String, fd: OwnedFd },
+    DataSourceCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +148,7 @@ struct ToplevelState {
 pub struct WlProxyState {
     downstream_buf: Vec<u8>,
     upstream_buf: Vec<u8>,
+    upstream_fds: VecDeque<OwnedFd>,
     next_xwm_id: u32,
     registries: HashSet<u32>,
     injected_registries: HashSet<u32>,
@@ -128,6 +163,23 @@ pub struct WlProxyState {
     xdg_toplevel_to_surface: HashMap<u32, u32>,
     xdg_popup_to_surface: HashMap<u32, u32>,
     popup_stack_by_parent: HashMap<u32, Vec<u32>>,
+    downstream_seats: HashSet<u32>,
+    downstream_pointers: HashSet<u32>,
+    downstream_keyboards: HashSet<u32>,
+    downstream_touches: HashSet<u32>,
+    downstream_dmabufs: HashSet<u32>,
+    downstream_dmabuf_feedbacks: HashSet<u32>,
+    keyboard_focused: bool,
+    last_input_serial: Option<u32>,
+    last_selection_serial: Option<u32>,
+    seat_id: Option<u32>,
+    data_device_manager_id: Option<u32>,
+    data_device_id: Option<u32>,
+    xwm_data_offers: HashSet<u32>,
+    pending_offers: HashMap<u32, Vec<String>>,
+    current_selection_offer: Option<(u32, Vec<String>)>,
+    active_data_source_id: Option<u32>,
+    stale_data_sources: HashSet<u32>,
 }
 
 impl Default for WlProxyState {
@@ -141,6 +193,7 @@ impl WlProxyState {
         Self {
             downstream_buf: Vec::new(),
             upstream_buf: Vec::new(),
+            upstream_fds: VecDeque::new(),
             next_xwm_id: XWM_ID_START,
             registries: HashSet::new(),
             injected_registries: HashSet::new(),
@@ -155,6 +208,23 @@ impl WlProxyState {
             xdg_toplevel_to_surface: HashMap::new(),
             xdg_popup_to_surface: HashMap::new(),
             popup_stack_by_parent: HashMap::new(),
+            downstream_seats: HashSet::new(),
+            downstream_pointers: HashSet::new(),
+            downstream_keyboards: HashSet::new(),
+            downstream_touches: HashSet::new(),
+            downstream_dmabufs: HashSet::new(),
+            downstream_dmabuf_feedbacks: HashSet::new(),
+            keyboard_focused: false,
+            last_input_serial: None,
+            last_selection_serial: None,
+            seat_id: None,
+            data_device_manager_id: None,
+            data_device_id: None,
+            xwm_data_offers: HashSet::new(),
+            pending_offers: HashMap::new(),
+            current_selection_offer: None,
+            active_data_source_id: None,
+            stale_data_sources: HashSet::new(),
         }
     }
 
@@ -191,12 +261,51 @@ impl WlProxyState {
 
             if self.registries.contains(&msg.obj_id) && msg.opcode == WL_REGISTRY_REQ_BIND {
                 let name = read_u32(&msg.payload, 0)?;
+                let (interface, next_off) = read_string(&msg.payload, 4)?;
+                let _version = read_u32(&msg.payload, next_off)?;
+                let new_id = read_u32(&msg.payload, next_off + 4)?;
                 if name == XWAYLAND_SHELL_GLOBAL_NAME {
-                    let (_interface, next_off) = read_string(&msg.payload, 4)?;
-                    let _version = read_u32(&msg.payload, next_off)?;
-                    let new_id = read_u32(&msg.payload, next_off + 4)?;
                     self.xwayland_shells.insert(new_id);
                     continue;
+                }
+                match interface {
+                    "wl_seat" => {
+                        self.downstream_seats.insert(new_id);
+                    }
+                    "zwp_linux_dmabuf_v1" => {
+                        self.downstream_dmabufs.insert(new_id);
+                    }
+                    _ => {}
+                }
+                encode_wl_message(&mut to_upstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if self.downstream_seats.contains(&msg.obj_id) {
+                match msg.opcode {
+                    WL_SEAT_REQ_GET_POINTER => {
+                        self.downstream_pointers.insert(read_u32(&msg.payload, 0)?);
+                    }
+                    WL_SEAT_REQ_GET_KEYBOARD => {
+                        self.downstream_keyboards.insert(read_u32(&msg.payload, 0)?);
+                    }
+                    WL_SEAT_REQ_GET_TOUCH => {
+                        self.downstream_touches.insert(read_u32(&msg.payload, 0)?);
+                    }
+                    _ => {}
+                }
+                encode_wl_message(&mut to_upstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if self.downstream_dmabufs.contains(&msg.obj_id) {
+                if matches!(
+                    msg.opcode,
+                    ZWP_LINUX_DMABUF_V1_REQ_GET_DEFAULT_FEEDBACK
+                        | ZWP_LINUX_DMABUF_V1_REQ_GET_SURFACE_FEEDBACK
+                ) {
+                    self.downstream_dmabuf_feedbacks
+                        .insert(read_u32(&msg.payload, 0)?);
                 }
                 encode_wl_message(&mut to_upstream, msg.obj_id, msg.opcode, &msg.payload);
                 continue;
@@ -296,23 +405,78 @@ impl WlProxyState {
         Ok((to_upstream, synthetic_to_downstream, events))
     }
 
-    /// Processes bytes received from upstream `microbox-wl-proxy`, returning
-    /// `(to_downstream_bytes, synthetic_to_upstream_bytes, events)`.
+    fn bind_global(
+        &mut self,
+        out: &mut Vec<u8>,
+        registry_id: u32,
+        name: u32,
+        interface: &str,
+        version: u32,
+    ) -> u32 {
+        let id = self.alloc_id();
+        let mut payload = Vec::new();
+        put_u32(&mut payload, name);
+        put_string(&mut payload, interface);
+        put_u32(&mut payload, version);
+        put_u32(&mut payload, id);
+        encode_wl_message(out, registry_id, WL_REGISTRY_REQ_BIND, &payload);
+        id
+    }
+
+    fn maybe_create_data_device(&mut self, out: &mut Vec<u8>) {
+        if self.data_device_id.is_some() {
+            return;
+        }
+        let (Some(ddm_id), Some(seat_id)) = (self.data_device_manager_id, self.seat_id) else {
+            return;
+        };
+        let dd_id = self.alloc_id();
+        let mut payload = Vec::with_capacity(8);
+        put_u32(&mut payload, dd_id);
+        put_u32(&mut payload, seat_id);
+        encode_wl_message(
+            out,
+            ddm_id,
+            WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE,
+            &payload,
+        );
+        self.data_device_id = Some(dd_id);
+    }
+
+    /// Processes bytes and file descriptors received from upstream `microbox-wl-proxy`,
+    /// returning `(to_downstream_bytes, synthetic_to_upstream_bytes, fds_for_downstream, events)`.
     pub fn process_upstream(
         &mut self,
         bytes: &[u8],
-    ) -> io::Result<(Vec<u8>, Vec<u8>, Vec<WlProxyEvent>)> {
+        fds: Vec<OwnedFd>,
+    ) -> io::Result<(Vec<u8>, Vec<u8>, Vec<OwnedFd>, Vec<WlProxyEvent>)> {
+        self.upstream_fds.extend(fds);
         self.upstream_buf.extend_from_slice(bytes);
         let msgs = parse_wl_messages(&mut self.upstream_buf)?;
 
         let mut to_downstream = Vec::new();
         let mut synthetic_to_upstream = Vec::new();
+        let mut fds_for_downstream = Vec::new();
         let mut events = Vec::new();
 
         for msg in msgs {
             if msg.obj_id == WL_DISPLAY_ID && msg.opcode == WL_DISPLAY_EVT_DELETE_ID {
                 let deleted_id = read_u32(&msg.payload, 0)?;
-                if (XWM_ID_START..=XWM_ID_MAX).contains(&deleted_id) {
+                self.downstream_seats.remove(&deleted_id);
+                self.downstream_pointers.remove(&deleted_id);
+                self.downstream_keyboards.remove(&deleted_id);
+                self.downstream_touches.remove(&deleted_id);
+                self.downstream_dmabufs.remove(&deleted_id);
+                self.downstream_dmabuf_feedbacks.remove(&deleted_id);
+                let removed_offer = self.xwm_data_offers.remove(&deleted_id);
+                if removed_offer {
+                    self.pending_offers.remove(&deleted_id);
+                }
+                let removed_source = self.stale_data_sources.remove(&deleted_id);
+                if removed_offer
+                    || removed_source
+                    || (XWM_ID_START..=XWM_ID_MAX).contains(&deleted_id)
+                {
                     continue;
                 }
                 encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
@@ -340,37 +504,199 @@ impl WlProxyState {
                 }
 
                 if interface == "xdg_wm_base" && self.xdg_wm_base_id.is_none() {
-                    let id = self.alloc_id();
-                    let ver = version.min(5);
-                    let mut payload = Vec::new();
-                    put_u32(&mut payload, name);
-                    put_string(&mut payload, "xdg_wm_base");
-                    put_u32(&mut payload, ver);
-                    put_u32(&mut payload, id);
-                    encode_wl_message(
+                    let id = self.bind_global(
                         &mut synthetic_to_upstream,
                         msg.obj_id,
-                        WL_REGISTRY_REQ_BIND,
-                        &payload,
+                        name,
+                        "xdg_wm_base",
+                        version.min(5),
                     );
                     self.xdg_wm_base_id = Some(id);
                 } else if interface == "zxdg_decoration_manager_v1"
                     && self.decoration_manager_id.is_none()
                 {
-                    let id = self.alloc_id();
-                    let ver = version.min(1);
-                    let mut payload = Vec::new();
-                    put_u32(&mut payload, name);
-                    put_string(&mut payload, "zxdg_decoration_manager_v1");
-                    put_u32(&mut payload, ver);
-                    put_u32(&mut payload, id);
-                    encode_wl_message(
+                    let id = self.bind_global(
                         &mut synthetic_to_upstream,
                         msg.obj_id,
-                        WL_REGISTRY_REQ_BIND,
-                        &payload,
+                        name,
+                        "zxdg_decoration_manager_v1",
+                        version.min(1),
                     );
                     self.decoration_manager_id = Some(id);
+                } else if interface == "wl_seat" && self.seat_id.is_none() {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "wl_seat",
+                        version.min(7),
+                    );
+                    self.seat_id = Some(id);
+                    self.maybe_create_data_device(&mut synthetic_to_upstream);
+                } else if interface == "wl_data_device_manager"
+                    && self.data_device_manager_id.is_none()
+                {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "wl_data_device_manager",
+                        version.min(3),
+                    );
+                    self.data_device_manager_id = Some(id);
+                    self.maybe_create_data_device(&mut synthetic_to_upstream);
+                }
+                continue;
+            }
+
+            if self.downstream_pointers.contains(&msg.obj_id) {
+                if matches!(msg.opcode, WL_POINTER_EVT_ENTER | WL_POINTER_EVT_BUTTON) {
+                    self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                }
+                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if self.downstream_keyboards.contains(&msg.obj_id) {
+                match msg.opcode {
+                    WL_KEYBOARD_EVT_KEYMAP => {
+                        if let Some(fd) = self.upstream_fds.pop_front() {
+                            fds_for_downstream.push(fd);
+                        }
+                    }
+                    WL_KEYBOARD_EVT_ENTER => {
+                        self.keyboard_focused = true;
+                        self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                    }
+                    WL_KEYBOARD_EVT_LEAVE => {
+                        self.keyboard_focused = false;
+                    }
+                    WL_KEYBOARD_EVT_KEY => {
+                        self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                    }
+                    _ => {}
+                }
+                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if self.downstream_touches.contains(&msg.obj_id) {
+                if msg.opcode == WL_TOUCH_EVT_DOWN {
+                    self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                }
+                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if self.downstream_dmabuf_feedbacks.contains(&msg.obj_id) {
+                if msg.opcode == ZWP_LINUX_DMABUF_FEEDBACK_V1_EVT_FORMAT_TABLE
+                    && let Some(fd) = self.upstream_fds.pop_front()
+                {
+                    fds_for_downstream.push(fd);
+                }
+                encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
+                continue;
+            }
+
+            if Some(msg.obj_id) == self.data_device_id {
+                match msg.opcode {
+                    WL_DATA_DEVICE_EVT_DATA_OFFER => {
+                        let offer_id = read_u32(&msg.payload, 0)?;
+                        self.xwm_data_offers.insert(offer_id);
+                        self.pending_offers.insert(offer_id, Vec::new());
+                    }
+                    WL_DATA_DEVICE_EVT_ENTER => {
+                        let offer_id = read_u32(&msg.payload, 16)?;
+                        if offer_id != 0 {
+                            self.pending_offers.remove(&offer_id);
+                            encode_wl_message(
+                                &mut synthetic_to_upstream,
+                                offer_id,
+                                WL_DATA_OFFER_REQ_DESTROY,
+                                &[],
+                            );
+                        }
+                    }
+                    WL_DATA_DEVICE_EVT_SELECTION => {
+                        let offer_id = read_u32(&msg.payload, 0)?;
+                        if self.active_data_source_id.is_some() {
+                            if offer_id != 0 {
+                                self.pending_offers.remove(&offer_id);
+                                encode_wl_message(
+                                    &mut synthetic_to_upstream,
+                                    offer_id,
+                                    WL_DATA_OFFER_REQ_DESTROY,
+                                    &[],
+                                );
+                            }
+                        } else {
+                            if let Some((old_id, _)) = self.current_selection_offer.take() {
+                                encode_wl_message(
+                                    &mut synthetic_to_upstream,
+                                    old_id,
+                                    WL_DATA_OFFER_REQ_DESTROY,
+                                    &[],
+                                );
+                            }
+                            if offer_id == 0 {
+                                events.push(WlProxyEvent::SelectionCleared);
+                            } else {
+                                let mimes =
+                                    self.pending_offers.remove(&offer_id).unwrap_or_default();
+                                self.current_selection_offer = Some((offer_id, mimes.clone()));
+                                events.push(WlProxyEvent::SelectionOffer { mime_types: mimes });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if self.xwm_data_offers.contains(&msg.obj_id) {
+                if msg.opcode == WL_DATA_OFFER_EVT_OFFER {
+                    let mime_type = read_string(&msg.payload, 0)?.0.to_string();
+                    if let Some(mimes) = self.pending_offers.get_mut(&msg.obj_id) {
+                        if !mimes.contains(&mime_type) {
+                            mimes.push(mime_type);
+                        }
+                    } else if let Some((cur_id, cur_mimes)) = self.current_selection_offer.as_mut()
+                        && *cur_id == msg.obj_id
+                        && !cur_mimes.contains(&mime_type)
+                    {
+                        cur_mimes.push(mime_type);
+                    }
+                }
+                continue;
+            }
+
+            if Some(msg.obj_id) == self.active_data_source_id {
+                match msg.opcode {
+                    WL_DATA_SOURCE_EVT_SEND => {
+                        let mime_type = read_string(&msg.payload, 0)?.0.to_string();
+                        if let Some(fd) = self.upstream_fds.pop_front() {
+                            events.push(WlProxyEvent::DataSourceSend { mime_type, fd });
+                        }
+                    }
+                    WL_DATA_SOURCE_EVT_CANCELLED => {
+                        self.active_data_source_id = None;
+                        self.stale_data_sources.insert(msg.obj_id);
+                        encode_wl_message(
+                            &mut synthetic_to_upstream,
+                            msg.obj_id,
+                            WL_DATA_SOURCE_REQ_DESTROY,
+                            &[],
+                        );
+                        events.push(WlProxyEvent::DataSourceCancelled);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if self.stale_data_sources.contains(&msg.obj_id) {
+                if msg.opcode == WL_DATA_SOURCE_EVT_SEND {
+                    let _ = self.upstream_fds.pop_front();
                 }
                 continue;
             }
@@ -460,7 +786,16 @@ impl WlProxyState {
             encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
         }
 
-        Ok((to_downstream, synthetic_to_upstream, events))
+        if self.upstream_buf.is_empty() {
+            fds_for_downstream.extend(self.upstream_fds.drain(..));
+        }
+
+        Ok((
+            to_downstream,
+            synthetic_to_upstream,
+            fds_for_downstream,
+            events,
+        ))
     }
 
     /// Creates an `xdg_surface` + `xdg_toplevel` (and optional server-side decoration)
@@ -801,6 +1136,90 @@ impl WlProxyState {
         encode_wl_message(&mut out, state.xdg_surface_id, XDG_SURFACE_REQ_DESTROY, &[]);
         out
     }
+
+    pub fn current_selection_mimes(&self) -> Option<Vec<String>> {
+        self.current_selection_offer.as_ref().map(|(_, m)| m.clone())
+    }
+
+    pub fn set_selection(&mut self, mime_types: &[String]) -> Vec<u8> {
+        let Some(ddm_id) = self.data_device_manager_id else {
+            return Vec::new();
+        };
+        let Some(dd_id) = self.data_device_id else {
+            return Vec::new();
+        };
+        if !self.keyboard_focused {
+            return Vec::new();
+        }
+        let Some(serial) = self.last_input_serial else {
+            return Vec::new();
+        };
+        if self.last_selection_serial == Some(serial) {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        if let Some((old_offer_id, _)) = self.current_selection_offer.take() {
+            encode_wl_message(&mut out, old_offer_id, WL_DATA_OFFER_REQ_DESTROY, &[]);
+        }
+        if let Some(old) = self.active_data_source_id.take() {
+            self.stale_data_sources.insert(old);
+            encode_wl_message(&mut out, old, WL_DATA_SOURCE_REQ_DESTROY, &[]);
+        }
+
+        let source_id = self.alloc_id();
+        let mut payload = Vec::new();
+        put_u32(&mut payload, source_id);
+        encode_wl_message(
+            &mut out,
+            ddm_id,
+            WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE,
+            &payload,
+        );
+
+        for mime in mime_types {
+            payload.clear();
+            put_string(&mut payload, mime);
+            encode_wl_message(&mut out, source_id, WL_DATA_SOURCE_REQ_OFFER, &payload);
+        }
+
+        payload.clear();
+        put_u32(&mut payload, source_id);
+        put_u32(&mut payload, serial);
+        encode_wl_message(&mut out, dd_id, WL_DATA_DEVICE_REQ_SET_SELECTION, &payload);
+
+        self.active_data_source_id = Some(source_id);
+        self.last_selection_serial = Some(serial);
+        out
+    }
+
+    pub fn clear_selection(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(old) = self.active_data_source_id.take() {
+            self.stale_data_sources.insert(old);
+            if let (Some(dd_id), Some(serial)) = (self.data_device_id, self.last_input_serial)
+                && self.keyboard_focused
+                && self.last_selection_serial != Some(serial)
+            {
+                let mut payload = Vec::with_capacity(8);
+                put_u32(&mut payload, 0);
+                put_u32(&mut payload, serial);
+                encode_wl_message(&mut out, dd_id, WL_DATA_DEVICE_REQ_SET_SELECTION, &payload);
+                self.last_selection_serial = Some(serial);
+            }
+            encode_wl_message(&mut out, old, WL_DATA_SOURCE_REQ_DESTROY, &[]);
+        }
+        out
+    }
+
+    pub fn receive_selection(&self, mime_type: &str) -> Option<Vec<u8>> {
+        let (offer_id, _) = self.current_selection_offer.as_ref()?;
+        let mut payload = Vec::new();
+        put_string(&mut payload, mime_type);
+        let mut out = Vec::new();
+        encode_wl_message(&mut out, *offer_id, WL_DATA_OFFER_REQ_RECEIVE, &payload);
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -853,7 +1272,8 @@ mod tests {
         encode_global(&mut up, 2, 2, "xdg_wm_base", 6);
         encode_global(&mut up, 2, 3, "zxdg_decoration_manager_v1", 2);
 
-        let (to_down, syn_up, events) = proxy.process_upstream(&up).unwrap();
+        let (to_down, syn_up, fds_down, events) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        assert!(fds_down.is_empty());
         assert!(events.is_empty());
 
         // Downstream gets the 3 real globals + synthetic xwayland_shell_v1 injected once
@@ -914,13 +1334,14 @@ mod tests {
 
         let (to_up, syn_down, events) = proxy.process_downstream(&down_req).unwrap();
         assert!(to_up.is_empty());
-        assert_eq!(
-            events,
-            vec![WlProxyEvent::SurfaceSerial {
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            WlProxyEvent::SurfaceSerial {
                 wl_surface_id: 20,
                 serial: 0x1122_3344_5566_7788,
-            }]
-        );
+            }
+        ));
         let syn_down_msgs = parse_all(&syn_down);
         assert_eq!(syn_down_msgs.len(), 2);
         assert_eq!(syn_down_msgs[0].obj_id, WL_DISPLAY_ID);
@@ -945,7 +1366,7 @@ mod tests {
         let mut up = Vec::new();
         encode_global(&mut up, 2, 1, "xdg_wm_base", 5);
         encode_global(&mut up, 2, 2, "zxdg_decoration_manager_v1", 1);
-        let (_, syn_up, _) = proxy.process_upstream(&up).unwrap();
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
         let syn_up_msgs = parse_all(&syn_up);
         let xdg_wm_base_id = read_u32(
             &syn_up_msgs[0].payload,
@@ -1046,19 +1467,22 @@ mod tests {
             encode_wl_message(&mut up_ev, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID, &p);
         }
 
-        let (to_down, syn_up, events) = proxy.process_upstream(&up_ev).unwrap();
-        assert_eq!(
-            events,
-            vec![
-                WlProxyEvent::ToplevelConfigure {
-                    wl_surface_id: 20,
-                    width: 800,
-                    height: 600,
-                    activated: true,
-                },
-                WlProxyEvent::ToplevelClose { wl_surface_id: 20 },
-            ]
-        );
+        let (to_down, syn_up, fds_down, events) = proxy.process_upstream(&up_ev, Vec::new()).unwrap();
+        assert!(fds_down.is_empty());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            WlProxyEvent::ToplevelConfigure {
+                wl_surface_id: 20,
+                width: 800,
+                height: 600,
+                activated: true,
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            WlProxyEvent::ToplevelClose { wl_surface_id: 20 }
+        ));
 
         let syn_up_msgs = parse_all(&syn_up);
         assert_eq!(syn_up_msgs.len(), 2);
@@ -1105,7 +1529,7 @@ mod tests {
 
         let mut init_up = Vec::new();
         encode_global(&mut init_up, 2, 1, "xdg_wm_base", 5);
-        proxy.process_upstream(&init_up).unwrap();
+        proxy.process_upstream(&init_up, Vec::new()).unwrap();
 
         let mut bind_shell = Vec::new();
         encode_bind(
@@ -1175,17 +1599,18 @@ mod tests {
         put_u32(&mut p, 99);
         encode_wl_message(&mut cfg, xdg_surface_id, XDG_SURFACE_EVT_CONFIGURE, &p);
 
-        let (to_down, syn_up, events) = proxy.process_upstream(&cfg).unwrap();
+        let (to_down, syn_up, _, events) = proxy.process_upstream(&cfg, Vec::new()).unwrap();
         assert!(to_down.is_empty());
-        assert_eq!(
-            events,
-            vec![WlProxyEvent::ToplevelConfigure {
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            WlProxyEvent::ToplevelConfigure {
                 wl_surface_id: 20,
                 width: 0,
                 height: 0,
                 activated: false,
-            }]
-        );
+            }
+        ));
 
         let flushed = parse_all(&syn_up);
         let flushed_ops: Vec<(u32, u16)> = flushed.iter().map(|m| (m.obj_id, m.opcode)).collect();
@@ -1225,7 +1650,7 @@ mod tests {
 
         let mut up = Vec::new();
         encode_global(&mut up, 2, 1, "xdg_wm_base", 5);
-        let (_, syn_up, _) = proxy.process_upstream(&up).unwrap();
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
         let syn_up_msgs = parse_all(&syn_up);
         let xdg_wm_base_id = read_u32(
             &syn_up_msgs[0].payload,
@@ -1357,9 +1782,13 @@ mod tests {
         encode_wl_message(&mut up, xdg_surface_id, XDG_SURFACE_EVT_CONFIGURE, &p);
         encode_wl_message(&mut up, xdg_popup_id, XDG_POPUP_EVT_POPUP_DONE, &[]);
 
-        let (to_down, syn_up, events) = proxy.process_upstream(&up).unwrap();
+        let (to_down, syn_up, _, events) = proxy.process_upstream(&up, Vec::new()).unwrap();
         assert!(to_down.is_empty());
-        assert_eq!(events, vec![WlProxyEvent::PopupDone { wl_surface_id: 21 }]);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            WlProxyEvent::PopupDone { wl_surface_id: 21 }
+        ));
 
         let flushed = parse_all(&syn_up);
         let flushed_ops: Vec<(u32, u16)> = flushed.iter().map(|m| (m.obj_id, m.opcode)).collect();
@@ -1454,5 +1883,495 @@ mod tests {
                 (parent_xdg_surface_id, XDG_SURFACE_REQ_DESTROY),
             ]
         );
+    }
+
+    fn dummy_fd() -> OwnedFd {
+        use std::os::fd::{FromRawFd, RawFd};
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe {
+            libc::close(fds[1]);
+            OwnedFd::from_raw_fd(fds[0])
+        }
+    }
+
+    fn fd_inode(fd: &OwnedFd) -> (u64, u64) {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+        (st.st_dev, st.st_ino)
+    }
+
+    #[test]
+    fn data_device_binds_filters_offer_ids_and_emits_selection_offer_and_cleared() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        // Advertise wl_seat v9 and wl_data_device_manager v4.
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 10, "wl_seat", 9);
+        encode_global(&mut up, 2, 11, "wl_data_device_manager", 4);
+        let (_, syn_up, fds_down, events) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        assert!(fds_down.is_empty());
+        assert!(events.is_empty());
+
+        let syn_msgs = parse_all(&syn_up);
+        assert_eq!(syn_msgs.len(), 3);
+        let (iface0, next0) = read_string(&syn_msgs[0].payload, 4).unwrap();
+        assert_eq!(iface0, "wl_seat");
+        assert_eq!(read_u32(&syn_msgs[0].payload, next0).unwrap(), 7);
+        let seat_id = read_u32(&syn_msgs[0].payload, next0 + 4).unwrap();
+
+        let (iface1, next1) = read_string(&syn_msgs[1].payload, 4).unwrap();
+        assert_eq!(iface1, "wl_data_device_manager");
+        assert_eq!(read_u32(&syn_msgs[1].payload, next1).unwrap(), 3);
+        let ddm_id = read_u32(&syn_msgs[1].payload, next1 + 4).unwrap();
+
+        assert_eq!(syn_msgs[2].obj_id, ddm_id);
+        assert_eq!(syn_msgs[2].opcode, WL_DATA_DEVICE_MANAGER_REQ_GET_DATA_DEVICE);
+        let dd_id = read_u32(&syn_msgs[2].payload, 0).unwrap();
+        assert_eq!(read_u32(&syn_msgs[2].payload, 4).unwrap(), seat_id);
+        assert!((XWM_ID_START..=XWM_ID_MAX).contains(&dd_id));
+
+        // Upstream creates server-allocated offer 0xFF00_0001 with duplicate MIMEs + source_actions,
+        // plus a DnD enter offer 0xFF00_0002 (which must be destroyed immediately).
+        let mut up_offer = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0001);
+        encode_wl_message(&mut up_offer, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+
+        for mime in ["text/plain;charset=utf-8", "text/plain;charset=utf-8", "text/html"] {
+            p.clear();
+            put_string(&mut p, mime);
+            encode_wl_message(&mut up_offer, 0xFF00_0001, WL_DATA_OFFER_EVT_OFFER, &p);
+        }
+        p.clear();
+        put_u32(&mut p, 3);
+        encode_wl_message(&mut up_offer, 0xFF00_0001, 1 /* source_actions */, &p);
+
+        // DnD enter with offer 0xFF00_0002
+        p.clear();
+        put_u32(&mut p, 0xFF00_0002);
+        encode_wl_message(&mut up_offer, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 1); // serial
+        put_u32(&mut p, 20); // surface
+        put_u32(&mut p, 0); // x
+        put_u32(&mut p, 0); // y
+        put_u32(&mut p, 0xFF00_0002);
+        encode_wl_message(&mut up_offer, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+
+        // Selection points to 0xFF00_0001
+        p.clear();
+        put_u32(&mut p, 0xFF00_0001);
+        encode_wl_message(&mut up_offer, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
+
+        let (to_down, syn_up2, fds_down2, events2) =
+            proxy.process_upstream(&up_offer, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        assert!(fds_down2.is_empty());
+        assert_eq!(events2.len(), 1);
+        match &events2[0] {
+            WlProxyEvent::SelectionOffer { mime_types } => {
+                assert_eq!(
+                    mime_types,
+                    &vec![
+                        "text/plain;charset=utf-8".to_string(),
+                        "text/html".to_string()
+                    ]
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(
+            proxy.current_selection_mimes(),
+            Some(vec![
+                "text/plain;charset=utf-8".to_string(),
+                "text/html".to_string()
+            ])
+        );
+
+        let syn2_msgs = parse_all(&syn_up2);
+        assert_eq!(syn2_msgs.len(), 1);
+        assert_eq!(syn2_msgs[0].obj_id, 0xFF00_0002);
+        assert_eq!(syn2_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // receive_selection encodes wl_data_offer.receive on 0xFF00_0001
+        let recv_bytes = proxy.receive_selection("text/html").unwrap();
+        let recv_msgs = parse_all(&recv_bytes);
+        assert_eq!(recv_msgs.len(), 1);
+        assert_eq!(recv_msgs[0].obj_id, 0xFF00_0001);
+        assert_eq!(recv_msgs[0].opcode, WL_DATA_OFFER_REQ_RECEIVE);
+        assert_eq!(read_string(&recv_msgs[0].payload, 0).unwrap().0, "text/html");
+
+        // Replacing with new offer 0xFF00_0003 destroys old 0xFF00_0001, then clearing destroys 0xFF00_0003.
+        let mut up_replace = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0003);
+        encode_wl_message(&mut up_replace, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_string(&mut p, "image/png");
+        encode_wl_message(&mut up_replace, 0xFF00_0003, WL_DATA_OFFER_EVT_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 0xFF00_0003);
+        encode_wl_message(&mut up_replace, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
+
+        // delete_id for 0xFF00_0001 and 0xFF00_0002 must be suppressed; unrelated ID 99 is forwarded.
+        for id in [0xFF00_0001, 0xFF00_0002, 99] {
+            p.clear();
+            put_u32(&mut p, id);
+            encode_wl_message(&mut up_replace, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID, &p);
+        }
+
+        let (to_down3, syn_up3, _, events3) =
+            proxy.process_upstream(&up_replace, Vec::new()).unwrap();
+        let down3_msgs = parse_all(&to_down3);
+        assert_eq!(down3_msgs.len(), 1);
+        assert_eq!(down3_msgs[0].obj_id, WL_DISPLAY_ID);
+        assert_eq!(down3_msgs[0].opcode, WL_DISPLAY_EVT_DELETE_ID);
+        assert_eq!(read_u32(&down3_msgs[0].payload, 0).unwrap(), 99);
+
+        let syn3_msgs = parse_all(&syn_up3);
+        assert_eq!(syn3_msgs.len(), 1);
+        assert_eq!(syn3_msgs[0].obj_id, 0xFF00_0001);
+        assert_eq!(syn3_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        assert_eq!(events3.len(), 1);
+        assert!(matches!(
+            &events3[0],
+            WlProxyEvent::SelectionOffer { mime_types } if mime_types == &vec!["image/png".to_string()]
+        ));
+
+        // Clear selection (offer_id = 0)
+        let mut up_clear = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_clear, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
+        let (to_down4, syn_up4, _, events4) =
+            proxy.process_upstream(&up_clear, Vec::new()).unwrap();
+        assert!(to_down4.is_empty());
+        let syn4_msgs = parse_all(&syn_up4);
+        assert_eq!(syn4_msgs.len(), 1);
+        assert_eq!(syn4_msgs[0].obj_id, 0xFF00_0003);
+        assert_eq!(syn4_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+        assert_eq!(events4.len(), 1);
+        assert!(matches!(events4[0], WlProxyEvent::SelectionCleared));
+        assert!(proxy.current_selection_mimes().is_none());
+        assert!(proxy.receive_selection("image/png").is_none());
+    }
+
+    #[test]
+    fn set_selection_requires_focus_suppresses_echo_extracts_send_fd_and_handles_cancelled() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 10, "wl_seat", 7);
+        encode_global(&mut up, 2, 11, "wl_data_device_manager", 3);
+        encode_global(&mut up, 2, 12, "zwp_linux_dmabuf_v1", 4);
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_msgs = parse_all(&syn_up);
+        let ddm_id = read_u32(
+            &syn_msgs[1].payload,
+            read_string(&syn_msgs[1].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+        let dd_id = read_u32(&syn_msgs[2].payload, 0).unwrap();
+
+        // Downstream binds wl_seat#50 and zwp_linux_dmabuf_v1#51 and creates pointer/keyboard/touch/feedback.
+        let mut ds = Vec::new();
+        encode_bind(&mut ds, 2, 10, "wl_seat", 7, 50);
+        encode_bind(&mut ds, 2, 12, "zwp_linux_dmabuf_v1", 4, 51);
+        p.clear();
+        put_u32(&mut p, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &p);
+        p.clear();
+        put_u32(&mut p, 53);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_KEYBOARD, &p);
+        p.clear();
+        put_u32(&mut p, 54);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_TOUCH, &p);
+        p.clear();
+        put_u32(&mut p, 55);
+        encode_wl_message(&mut ds, 51, ZWP_LINUX_DMABUF_V1_REQ_GET_DEFAULT_FEEDBACK, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        // Without keyboard focus or input serial, set_selection returns empty.
+        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+
+        // Test FD demuxing across partial message splits:
+        // keymap(fd_keymap) + format_table(fd_table) + unknown message(fd_other) split mid-message.
+        let fd_keymap = dummy_fd();
+        let fd_table = dummy_fd();
+        let fd_other = dummy_fd();
+        let id_keymap = fd_inode(&fd_keymap);
+        let id_table = fd_inode(&fd_table);
+        let id_other = fd_inode(&fd_other);
+
+        let mut up_fds_msg = Vec::new();
+        p.clear();
+        put_u32(&mut p, 1); // format
+        put_u32(&mut p, 4096); // size
+        encode_wl_message(&mut up_fds_msg, 53, WL_KEYBOARD_EVT_KEYMAP, &p);
+        p.clear();
+        put_u32(&mut p, 1024); // size
+        encode_wl_message(
+            &mut up_fds_msg,
+            55,
+            ZWP_LINUX_DMABUF_FEEDBACK_V1_EVT_FORMAT_TABLE,
+            &p,
+        );
+        p.clear();
+        put_u32(&mut p, 7);
+        encode_wl_message(&mut up_fds_msg, 99, 0, &p);
+
+        // Split inside the final unknown message so upstream_buf is non-empty on first call.
+        let split = up_fds_msg.len() - 4;
+        let (_, _, fds_part1, _) = proxy
+            .process_upstream(&up_fds_msg[..split], vec![fd_keymap, fd_table, fd_other])
+            .unwrap();
+        assert_eq!(fds_part1.len(), 2);
+        assert_eq!(fd_inode(&fds_part1[0]), id_keymap);
+        assert_eq!(fd_inode(&fds_part1[1]), id_table);
+
+        // Sending remainder finishes parsing and drains fd_other to downstream.
+        let (_, _, fds_part2, _) = proxy
+            .process_upstream(&up_fds_msg[split..], Vec::new())
+            .unwrap();
+        assert_eq!(fds_part2.len(), 1);
+        assert_eq!(fd_inode(&fds_part2[0]), id_other);
+
+        // Receive an upstream selection offer first (0xFF00_0010), then keyboard focus + serial 101.
+        let mut up_input = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0010);
+        encode_wl_message(&mut up_input, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_string(&mut p, "text/plain");
+        encode_wl_message(&mut up_input, 0xFF00_0010, WL_DATA_OFFER_EVT_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 0xFF00_0010);
+        encode_wl_message(&mut up_input, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
+
+        // Pointer enter alone (serial 100) without keyboard focus still blocks set_selection.
+        p.clear();
+        put_u32(&mut p, 100);
+        put_u32(&mut p, 20);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_input, 52, WL_POINTER_EVT_ENTER, &p);
+        proxy.process_upstream(&up_input, Vec::new()).unwrap();
+        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+
+        // Keyboard enter (serial 100) + key (serial 101)
+        let mut up_kbd = Vec::new();
+        p.clear();
+        put_u32(&mut p, 100);
+        put_u32(&mut p, 20);
+        put_u32(&mut p, 0); // empty keys array
+        encode_wl_message(&mut up_kbd, 53, WL_KEYBOARD_EVT_ENTER, &p);
+        p.clear();
+        put_u32(&mut p, 101);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 30);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up_kbd, 53, WL_KEYBOARD_EVT_KEY, &p);
+        proxy.process_upstream(&up_kbd, Vec::new()).unwrap();
+
+        // set_selection destroys current offer 0xFF00_0010, creates source, offers MIMEs, sets selection.
+        let set_bytes = proxy.set_selection(&[
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain".to_string(),
+        ]);
+        let set_msgs = parse_all(&set_bytes);
+        assert_eq!(set_msgs.len(), 5);
+        assert_eq!(set_msgs[0].obj_id, 0xFF00_0010);
+        assert_eq!(set_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+        assert_eq!(set_msgs[1].obj_id, ddm_id);
+        assert_eq!(
+            set_msgs[1].opcode,
+            WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE
+        );
+        let src1 = read_u32(&set_msgs[1].payload, 0).unwrap();
+        assert_eq!(set_msgs[2].obj_id, src1);
+        assert_eq!(set_msgs[2].opcode, WL_DATA_SOURCE_REQ_OFFER);
+        assert_eq!(
+            read_string(&set_msgs[2].payload, 0).unwrap().0,
+            "text/plain;charset=utf-8"
+        );
+        assert_eq!(set_msgs[3].obj_id, src1);
+        assert_eq!(set_msgs[3].opcode, WL_DATA_SOURCE_REQ_OFFER);
+        assert_eq!(read_string(&set_msgs[3].payload, 0).unwrap().0, "text/plain");
+        assert_eq!(set_msgs[4].obj_id, dd_id);
+        assert_eq!(set_msgs[4].opcode, WL_DATA_DEVICE_REQ_SET_SELECTION);
+        assert_eq!(read_u32(&set_msgs[4].payload, 0).unwrap(), src1);
+        assert_eq!(read_u32(&set_msgs[4].payload, 4).unwrap(), 101);
+        assert!(proxy.current_selection_mimes().is_none());
+
+        // Same serial 101 cannot be reused for another set_selection.
+        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+
+        // Echo of our own selection (0xFF00_0011) is suppressed and destroyed.
+        let mut up_echo = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0011);
+        encode_wl_message(&mut up_echo, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 0xFF00_0011);
+        encode_wl_message(&mut up_echo, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
+
+        // wl_data_source.send on src1 + keymap on 53 arrive together: FDs are demuxed cleanly.
+        let fd_send = dummy_fd();
+        let fd_keymap2 = dummy_fd();
+        let id_send = fd_inode(&fd_send);
+        let id_keymap2 = fd_inode(&fd_keymap2);
+
+        p.clear();
+        put_string(&mut p, "text/plain;charset=utf-8");
+        encode_wl_message(&mut up_echo, src1, WL_DATA_SOURCE_EVT_SEND, &p);
+        p.clear();
+        put_u32(&mut p, 1);
+        put_u32(&mut p, 4096);
+        encode_wl_message(&mut up_echo, 53, WL_KEYBOARD_EVT_KEYMAP, &p);
+
+        let (to_down_echo, syn_up_echo, fds_echo, events_echo) = proxy
+            .process_upstream(&up_echo, vec![fd_send, fd_keymap2])
+            .unwrap();
+        let down_echo_msgs = parse_all(&to_down_echo);
+        assert_eq!(down_echo_msgs.len(), 1);
+        assert_eq!(down_echo_msgs[0].obj_id, 53);
+        assert_eq!(down_echo_msgs[0].opcode, WL_KEYBOARD_EVT_KEYMAP);
+        assert_eq!(fds_echo.len(), 1);
+        assert_eq!(fd_inode(&fds_echo[0]), id_keymap2);
+
+        let syn_echo_msgs = parse_all(&syn_up_echo);
+        assert_eq!(syn_echo_msgs.len(), 1);
+        assert_eq!(syn_echo_msgs[0].obj_id, 0xFF00_0011);
+        assert_eq!(syn_echo_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        assert_eq!(events_echo.len(), 1);
+        match &events_echo[0] {
+            WlProxyEvent::DataSourceSend { mime_type, fd } => {
+                assert_eq!(mime_type, "text/plain;charset=utf-8");
+                assert_eq!(fd_inode(fd), id_send);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // New touch serial 102 allows replacing src1 -> src2; src1 becomes stale.
+        let mut up_touch = Vec::new();
+        p.clear();
+        put_u32(&mut p, 102);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 20);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_DOWN, &p);
+        proxy.process_upstream(&up_touch, Vec::new()).unwrap();
+
+        let set_bytes2 = proxy.set_selection(&["text/html".to_string()]);
+        let set_msgs2 = parse_all(&set_bytes2);
+        assert_eq!(set_msgs2[0].obj_id, src1);
+        assert_eq!(set_msgs2[0].opcode, WL_DATA_SOURCE_REQ_DESTROY);
+        let src2 = read_u32(&set_msgs2[1].payload, 0).unwrap();
+        assert_ne!(src1, src2);
+
+        // Late send on stale src1 pops/drops its FD without emitting DataSourceSend or forwarding FD;
+        // cancelled on active src2 destroys src2, moves it to stale_data_sources, and emits DataSourceCancelled.
+        let fd_stale = dummy_fd();
+        let mut up_late_and_cancel = Vec::new();
+        p.clear();
+        put_string(&mut p, "text/plain");
+        encode_wl_message(&mut up_late_and_cancel, src1, WL_DATA_SOURCE_EVT_SEND, &p);
+        encode_wl_message(
+            &mut up_late_and_cancel,
+            src2,
+            WL_DATA_SOURCE_EVT_CANCELLED,
+            &[],
+        );
+        for id in [src1, src2, 53] {
+            p.clear();
+            put_u32(&mut p, id);
+            encode_wl_message(
+                &mut up_late_and_cancel,
+                WL_DISPLAY_ID,
+                WL_DISPLAY_EVT_DELETE_ID,
+                &p,
+            );
+        }
+
+        let (to_down_lc, syn_up_lc, fds_lc, events_lc) = proxy
+            .process_upstream(&up_late_and_cancel, vec![fd_stale])
+            .unwrap();
+        assert!(fds_lc.is_empty());
+        let down_lc_msgs = parse_all(&to_down_lc);
+        assert_eq!(down_lc_msgs.len(), 1);
+        assert_eq!(down_lc_msgs[0].obj_id, WL_DISPLAY_ID);
+        assert_eq!(down_lc_msgs[0].opcode, WL_DISPLAY_EVT_DELETE_ID);
+        assert_eq!(read_u32(&down_lc_msgs[0].payload, 0).unwrap(), 53);
+
+        let syn_lc_msgs = parse_all(&syn_up_lc);
+        assert_eq!(syn_lc_msgs.len(), 1);
+        assert_eq!(syn_lc_msgs[0].obj_id, src2);
+        assert_eq!(syn_lc_msgs[0].opcode, WL_DATA_SOURCE_REQ_DESTROY);
+
+        assert_eq!(events_lc.len(), 1);
+        assert!(matches!(events_lc[0], WlProxyEvent::DataSourceCancelled));
+
+        // Re-register keyboard 56 via get_keyboard to test leave/re-enter + clear_selection.
+        let mut ds2 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 56);
+        encode_wl_message(&mut ds2, 50, WL_SEAT_REQ_GET_KEYBOARD, &p);
+        proxy.process_downstream(&ds2).unwrap();
+
+        let mut up_focus = Vec::new();
+        p.clear();
+        put_u32(&mut p, 103);
+        put_u32(&mut p, 20);
+        encode_wl_message(&mut up_focus, 56, WL_KEYBOARD_EVT_LEAVE, &p);
+        proxy.process_upstream(&up_focus, Vec::new()).unwrap();
+        assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
+
+        let mut up_refocus = Vec::new();
+        p.clear();
+        put_u32(&mut p, 104);
+        put_u32(&mut p, 20);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_refocus, 56, WL_KEYBOARD_EVT_ENTER, &p);
+        proxy.process_upstream(&up_refocus, Vec::new()).unwrap();
+
+        let set_bytes3 = proxy.set_selection(&["text/plain".to_string()]);
+        let set_msgs3 = parse_all(&set_bytes3);
+        let src3 = read_u32(&set_msgs3[0].payload, 0).unwrap();
+
+        // Pointer button serial 105 allows clear_selection to send set_selection(0, 105) + destroy(src3).
+        let mut up_btn = Vec::new();
+        p.clear();
+        put_u32(&mut p, 105);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up_btn, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_btn, Vec::new()).unwrap();
+
+        let clear_bytes = proxy.clear_selection();
+        let clear_msgs = parse_all(&clear_bytes);
+        assert_eq!(clear_msgs.len(), 2);
+        assert_eq!(clear_msgs[0].obj_id, dd_id);
+        assert_eq!(clear_msgs[0].opcode, WL_DATA_DEVICE_REQ_SET_SELECTION);
+        assert_eq!(read_u32(&clear_msgs[0].payload, 0).unwrap(), 0);
+        assert_eq!(read_u32(&clear_msgs[0].payload, 4).unwrap(), 105);
+        assert_eq!(clear_msgs[1].obj_id, src3);
+        assert_eq!(clear_msgs[1].opcode, WL_DATA_SOURCE_REQ_DESTROY);
     }
 }

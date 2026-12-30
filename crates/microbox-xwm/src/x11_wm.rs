@@ -1380,7 +1380,7 @@ use x11rb::protocol::Event;
         put_string(&mut g, "xdg_wm_base");
         put_u32(&mut g, 5);
         encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
-        proxy.process_upstream(&up).unwrap();
+        proxy.process_upstream(&up, Vec::new()).unwrap();
         proxy
     }
 

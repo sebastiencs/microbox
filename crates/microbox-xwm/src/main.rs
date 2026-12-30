@@ -284,6 +284,10 @@ impl XwmModel {
                         x11_wm.on_popup_done(wl_surface_id);
                     }
                 }
+                WlProxyEvent::SelectionOffer { .. }
+                | WlProxyEvent::SelectionCleared
+                | WlProxyEvent::DataSourceSend { .. }
+                | WlProxyEvent::DataSourceCancelled => {}
             }
         }
     }
@@ -408,9 +412,10 @@ impl Model for XwmModel {
                         return Ok(());
                     }
                     Self::arm_recvmsg(state.upstream_tx.fd, XwmAction::UpstreamRecv, dispatcher);
-                    let wrapped_fds: Vec<Rc<OwnedFd>> = fds.into_iter().map(Rc::new).collect();
-                    match state.wl_proxy.process_upstream(&buffer) {
-                        Ok((to_down, syn_up, events)) => {
+                    match state.wl_proxy.process_upstream(&buffer, fds) {
+                        Ok((to_down, syn_up, fds_for_downstream, events)) => {
+                            let wrapped_fds: Vec<Rc<OwnedFd>> =
+                                fds_for_downstream.into_iter().map(Rc::new).collect();
                             state.downstream_tx.enqueue(
                                 Direction::Downstream,
                                 to_down,
