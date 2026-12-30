@@ -119,6 +119,8 @@ pub enum WlProxyEvent {
     },
     ToplevelClose { wl_surface_id: u32 },
     PopupDone { wl_surface_id: u32 },
+    PointerEnter { wl_surface_id: u32 },
+    TouchDown { wl_surface_id: u32 },
     SelectionOffer { mime_types: Vec<String> },
     SelectionCleared,
     DataSourceSend { mime_type: String, fd: OwnedFd },
@@ -553,6 +555,14 @@ impl WlProxyState {
                 if matches!(msg.opcode, WL_POINTER_EVT_ENTER | WL_POINTER_EVT_BUTTON) {
                     self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
                 }
+                if msg.opcode == WL_POINTER_EVT_ENTER {
+                    let surface_id = read_u32(&msg.payload, 4)?;
+                    if surface_id != 0 {
+                        events.push(WlProxyEvent::PointerEnter {
+                            wl_surface_id: surface_id,
+                        });
+                    }
+                }
                 encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
                 continue;
             }
@@ -583,6 +593,12 @@ impl WlProxyState {
             if self.downstream_touches.contains(&msg.obj_id) {
                 if msg.opcode == WL_TOUCH_EVT_DOWN {
                     self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                    let surface_id = read_u32(&msg.payload, 8)?;
+                    if surface_id != 0 {
+                        events.push(WlProxyEvent::TouchDown {
+                            wl_surface_id: surface_id,
+                        });
+                    }
                 }
                 encode_wl_message(&mut to_downstream, msg.obj_id, msg.opcode, &msg.payload);
                 continue;
@@ -2161,14 +2177,19 @@ mod tests {
         put_u32(&mut p, 0xFF00_0010);
         encode_wl_message(&mut up_input, dd_id, WL_DATA_DEVICE_EVT_SELECTION, &p);
 
-        // Pointer enter alone (serial 100) without keyboard focus still blocks set_selection.
+        // Pointer enter alone (serial 100) without keyboard focus still blocks set_selection,
+        // and emits PointerEnter for surface 20.
         p.clear();
         put_u32(&mut p, 100);
         put_u32(&mut p, 20);
         put_u32(&mut p, 0);
         put_u32(&mut p, 0);
         encode_wl_message(&mut up_input, 52, WL_POINTER_EVT_ENTER, &p);
-        proxy.process_upstream(&up_input, Vec::new()).unwrap();
+        let (_, _, _, ptr_events) = proxy.process_upstream(&up_input, Vec::new()).unwrap();
+        assert!(ptr_events.iter().any(|e| matches!(
+            e,
+            WlProxyEvent::PointerEnter { wl_surface_id: 20 }
+        )));
         assert!(proxy.set_selection(&["text/plain".to_string()]).is_empty());
 
         // Keyboard enter (serial 100) + key (serial 101)
@@ -2276,7 +2297,11 @@ mod tests {
         put_u32(&mut p, 0);
         put_u32(&mut p, 0);
         encode_wl_message(&mut up_touch, 54, WL_TOUCH_EVT_DOWN, &p);
-        proxy.process_upstream(&up_touch, Vec::new()).unwrap();
+        let (_, _, _, touch_events) = proxy.process_upstream(&up_touch, Vec::new()).unwrap();
+        assert!(matches!(
+            touch_events.as_slice(),
+            [WlProxyEvent::TouchDown { wl_surface_id: 20 }]
+        ));
 
         let set_bytes2 = proxy.set_selection(&["text/html".to_string()]);
         let set_msgs2 = parse_all(&set_bytes2);

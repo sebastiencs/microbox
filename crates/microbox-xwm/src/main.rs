@@ -307,6 +307,12 @@ impl XwmModel {
                         x11_wm.on_popup_done(wl_surface_id);
                     }
                 }
+                WlProxyEvent::PointerEnter { wl_surface_id }
+                | WlProxyEvent::TouchDown { wl_surface_id } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_surface_pointer_enter(wl_surface_id);
+                    }
+                }
                 WlProxyEvent::SelectionOffer { mime_types } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
                         x11_wm.on_wayland_selection_offer(mime_types);
@@ -320,6 +326,22 @@ impl XwmModel {
                 WlProxyEvent::DataSourceSend { mime_type, fd } => {
                     if let Some(ref mut x11_wm) = state.x11_wm {
                         x11_wm.on_wayland_data_source_send(&mime_type, fd);
+                        match x11_wm.drain_events(&mut state.wl_proxy) {
+                            Ok(up) => {
+                                if !up.is_empty() {
+                                    state.upstream_tx.enqueue(
+                                        Direction::Upstream,
+                                        up,
+                                        Vec::new(),
+                                        dispatcher,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("microbox-xwm: X11 event error: {err}");
+                                dispatcher.request_shutdown(ShutdownReason::Quit);
+                            }
+                        }
                     }
                 }
                 WlProxyEvent::DataSourceCancelled => {
@@ -770,6 +792,7 @@ fn spawn_xwayland(
     cmd.arg(format!(":{display}"))
         .arg("-rootless")
         .arg("-noreset")
+        .arg("-force-xrandr-emulation")
         .arg("-nolisten")
         .arg("tcp");
     for fd in listen_fds {

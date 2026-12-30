@@ -9,7 +9,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GetGeometryReply,
-    GetPropertyReply, InputFocus, PropMode, SelectionNotifyEvent, Window, WindowClass,
+    GetPropertyReply, InputFocus, PropMode, SelectionNotifyEvent, StackMode, Window, WindowClass,
     SELECTION_NOTIFY_EVENT,
 };
 use x11rb::wrapper::ConnectionExt as _;
@@ -31,6 +31,8 @@ pub struct X11Atoms {
     pub wm_name: Atom,
     pub wm_class: Atom,
     pub wm_transient_for: Atom,
+    pub wm_state: Atom,
+    pub wm_hints: Atom,
     pub net_supported: Atom,
     pub net_supporting_wm_check: Atom,
     pub net_active_window: Atom,
@@ -56,6 +58,8 @@ impl X11Atoms {
         let wm_name = conn.intern_atom(false, b"WM_NAME").map_err(map_send)?;
         let wm_class = conn.intern_atom(false, b"WM_CLASS").map_err(map_send)?;
         let wm_transient_for = conn.intern_atom(false, b"WM_TRANSIENT_FOR").map_err(map_send)?;
+        let wm_state = conn.intern_atom(false, b"WM_STATE").map_err(map_send)?;
+        let wm_hints = conn.intern_atom(false, b"WM_HINTS").map_err(map_send)?;
         let net_supported = conn.intern_atom(false, b"_NET_SUPPORTED").map_err(map_send)?;
         let net_supporting_wm_check = conn
             .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
@@ -105,6 +109,14 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("WM_TRANSIENT_FOR", e))?
                 .atom,
+            wm_state: wm_state
+                .reply()
+                .map_err(|e| map_reply("WM_STATE", e))?
+                .atom,
+            wm_hints: wm_hints
+                .reply()
+                .map_err(|e| map_reply("WM_HINTS", e))?
+                .atom,
             net_supported: net_supported
                 .reply()
                 .map_err(|e| map_reply("_NET_SUPPORTED", e))?
@@ -152,6 +164,7 @@ struct X11WindowState {
     transient_for: Option<Window>,
     supports_delete_window: bool,
     supports_take_focus: bool,
+    no_input: bool,
     toplevel_created: bool,
     popup_created: bool,
     x: i16,
@@ -195,6 +208,8 @@ pub struct X11Wm<C: Connection> {
     pending_wayland_serials: HashMap<u64, u32>,
     pending_x11_serials: HashMap<u64, Window>,
     active_window: Option<Window>,
+    hovered_window: Option<Window>,
+    focus_history: Vec<Window>,
     owns_x11_clipboard: bool,
     wayland_offer_mimes: Vec<String>,
     x11_clipboard_targets: Vec<Atom>,
@@ -221,6 +236,13 @@ impl<C: Connection> X11Wm<C> {
             .map_err(|e| format!("X11 intern_atom send failed: {e}"))?
             .reply()
             .map_err(|e| format!("X11 intern_atom({wm_s_name}) reply failed: {e}"))?
+            .atom;
+        let net_wm_cm_name = format!("_NET_WM_CM_S{screen_num}");
+        let net_wm_cm_atom = conn
+            .intern_atom(false, net_wm_cm_name.as_bytes())
+            .map_err(|e| format!("X11 intern_atom send failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 intern_atom({net_wm_cm_name}) reply failed: {e}"))?
             .atom;
 
         let root_mask = EventMask::SUBSTRUCTURE_REDIRECT
@@ -324,6 +346,9 @@ impl<C: Connection> X11Wm<C> {
         conn.set_selection_owner(wm_check_window, wm_s_atom, x11rb::CURRENT_TIME)
             .map_err(|e| format!("X11 set_selection_owner({wm_s_name}) failed: {e}"))?;
 
+        conn.set_selection_owner(wm_check_window, net_wm_cm_atom, x11rb::CURRENT_TIME)
+            .map_err(|e| format!("X11 set_selection_owner({net_wm_cm_name}) failed: {e}"))?;
+
         conn.flush()
             .map_err(|e| format!("X11 flush failed during init: {e}"))?;
 
@@ -337,6 +362,8 @@ impl<C: Connection> X11Wm<C> {
             pending_wayland_serials: HashMap::new(),
             pending_x11_serials: HashMap::new(),
             active_window: None,
+            hovered_window: None,
+            focus_history: Vec::new(),
             owns_x11_clipboard: false,
             wayland_offer_mimes: Vec::new(),
             x11_clipboard_targets: Vec::new(),
@@ -488,36 +515,7 @@ impl<C: Connection> X11Wm<C> {
         }
 
         if activated && self.active_window != Some(win) {
-            self.active_window = Some(win);
-            let _ = self
-                .conn
-                .set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
-            let _ = self.conn.change_property32(
-                PropMode::REPLACE,
-                self.root,
-                self.atoms.net_active_window,
-                AtomEnum::WINDOW,
-                &[win],
-            );
-            let supports_take_focus = self
-                .windows
-                .get(&win)
-                .is_some_and(|w| w.supports_take_focus);
-            if supports_take_focus {
-                let msg = ClientMessageEvent::new(
-                    32,
-                    win,
-                    self.atoms.wm_protocols,
-                    [
-                        self.atoms.wm_take_focus,
-                        x11rb::CURRENT_TIME,
-                        0,
-                        0,
-                        0,
-                    ],
-                );
-                let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, msg);
-            }
+            self.focus_window(win);
             sent_x11_request = true;
         } else if !activated && self.active_window == Some(win) {
             self.active_window = None;
@@ -581,6 +579,19 @@ impl<C: Connection> X11Wm<C> {
         let _ = self.conn.flush();
     }
 
+    /// Raises the X11 window paired with `wl_surface_id` to the top of the X11
+    /// stacking order on pointer enter / touch down.
+    pub fn on_surface_pointer_enter(&mut self, wl_surface_id: u32) {
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return;
+        };
+        self.hovered_window = Some(win);
+        let _ = self
+            .conn
+            .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        let _ = self.conn.flush();
+    }
+
     /// Drains all pending X11 events from the connection, updating window state
     /// and returning any resulting upstream Wayland requests.
     pub fn drain_events(&mut self, wl_proxy: &mut WlProxyState) -> Result<Vec<u8>, String> {
@@ -624,6 +635,7 @@ impl<C: Connection> X11Wm<C> {
                     let transient_for = self.read_transient_for(e.window)?;
                     let (supports_delete_window, supports_take_focus) =
                         self.read_wm_protocols(e.window)?;
+                    let no_input = self.read_wm_hints_no_input(e.window)?;
 
                     let state = self.windows.entry(e.window).or_default();
                     state.mapped = true;
@@ -633,6 +645,7 @@ impl<C: Connection> X11Wm<C> {
                     state.transient_for = transient_for;
                     state.supports_delete_window = supports_delete_window;
                     state.supports_take_focus = supports_take_focus;
+                    state.no_input = no_input;
 
                     self.conn
                         .change_window_attributes(
@@ -644,6 +657,7 @@ impl<C: Connection> X11Wm<C> {
                     self.conn
                         .map_window(e.window)
                         .map_err(|err| format!("X11 map_window failed: {err}"))?;
+                    self.set_wm_state(e.window, 1);
                     sent_x11_request = true;
 
                     out.extend_from_slice(&self.try_create_role(e.window, wl_proxy));
@@ -665,6 +679,8 @@ impl<C: Connection> X11Wm<C> {
                             state.width = geom.width;
                             state.height = geom.height;
                         }
+                        self.set_wm_state(e.window, 1);
+                        sent_x11_request = true;
                         out.extend_from_slice(&self.try_create_role(e.window, wl_proxy));
                     }
                 }
@@ -779,53 +795,40 @@ impl<C: Connection> X11Wm<C> {
                         if let Some(state) = self.windows.get_mut(&e.window) {
                             state.transient_for = transient_for;
                         }
+                    } else if e.atom == self.atoms.wm_hints {
+                        let no_input = self.read_wm_hints_no_input(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.no_input = no_input;
+                        }
+                    }
+                }
+                Event::ReparentNotify(e) => {
+                    if e.window == self.wm_check_window {
+                        continue;
+                    }
+                    if e.parent != self.root {
+                        if self.unmap_window_state(e.window, wl_proxy, &mut out) {
+                            sent_x11_request = true;
+                        }
+                    } else {
+                        let state = self.windows.entry(e.window).or_default();
+                        state.x = e.x;
+                        state.y = e.y;
                     }
                 }
                 Event::UnmapNotify(e) => {
                     if e.window == self.wm_check_window {
                         continue;
                     }
-                    if self.active_window == Some(e.window) {
-                        self.active_window = None;
-                        let _ = self.conn.change_property32(
-                            PropMode::REPLACE,
-                            self.root,
-                            self.atoms.net_active_window,
-                            AtomEnum::WINDOW,
-                            &[x11rb::NONE],
-                        );
+                    if self.unmap_window_state(e.window, wl_proxy, &mut out) {
                         sent_x11_request = true;
-                    }
-                    if let Some(state) = self.windows.get_mut(&e.window) {
-                        state.mapped = false;
-                        state.toplevel_created = false;
-                        let was_popup = std::mem::take(&mut state.popup_created);
-                        if let Some(serial) = state.pending_serial.take() {
-                            self.pending_x11_serials.remove(&serial);
-                        }
-                        if let Some(wl_surface_id) = state.wl_surface_id.take() {
-                            self.surface_to_window.remove(&wl_surface_id);
-                            if was_popup {
-                                out.extend_from_slice(&wl_proxy.destroy_popup(wl_surface_id));
-                            } else {
-                                out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
-                            }
-                        }
                     }
                 }
                 Event::DestroyNotify(e) => {
                     if e.window == self.wm_check_window {
                         continue;
                     }
-                    if self.active_window == Some(e.window) {
-                        self.active_window = None;
-                        let _ = self.conn.change_property32(
-                            PropMode::REPLACE,
-                            self.root,
-                            self.atoms.net_active_window,
-                            AtomEnum::WINDOW,
-                            &[x11rb::NONE],
-                        );
+                    if self.withdraw_focus_and_hover(e.window) {
                         sent_x11_request = true;
                     }
                     if let Some(state) = self.windows.remove(&e.window) {
@@ -992,6 +995,108 @@ impl<C: Connection> X11Wm<C> {
         }
 
         Ok(out)
+    }
+
+    fn set_wm_state(&self, window: Window, state: u32) {
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms.wm_state,
+            self.atoms.wm_state,
+            &[state, 0],
+        );
+    }
+
+    fn focus_window(&mut self, win: Window) {
+        self.active_window = Some(win);
+        self.focus_history.retain(|&w| w != win);
+        self.focus_history.push(win);
+        let (no_input, supports_take_focus) = self
+            .windows
+            .get(&win)
+            .map_or((false, false), |w| (w.no_input, w.supports_take_focus));
+        if !no_input {
+            let _ = self
+                .conn
+                .set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+        }
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_active_window,
+            AtomEnum::WINDOW,
+            &[win],
+        );
+        if supports_take_focus {
+            let msg = ClientMessageEvent::new(
+                32,
+                win,
+                self.atoms.wm_protocols,
+                [
+                    self.atoms.wm_take_focus,
+                    x11rb::CURRENT_TIME,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, msg);
+        }
+    }
+
+    fn withdraw_focus_and_hover(&mut self, win: Window) -> bool {
+        if self.hovered_window == Some(win) {
+            self.hovered_window = None;
+        }
+        self.focus_history.retain(|&w| w != win);
+        if self.active_window != Some(win) {
+            return false;
+        }
+        let fallback = self.focus_history.iter().rev().copied().find(|&w| {
+            self.windows
+                .get(&w)
+                .is_some_and(|st| st.mapped && st.toplevel_created)
+        });
+        if let Some(fb) = fallback {
+            self.focus_window(fb);
+        } else {
+            self.active_window = None;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_active_window,
+                AtomEnum::WINDOW,
+                &[x11rb::NONE],
+            );
+        }
+        true
+    }
+
+    fn unmap_window_state(
+        &mut self,
+        win: Window,
+        wl_proxy: &mut WlProxyState,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.withdraw_focus_and_hover(win);
+        self.set_wm_state(win, 0);
+        if let Some(state) = self.windows.get_mut(&win) {
+            state.mapped = false;
+            state.toplevel_created = false;
+            let was_popup = std::mem::take(&mut state.popup_created);
+            if let Some(serial) = state.pending_serial.take() {
+                self.pending_x11_serials.remove(&serial);
+            }
+            if let Some(wl_surface_id) = state.wl_surface_id.take() {
+                self.surface_to_window.remove(&wl_surface_id);
+                if was_popup {
+                    out.extend_from_slice(&wl_proxy.destroy_popup(wl_surface_id));
+                } else {
+                    out.extend_from_slice(&wl_proxy.destroy_toplevel(wl_surface_id));
+                }
+            }
+        }
+        true
     }
 
     fn pair_window_surface(
@@ -1311,12 +1416,36 @@ impl<C: Connection> X11Wm<C> {
         }
         Ok((supports_delete, supports_take_focus))
     }
+
+    fn read_wm_hints_no_input(&self, window: Window) -> Result<bool, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.wm_hints,
+            AtomEnum::ANY.into(),
+            9,
+        )?
+        else {
+            return Ok(false);
+        };
+        if reply.format != 32 || reply.value.len() < 8 {
+            return Ok(false);
+        }
+        let Some(mut iter) = reply.value32() else {
+            return Ok(false);
+        };
+        let Some(flags) = iter.next() else {
+            return Ok(false);
+        };
+        let Some(input) = iter.next() else {
+            return Ok(false);
+        };
+        Ok((flags & 1 != 0) && input == 0)
+    }
 }
 
 fn decode_text_property(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .trim_end_matches('\0')
-        .to_string()
+    let prefix = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    String::from_utf8_lossy(prefix).into_owned()
 }
 
 fn decode_wm_class(bytes: &[u8]) -> String {
@@ -1350,9 +1479,10 @@ mod tests {
     use x11rb::protocol::xproto::{
         Atom, ClientMessageData, ClientMessageEvent, ConfigWindow, ConfigureNotifyEvent,
         ConfigureRequestEvent, CreateNotifyEvent, DestroyNotifyEvent, MapNotifyEvent,
-        MapRequestEvent, Property, PropertyNotifyEvent, Screen, SelectionClearEvent,
-        SelectionNotifyEvent, SelectionRequestEvent, Setup, StackMode, UnmapNotifyEvent, Window,
-        SELECTION_CLEAR_EVENT, SELECTION_NOTIFY_EVENT, SELECTION_REQUEST_EVENT,
+        MapRequestEvent, Property, PropertyNotifyEvent, ReparentNotifyEvent, Screen,
+        SelectionClearEvent, SelectionNotifyEvent, SelectionRequestEvent, Setup, StackMode,
+        UnmapNotifyEvent, Window, SELECTION_CLEAR_EVENT, SELECTION_NOTIFY_EVENT,
+        SELECTION_REQUEST_EVENT,
     };
     use x11rb::utils::RawFdContainer;
     use x11rb::x11_utils::{ExtInfoProvider, ExtensionInformation, TryParse, TryParseFd, X11Error};
@@ -1909,17 +2039,28 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 19 InternAtom (18 X11Atoms + WM_S0) + ChangeWindowAttributes(root) + CreateWindow(check)
-        // + 5 ChangeProperty + SetSelectionOwner(WM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 19);
+        // 22 InternAtom (20 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
+        // + SetSelectionOwner(_NET_WM_CM_S0)
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 22);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
             .expect("WM_S0 should be interned during init");
+        let cm_s0_atom = wm
+            .conn()
+            .atom("_NET_WM_CM_S0")
+            .expect("_NET_WM_CM_S0 should be interned during init");
         assert!(reqs.iter().any(|r| {
             r.opcode == 16 && {
                 let name_len = u16::from_ne_bytes([r.bytes[4], r.bytes[5]]) as usize;
                 &r.bytes[8..8 + name_len] == b"WM_S0"
+            }
+        }));
+        assert!(reqs.iter().any(|r| {
+            r.opcode == 16 && {
+                let name_len = u16::from_ne_bytes([r.bytes[4], r.bytes[5]]) as usize;
+                &r.bytes[8..8 + name_len] == b"_NET_WM_CM_S0"
             }
         }));
         let root_cwa = reqs.iter().find(|r| r.opcode == 2).unwrap();
@@ -1960,6 +2101,23 @@ mod tests {
         );
         assert_eq!(
             u32::from_ne_bytes(set_sel.bytes[12..16].try_into().unwrap()),
+            x11rb::CURRENT_TIME
+        );
+        let set_cm_sel = reqs
+            .iter()
+            .skip(set_sel_idx + 1)
+            .find(|r| r.opcode == 22)
+            .expect("SetSelectionOwner(_NET_WM_CM_S0) should be sent after WM_S0");
+        assert_eq!(
+            u32::from_ne_bytes(set_cm_sel.bytes[4..8].try_into().unwrap()),
+            wm.wm_check_window
+        );
+        assert_eq!(
+            u32::from_ne_bytes(set_cm_sel.bytes[8..12].try_into().unwrap()),
+            cm_s0_atom
+        );
+        assert_eq!(
+            u32::from_ne_bytes(set_cm_sel.bytes[12..16].try_into().unwrap()),
             x11rb::CURRENT_TIME
         );
     }
@@ -2132,6 +2290,7 @@ mod tests {
         assert_eq!(decode_wm_class(b"xeyes\0"), "xeyes");
         assert_eq!(decode_wm_class(b"\0\0"), "");
         assert_eq!(decode_text_property(b"Hello \xE2\x9C\x93\0"), "Hello ✓");
+        assert_eq!(decode_text_property(b"Title\0TrailingGarbage\0"), "Title");
 
         let conn = MockX11Connection::new(0x100);
         let mut wm = X11Wm::init(conn, 0).unwrap();
@@ -2402,6 +2561,7 @@ mod tests {
         wm.conn().set_prop_error(0x600, atoms.wm_class, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_transient_for, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_protocols, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_hints, 3);
 
         let mut err_ev = [0u8; 32];
         err_ev[0] = 0; // X11 Error
@@ -3132,5 +3292,309 @@ mod tests {
         );
         wm.drain_events(&mut wl_proxy).unwrap();
         assert!(!wm.owns_x11_clipboard);
+    }
+
+    #[test]
+    fn globally_active_icccm_focus_sends_only_take_focus_sets_wm_state_and_restores_mru_focus() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+        wm.conn().take_requests();
+
+        // Map window 0x810 (normal input model, WM_DELETE_WINDOW only)
+        wm.conn().set_prop_u32(
+            0x810,
+            atoms.wm_protocols,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.wm_delete_window],
+        );
+        wm.on_wl_surface_serial(81, 810, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x810,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x810,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([810, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let map1_reqs = wm.conn().take_requests();
+        let wm_state_normal = map1_reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x810
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.wm_state
+            })
+            .expect("MapRequest must set WM_STATE");
+        assert_eq!(
+            u32::from_ne_bytes(wm_state_normal.bytes[24..28].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_ne_bytes(wm_state_normal.bytes[28..32].try_into().unwrap()),
+            0
+        );
+
+        // Activate 0x810 -> focus_history = [0x810], SetInputFocus sent
+        wm.on_toplevel_configure(81, 0, 0, true);
+        assert_eq!(wm.active_window, Some(0x810));
+        assert_eq!(wm.focus_history, vec![0x810]);
+        let act1_reqs = wm.conn().take_requests();
+        assert!(act1_reqs.iter().any(|r| r.opcode == 42));
+
+        // Map window 0x820 as ICCCM Globally Active (WM_HINTS: flags=1, input=0; WM_TAKE_FOCUS)
+        wm.conn().set_prop_u32(
+            0x820,
+            atoms.wm_hints,
+            atoms.wm_hints,
+            &[1, 0, 1, 0, 0, 0, 0, 0, 0],
+        );
+        wm.conn().set_prop_u32(
+            0x820,
+            atoms.wm_protocols,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.wm_take_focus],
+        );
+        wm.on_wl_surface_serial(82, 820, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x820,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x820,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([820, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.windows.get(&0x820).unwrap().no_input);
+        wm.conn().take_requests();
+
+        // Activate 0x820 -> must NOT send SetInputFocus, MUST update _NET_ACTIVE_WINDOW and send WM_TAKE_FOCUS
+        wm.on_toplevel_configure(82, 0, 0, true);
+        assert_eq!(wm.active_window, Some(0x820));
+        assert_eq!(wm.focus_history, vec![0x810, 0x820]);
+        let act2_reqs = wm.conn().take_requests();
+        assert!(
+            !act2_reqs.iter().any(|r| r.opcode == 42),
+            "Globally Active window with WM_HINTS.input == 0 must not receive SetInputFocus"
+        );
+        let active_prop = act2_reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap())
+                        == atoms.net_active_window
+            })
+            .unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(active_prop.bytes[24..28].try_into().unwrap()),
+            0x820
+        );
+        let take_focus = act2_reqs.iter().find(|r| r.opcode == 25).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(take_focus.bytes[4..8].try_into().unwrap()),
+            0x820
+        );
+        assert_eq!(
+            u32::from_ne_bytes(take_focus.bytes[24..28].try_into().unwrap()),
+            atoms.wm_take_focus
+        );
+
+        // Unmap 0x820 -> restores MRU focus to 0x810 and sets WM_STATE = 0 (Withdrawn) on 0x820
+        wm.conn().push_event(
+            UnmapNotifyEvent {
+                response_type: 18,
+                sequence: 0,
+                event: 0x100,
+                window: 0x820,
+                from_configure: false,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert_eq!(wm.active_window, Some(0x810));
+        assert_eq!(wm.focus_history, vec![0x810]);
+        let unmap2_reqs = wm.conn().take_requests();
+        let restored_focus = unmap2_reqs.iter().find(|r| r.opcode == 42).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(restored_focus.bytes[4..8].try_into().unwrap()),
+            0x810
+        );
+        let restored_prop_idx = unmap2_reqs
+            .iter()
+            .position(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap())
+                        == atoms.net_active_window
+            })
+            .unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(unmap2_reqs[restored_prop_idx].bytes[24..28].try_into().unwrap()),
+            0x810
+        );
+        let withdrawn_idx = unmap2_reqs
+            .iter()
+            .position(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x820
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.wm_state
+            })
+            .unwrap();
+        assert!(withdrawn_idx > restored_prop_idx);
+        assert_eq!(
+            u32::from_ne_bytes(unmap2_reqs[withdrawn_idx].bytes[24..28].try_into().unwrap()),
+            0
+        );
+
+        // Toggle PropertyNotify(WM_HINTS) on 0x810 to no_input=true
+        wm.conn().set_prop_u32(
+            0x810,
+            atoms.wm_hints,
+            atoms.wm_hints,
+            &[1, 0, 1, 0, 0, 0, 0, 0, 0],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x810,
+                atom: atoms.wm_hints,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.windows.get(&0x810).unwrap().no_input);
+    }
+
+    #[test]
+    fn pointer_enter_raises_window_and_reparent_away_destroys_role() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        wm.on_wl_surface_serial(90, 900, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x900,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x900,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([900, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.on_toplevel_configure(90, 0, 0, true);
+        wm.conn().take_requests();
+
+        // Pointer enter raises window 0x900 with StackMode::ABOVE and records hovered_window
+        let flushes_before = wm.conn().flushes();
+        wm.on_surface_pointer_enter(90);
+        assert_eq!(wm.hovered_window, Some(0x900));
+        assert_eq!(wm.conn().flushes(), flushes_before + 1);
+        let raise_reqs = wm.conn().take_requests();
+        let cfg_req = raise_reqs.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(cfg_req.bytes[4..8].try_into().unwrap()),
+            0x900
+        );
+        assert_eq!(
+            u16::from_ne_bytes(cfg_req.bytes[8..10].try_into().unwrap()),
+            u16::from(ConfigWindow::STACK_MODE)
+        );
+        assert_eq!(
+            u32::from_ne_bytes(cfg_req.bytes[12..16].try_into().unwrap()),
+            u32::from(StackMode::ABOVE)
+        );
+
+        // ReparentNotify to root updates x/y without destroying the Wayland role
+        wm.conn().push_event(
+            ReparentNotifyEvent {
+                response_type: 21,
+                sequence: 0,
+                event: 0x100,
+                window: 0x900,
+                parent: 0x100,
+                x: 42,
+                y: 84,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+        assert_eq!(wm.windows.get(&0x900).unwrap().x, 42);
+        assert_eq!(wm.windows.get(&0x900).unwrap().y, 84);
+        assert!(wm.windows.get(&0x900).unwrap().toplevel_created);
+
+        // ReparentNotify away from root destroys Wayland role, clears hover/active/surface, sets WM_STATE=0
+        wm.conn().take_requests();
+        wm.conn().push_event(
+            ReparentNotifyEvent {
+                response_type: 21,
+                sequence: 0,
+                event: 0x100,
+                window: 0x900,
+                parent: 0x999,
+                x: 0,
+                y: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        let reparent_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert!(reparent_wl.iter().any(|m| m.opcode == XDG_TOPLEVEL_REQ_DESTROY));
+        assert!(reparent_wl.iter().any(|m| m.opcode == XDG_SURFACE_REQ_DESTROY));
+        assert_eq!(wm.hovered_window, None);
+        assert_eq!(wm.active_window, None);
+        assert!(!wm.surface_to_window.contains_key(&90));
+        let st = wm.windows.get(&0x900).unwrap();
+        assert!(!st.mapped);
+        assert!(!st.toplevel_created);
+        assert_eq!(st.wl_surface_id, None);
+        let reparent_reqs = wm.conn().take_requests();
+        let wm_state_withdrawn = reparent_reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x900
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.wm_state
+            })
+            .unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(wm_state_withdrawn.bytes[24..28].try_into().unwrap()),
+            0
+        );
     }
 }
