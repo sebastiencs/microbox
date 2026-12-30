@@ -318,6 +318,229 @@ fn kill_and_reap_remaining(daemons: Vec<PendingDaemon>) {
     }
 }
 
+fn relocate_fd_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    let new_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if new_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
+}
+
+fn bind_unix_listen_socket(path: &Path, owner: Option<(u32, u32)>) -> io::Result<OwnedFd> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let path_c = path_to_cstring(path)?;
+    let path_bytes = path_c.as_bytes();
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix socket path exceeds sockaddr_un::sun_path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &b) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = b as libc::c_char;
+    }
+
+    let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addrlen,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if let Some((uid, gid)) = owner {
+        if unsafe { libc::chown(path_c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    if unsafe { libc::listen(fd.as_raw_fd(), 128) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    relocate_fd_above_stdio(fd)
+}
+
+fn bind_abstract_listen_socket(name: &[u8]) -> io::Result<OwnedFd> {
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if name.is_empty() || 1 + name.len() > addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "abstract socket name is empty or exceeds sockaddr_un::sun_path",
+        ));
+    }
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    addr.sun_path[0] = 0;
+    for (dst, &b) in addr.sun_path[1..1 + name.len()].iter_mut().zip(name.iter()) {
+        *dst = b as libc::c_char;
+    }
+
+    let addrlen =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len()) as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addrlen,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    if unsafe { libc::listen(fd.as_raw_fd(), 128) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    relocate_fd_above_stdio(fd)
+}
+
+fn wait_for_first_connection(fds: &[RawFd], timeout_ms: libc::c_int) -> io::Result<bool> {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+
+    loop {
+        for pfd in &mut pfds {
+            pfd.revents = 0;
+        }
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc > 0 {
+            if pfds
+                .iter()
+                .any(|pfd| (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0)
+            {
+                return Err(io::Error::other("xwayland listen socket error"));
+            }
+            if pfds.iter().any(|pfd| (pfd.revents & libc::POLLIN) != 0) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn spawn_guest_daemon_with_listen_fds(
+    exe: &Path,
+    args: &[&str],
+    env_vars: &[(&str, &str)],
+    listen_fds: &[RawFd],
+    uid: u32,
+    gid: u32,
+) -> io::Result<libc::pid_t> {
+    let exe_cstr = path_to_cstring(exe)?;
+    let mut arg_cstrs = Vec::with_capacity(1 + args.len() + listen_fds.len() * 2);
+    arg_cstrs.push(exe_cstr.clone());
+    for arg in args {
+        arg_cstrs.push(to_cstring(arg)?);
+    }
+    for fd in listen_fds {
+        arg_cstrs.push(to_cstring("-listenfd")?);
+        arg_cstrs.push(to_cstring(&fd.to_string())?);
+    }
+    let argv_ptrs: Vec<*const libc::c_char> = arg_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+
+    let mut env_cstrs = Vec::with_capacity(env_vars.len());
+    for (k, v) in env_vars {
+        env_cstrs.push(to_cstring(&format!("{k}={v}"))?);
+    }
+    let envp_ptrs: Vec<*const libc::c_char> = env_cstrs
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+
+    let child_pid = unsafe { libc::fork() };
+    if child_pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if child_pid == 0 {
+        unsafe {
+            for &fd in listen_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    libc::_exit(126);
+                }
+            }
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if dev_null < 0 {
+                libc::_exit(126);
+            }
+            if libc::dup2(dev_null, libc::STDIN_FILENO) < 0
+                || libc::dup2(dev_null, libc::STDOUT_FILENO) < 0
+                || libc::dup2(dev_null, libc::STDERR_FILENO) < 0
+            {
+                libc::_exit(126);
+            }
+            if dev_null > libc::STDERR_FILENO {
+                libc::close(dev_null);
+            }
+            let gid_t = gid as libc::gid_t;
+            if libc::setgroups(1, &gid_t) != 0 {
+                libc::_exit(126);
+            }
+            if libc::setgid(gid_t) != 0 {
+                libc::_exit(126);
+            }
+            if libc::setuid(uid as libc::uid_t) != 0 {
+                libc::_exit(126);
+            }
+            libc::execve(exe_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    Ok(child_pid)
+}
+
 fn spawn_guest_daemon_with_ready_pipe(
     name: &'static str,
     exe: &Path,
@@ -332,14 +555,7 @@ fn spawn_guest_daemon_with_ready_pipe(
         return Err(io::Error::last_os_error());
     }
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let mut write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    if write_fd.as_raw_fd() < 3 {
-        let relocated = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-        if relocated < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        write_fd = unsafe { OwnedFd::from_raw_fd(relocated) };
-    }
+    let write_fd = relocate_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(fds[1]) })?;
     let write_raw = write_fd.as_raw_fd();
 
     let exe_cstr = path_to_cstring(exe)?;
@@ -541,21 +757,25 @@ fn spawn_guest_wayland_proxy(
     .map(Some)
 }
 
-fn spawn_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<Option<PendingDaemon>> {
+fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
     const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
     const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
+    const X11_UNIX_SOCKET: &str = "/tmp/.X11-unix/X0";
 
     let bin = Path::new(XWAYLAND_BIN);
     if !bin.is_file() {
         eprintln!("microbox-init: warning: {XWAYLAND_BIN} not found; skipping rootless Xwayland");
-        return Ok(None);
+        return Ok(());
     }
 
     let x11_dir = Path::new(X11_UNIX_DIR);
     fs::create_dir_all(x11_dir)?;
     fs::set_permissions(x11_dir, fs::Permissions::from_mode(0o1777))?;
 
-    let mut env_vars = vec![
+    let unix_fd = bind_unix_listen_socket(Path::new(X11_UNIX_SOCKET), Some((cfg.uid, cfg.gid)))?;
+    let abstract_fd = bind_abstract_listen_socket(X11_UNIX_SOCKET.as_bytes())?;
+
+    let mut env_vars: Vec<(&'static str, &'static str)> = vec![
         ("HOME", SANDBOX_HOME),
         ("PATH", DEFAULT_PATH),
         ("XDG_RUNTIME_DIR", GUEST_XDG_RUNTIME_DIR),
@@ -568,16 +788,42 @@ fn spawn_guest_xwayland(cfg: &GuestLaunchConfig) -> io::Result<Option<PendingDae
         }
     }
 
-    spawn_guest_daemon_with_ready_pipe(
-        "Xwayland",
-        bin,
-        &[":0", "-rootless", "-noreset", "-nolisten", "tcp"],
-        &env_vars,
-        ReadyFdArg::Separate("-displayfd"),
-        cfg.uid,
-        cfg.gid,
-    )
-    .map(Some)
+    let uid = cfg.uid;
+    let gid = cfg.gid;
+    std::thread::Builder::new()
+        .name("xwayland-activator".to_string())
+        .spawn(move || {
+            let poll_res =
+                wait_for_first_connection(&[unix_fd.as_raw_fd(), abstract_fd.as_raw_fd()], -1);
+            match poll_res {
+                Ok(true) => {
+                    let spawn_res = spawn_guest_daemon_with_listen_fds(
+                        Path::new(XWAYLAND_BIN),
+                        &[":0", "-rootless", "-noreset", "-nolisten", "tcp"],
+                        &env_vars,
+                        &[unix_fd.as_raw_fd(), abstract_fd.as_raw_fd()],
+                        uid,
+                        gid,
+                    );
+                    drop(unix_fd);
+                    drop(abstract_fd);
+                    match spawn_res {
+                        Ok(pid) => {
+                            let _ = reap_pid(pid);
+                        }
+                        Err(err) => {
+                            eprintln!("microbox-init: failed to spawn Xwayland: {err}");
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("microbox-init: xwayland-activator poll error: {err}");
+                }
+            }
+        })?;
+
+    Ok(())
 }
 
 fn spawn_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<Option<PendingDaemon>> {
@@ -774,14 +1020,12 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     wait_for_pending_daemons(wave1, Duration::from_secs(2))
         .map_err(|e| format!("wait for guest wave 1 daemons: {e}"))?;
 
-    let mut wave2 = Vec::new();
     if cfg.xwayland {
-        if let Some(daemon) =
-            spawn_guest_xwayland(&cfg).map_err(|e| format!("spawn_guest_xwayland: {e}"))?
-        {
-            wave2.push(daemon);
-        }
+        start_lazy_xwayland_activator(&cfg)
+            .map_err(|e| format!("start_lazy_xwayland_activator: {e}"))?;
     }
+
+    let mut wave2 = Vec::new();
     if dbus_started {
         if let Some(daemon) = spawn_guest_portal_daemon(&cfg)
             .map_err(|e| format!("spawn_guest_portal_daemon: {e}"))?
@@ -1390,5 +1634,89 @@ mod tests {
         )
         .expect_err("silent daemon should time out");
         assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn lazy_xwayland_sockets_wake_on_filesystem_and_abstract_connect() {
+        let dir = std::env::temp_dir().join(format!("microbox-x11-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let sock_path = dir.join("X0");
+        let abstract_name = format!("/tmp/.microbox-test-x11-{}", std::process::id());
+
+        let unix_fd = bind_unix_listen_socket(&sock_path, None).expect("bind unix socket");
+        let abstract_fd =
+            bind_abstract_listen_socket(abstract_name.as_bytes()).expect("bind abstract socket");
+
+        for raw in [unix_fd.as_raw_fd(), abstract_fd.as_raw_fd()] {
+            assert!(raw >= 3, "expected fd >= 3, got {raw}");
+            let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+            assert!(flags >= 0, "fcntl F_GETFD failed");
+            assert_ne!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
+        }
+
+        let listen_fds = [unix_fd.as_raw_fd(), abstract_fd.as_raw_fd()];
+        assert!(
+            !wait_for_first_connection(&listen_fds, 10).expect("idle poll"),
+            "idle sockets should time out"
+        );
+
+        let fs_client = UnixStream::connect(&sock_path).expect("connect filesystem socket");
+        assert!(
+            wait_for_first_connection(&listen_fds, 1000).expect("poll filesystem connect"),
+            "filesystem connect should wake poll"
+        );
+
+        let accepted = unsafe {
+            libc::accept(
+                unix_fd.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(accepted >= 0, "accept filesystem client");
+        drop(unsafe { OwnedFd::from_raw_fd(accepted) });
+        drop(fs_client);
+
+        assert!(
+            !wait_for_first_connection(&listen_fds, 10).expect("idle poll after accept"),
+            "sockets should be idle again after accept"
+        );
+
+        let raw_client =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(raw_client >= 0, "create abstract client socket");
+        let abs_client = unsafe { OwnedFd::from_raw_fd(raw_client) };
+
+        let name_bytes = abstract_name.as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        addr.sun_path[0] = 0;
+        for (dst, &b) in addr.sun_path[1..1 + name_bytes.len()]
+            .iter_mut()
+            .zip(name_bytes.iter())
+        {
+            *dst = b as libc::c_char;
+        }
+        let addrlen = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name_bytes.len())
+            as libc::socklen_t;
+        let conn_rc = unsafe {
+            libc::connect(
+                abs_client.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                addrlen,
+            )
+        };
+        assert_eq!(conn_rc, 0, "connect abstract socket");
+
+        assert!(
+            wait_for_first_connection(&listen_fds, 1000).expect("poll abstract connect"),
+            "abstract connect should wake poll"
+        );
+
+        drop(abs_client);
+        drop(unix_fd);
+        drop(abstract_fd);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
