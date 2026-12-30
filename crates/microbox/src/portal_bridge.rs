@@ -1,16 +1,22 @@
 use std::ffi::{CString, OsString};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
+#[cfg(test)]
+use std::fs::Permissions;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
+#[cfg(test)]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use microbox_core::{
@@ -731,8 +737,87 @@ impl Default for PortalBinaries {
     }
 }
 
+/// Host-side desktop portal bridge runtime driven by `session_daemon`'s `tema-runner` loop.
+pub(crate) struct PortalBridgeRuntime {
+    sock_path: PathBuf,
+    grants_dir: Option<PathBuf>,
+    cfg: PortalBridgeConfig,
+    bins: PortalBinaries,
+    stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    active_relays: Arc<AtomicUsize>,
+    active_watchers: Arc<AtomicUsize>,
+}
+
+impl PortalBridgeRuntime {
+    /// Binds the portal bridge Unix socket at `sock_path` (`0o600`).
+    pub(crate) fn bind(
+        sock_path: &Path,
+        cfg: PortalBridgeConfig,
+    ) -> Result<(Self, UnixListener), SupervisorError> {
+        let listener = crate::ring_accept::bind_unix_listener_0600(sock_path)?;
+        let grants_dir = if cfg.file_chooser {
+            cfg.grants_dir.clone()
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                sock_path: sock_path.to_path_buf(),
+                grants_dir,
+                cfg,
+                bins: PortalBinaries::default(),
+                stop: Arc::new(AtomicBool::new(false)),
+                active_conns: Arc::new(AtomicUsize::new(0)),
+                active_relays: Arc::new(AtomicUsize::new(0)),
+                active_watchers: Arc::new(AtomicUsize::new(0)),
+            },
+            listener,
+        ))
+    }
+
+    /// Spawns a bounded worker thread to handle an accepted portal client stream.
+    pub(crate) fn handle_stream(&self, stream: UnixStream) {
+        let Some(conn_guard) =
+            ActiveCountGuard::try_acquire(&self.active_conns, MAX_CONCURRENT_PORTAL_CONNS)
+        else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let conn_cfg = self.cfg.clone();
+        let conn_bins = self.bins.clone();
+        let conn_stop = Arc::clone(&self.stop);
+        let conn_relays = Arc::clone(&self.active_relays);
+        let conn_watchers = Arc::clone(&self.active_watchers);
+        let _ = thread::Builder::new()
+            .name("microbox-portal-conn".to_string())
+            .spawn(move || {
+                let _guard = conn_guard;
+                handle_portal_connection(
+                    stream,
+                    &conn_cfg,
+                    &conn_bins,
+                    &conn_stop,
+                    &conn_relays,
+                    &conn_watchers,
+                );
+            });
+    }
+}
+
+impl Drop for PortalBridgeRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = remove_if_exists(&self.sock_path);
+        if let Some(ref grants_dir) = self.grants_dir {
+            cleanup_dir_contents(grants_dir);
+        }
+    }
+}
+
 /// Owns the host desktop portal bridge thread, cleans up its Unix socket, and removes
 /// owned `grants_dir` contents on drop.
+#[cfg(test)]
 pub struct PortalBridgeGuard {
     sock_path: PathBuf,
     grants_dir: Option<PathBuf>,
@@ -740,6 +825,7 @@ pub struct PortalBridgeGuard {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl Drop for PortalBridgeGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -1421,6 +1507,7 @@ fn handle_portal_connection(
 }
 
 /// Starts the host-side desktop portal bridge listening on `sock_path`.
+#[cfg(test)]
 pub fn start_portal_bridge(
     sock_path: &Path,
     cfg: PortalBridgeConfig,
@@ -1428,6 +1515,7 @@ pub fn start_portal_bridge(
     start_portal_bridge_with_bins(sock_path, cfg, PortalBinaries::default())
 }
 
+#[cfg(test)]
 fn start_portal_bridge_with_bins(
     sock_path: &Path,
     cfg: PortalBridgeConfig,

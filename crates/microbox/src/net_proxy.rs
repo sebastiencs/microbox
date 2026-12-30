@@ -1,12 +1,18 @@
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(test)]
+use std::fs::Permissions;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
+#[cfg(test)]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::supervisor::{SupervisorError, io_err};
@@ -68,13 +74,54 @@ pub fn host_matches_allowlist(host: &str, patterns: &[String]) -> bool {
     false
 }
 
+/// Host-side HTTP/HTTPS CONNECT allowlist proxy runtime driven by `session_daemon`'s `tema-runner` loop.
+pub(crate) struct ProxyBridgeRuntime {
+    sock_path: PathBuf,
+    allow_hosts: Arc<Vec<String>>,
+}
+
+impl ProxyBridgeRuntime {
+    /// Binds the allowlist proxy Unix socket at `sock_path` (`0o600`).
+    pub(crate) fn bind(
+        sock_path: &Path,
+        allow_hosts: Vec<String>,
+    ) -> Result<(Self, UnixListener), SupervisorError> {
+        let listener = crate::ring_accept::bind_unix_listener_0600(sock_path)?;
+        Ok((
+            Self {
+                sock_path: sock_path.to_path_buf(),
+                allow_hosts: Arc::new(allow_hosts),
+            },
+            listener,
+        ))
+    }
+
+    /// Spawns a worker thread to handle an accepted proxy client stream.
+    pub(crate) fn handle_stream(&self, stream: UnixStream) {
+        let conn_patterns = Arc::clone(&self.allow_hosts);
+        let _ = thread::Builder::new()
+            .name("microbox-proxy-conn".to_string())
+            .spawn(move || {
+                handle_proxy_connection(stream, &conn_patterns, true);
+            });
+    }
+}
+
+impl Drop for ProxyBridgeRuntime {
+    fn drop(&mut self) {
+        let _ = remove_if_exists(&self.sock_path);
+    }
+}
+
 /// Owns the background allowlist HTTP/CONNECT proxy listener and cleans up its socket on drop.
+#[cfg(test)]
 pub struct AllowlistProxyGuard {
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl Drop for AllowlistProxyGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -95,6 +142,7 @@ fn remove_if_exists(path: &Path) -> Result<(), SupervisorError> {
 }
 
 /// Starts the host-side HTTP/HTTPS CONNECT allowlist proxy listening on `sock_path`.
+#[cfg(test)]
 pub fn start_allowlist_proxy(
     sock_path: &Path,
     allow_hosts: Vec<String>,
@@ -102,6 +150,7 @@ pub fn start_allowlist_proxy(
     start_allowlist_proxy_with_policy(sock_path, allow_hosts, true)
 }
 
+#[cfg(test)]
 fn start_allowlist_proxy_with_policy(
     sock_path: &Path,
     allow_hosts: Vec<String>,

@@ -22,10 +22,12 @@ use tema_runner::{
     RunnerState, ShutdownReason, io_uring::model::IoUringState,
 };
 
-use crate::portal_bridge::PortalBridgeConfig;
+use crate::audio_bridge::AudioBridgeRuntime;
+use crate::net_proxy::ProxyBridgeRuntime;
+use crate::portal_bridge::{PortalBridgeConfig, PortalBridgeRuntime};
 use crate::ring_accept::{UnixAcceptId, UnixAcceptModel, bind_unix_listener_0600};
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
-use crate::{audio_bridge, net_pasta, net_proxy, portal_bridge, wayland_ctx};
+use crate::{audio_bridge, net_pasta, wayland_ctx};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -35,6 +37,9 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const ACCEPT_ID_CONTROL: UnixAcceptId<SupervisorState> = UnixAcceptId::new(1);
+const ACCEPT_ID_PROXY: UnixAcceptId<SupervisorState> = UnixAcceptId::new(2);
+const ACCEPT_ID_AUDIO: UnixAcceptId<SupervisorState> = UnixAcceptId::new(3);
+const ACCEPT_ID_PORTAL: UnixAcceptId<SupervisorState> = UnixAcceptId::new(4);
 
 struct SupervisorState;
 
@@ -56,6 +61,9 @@ impl ModelAction for SupervisorModelAction {}
 struct SupervisorModel {
     ctx: Arc<DaemonContext>,
     active_handlers: Arc<(Mutex<usize>, Condvar)>,
+    proxy_rt: Option<ProxyBridgeRuntime>,
+    audio_rt: Option<AudioBridgeRuntime>,
+    portal_rt: Option<PortalBridgeRuntime>,
 }
 
 impl Model for SupervisorModel {
@@ -69,16 +77,39 @@ impl Model for SupervisorModel {
         dispatcher: &mut Dispatcher<SupervisorState>,
     ) -> Result<(), ModelFailure> {
         match action {
-            SupervisorModelAction::Accepted((_id, stream)) => {
-                let guard = ActiveHandlerGuard::acquire(&self.active_handlers);
-                let client_ctx = Arc::clone(&self.ctx);
-                thread::spawn(move || {
-                    let _guard = guard;
-                    handle_client(stream, &client_ctx);
-                });
+            SupervisorModelAction::Accepted((id, stream)) => {
+                if id == ACCEPT_ID_CONTROL {
+                    let guard = ActiveHandlerGuard::acquire(&self.active_handlers);
+                    let client_ctx = Arc::clone(&self.ctx);
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        handle_client(stream, &client_ctx);
+                    });
+                } else if id == ACCEPT_ID_PROXY {
+                    if let Some(ref proxy_rt) = self.proxy_rt {
+                        proxy_rt.handle_stream(stream);
+                    }
+                } else if id == ACCEPT_ID_AUDIO {
+                    if let Some(ref audio_rt) = self.audio_rt {
+                        audio_rt.handle_stream(stream);
+                    }
+                } else if id == ACCEPT_ID_PORTAL
+                    && let Some(ref portal_rt) = self.portal_rt
+                {
+                    portal_rt.handle_stream(stream);
+                }
             }
             SupervisorModelAction::Event(SupervisorEvent::VmmExited) => {
                 dispatcher.stop_model(ACCEPT_ID_CONTROL);
+                if self.proxy_rt.is_some() {
+                    dispatcher.stop_model(ACCEPT_ID_PROXY);
+                }
+                if self.audio_rt.is_some() {
+                    dispatcher.stop_model(ACCEPT_ID_AUDIO);
+                }
+                if self.portal_rt.is_some() {
+                    dispatcher.stop_model(ACCEPT_ID_PORTAL);
+                }
                 dispatcher.stop_singleton::<CommandBridgeModel<SupervisorState, SupervisorEvent>>();
                 dispatcher.request_shutdown(ShutdownReason::Quit);
             }
@@ -572,9 +603,12 @@ pub fn run_supervisor(
         Some(ref net_cfg) => Some(net_pasta::spawn_isolated_internet(&net_cfg.passt_socket)?),
         None => None,
     };
-    let _proxy_guard = match spec.vsock_proxy_socket {
-        Some(ref proxy_sock) => Some(net_proxy::start_allowlist_proxy(proxy_sock, allow_hosts)?),
-        None => None,
+    let (proxy_rt, proxy_listener) = match spec.vsock_proxy_socket {
+        Some(ref proxy_sock) => {
+            let (rt, listener) = ProxyBridgeRuntime::bind(proxy_sock, allow_hosts)?;
+            (Some(rt), Some(listener))
+        }
+        None => (None, None),
     };
     let _wl_guard = if spec.guest_config.wayland {
         let host_wl_sock = wayland_ctx::resolve_host_wayland_socket()?;
@@ -593,18 +627,16 @@ pub fn run_supervisor(
     } else {
         None
     };
-    let _audio_guard = match spec.vsock_audio_socket {
+    let (audio_rt, audio_listener) = match spec.vsock_audio_socket {
         Some(ref audio_sock) => {
             let host_pulse = audio_bridge::resolve_host_pulse_socket()?;
-            Some(audio_bridge::start_audio_bridge(
-                audio_sock,
-                &host_pulse,
-                allow_microphone,
-            )?)
+            let (rt, listener) =
+                AudioBridgeRuntime::bind(audio_sock, &host_pulse, allow_microphone)?;
+            (Some(rt), Some(listener))
         }
-        None => None,
+        None => (None, None),
     };
-    let _portal_guard = match spec.vsock_portal_socket {
+    let (portal_rt, portal_listener) = match spec.vsock_portal_socket {
         Some(ref portal_sock) => {
             if let Some(ref grants_dir) = spec.grants_dir {
                 match fs::remove_dir_all(grants_dir) {
@@ -633,7 +665,7 @@ pub fn run_supervisor(
                     )
                 })?;
             }
-            Some(portal_bridge::start_portal_bridge(
+            let (rt, listener) = PortalBridgeRuntime::bind(
                 portal_sock,
                 PortalBridgeConfig {
                     profile: profile.to_string(),
@@ -642,9 +674,10 @@ pub fn run_supervisor(
                     file_chooser: spec.guest_config.file_chooser,
                     grants_dir: spec.grants_dir.clone(),
                 },
-            )?)
+            )?;
+            (Some(rt), Some(listener))
         }
-        None => None,
+        None => (None, None),
     };
 
     let ring = IoUringState::<SupervisorState>::try_new()
@@ -713,16 +746,36 @@ pub fn run_supervisor(
     runner.add_model(Box::new(SupervisorModel {
         ctx: Arc::clone(&ctx),
         active_handlers: Arc::clone(&active_handlers),
+        proxy_rt,
+        audio_rt,
+        portal_rt,
     }));
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.start_model2(event_bridge);
-    let accept_model = UnixAcceptModel::new(
+    let accept_dispatch = Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Accepted);
+    dispatcher.start_model(
         ACCEPT_ID_CONTROL,
-        listener,
-        Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Accepted),
+        UnixAcceptModel::new(ACCEPT_ID_CONTROL, listener, accept_dispatch.clone()),
     );
-    dispatcher.start_model(ACCEPT_ID_CONTROL, accept_model);
+    if let Some(listener) = proxy_listener {
+        dispatcher.start_model(
+            ACCEPT_ID_PROXY,
+            UnixAcceptModel::new(ACCEPT_ID_PROXY, listener, accept_dispatch.clone()),
+        );
+    }
+    if let Some(listener) = audio_listener {
+        dispatcher.start_model(
+            ACCEPT_ID_AUDIO,
+            UnixAcceptModel::new(ACCEPT_ID_AUDIO, listener, accept_dispatch.clone()),
+        );
+    }
+    if let Some(listener) = portal_listener {
+        dispatcher.start_model(
+            ACCEPT_ID_PORTAL,
+            UnixAcceptModel::new(ACCEPT_ID_PORTAL, listener, accept_dispatch),
+        );
+    }
 
     let _outcome = runner.run(dispatcher);
 

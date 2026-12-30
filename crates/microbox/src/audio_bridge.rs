@@ -1,13 +1,20 @@
 use std::ffi::OsStr;
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(test)]
+use std::fs::Permissions;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+#[cfg(test)]
+use std::thread::JoinHandle;
 
 use crate::supervisor::{SupervisorError, io_err};
 
@@ -142,13 +149,65 @@ pub fn resolve_host_pulse_socket() -> Result<PathBuf, SupervisorError> {
     resolve_host_pulse_socket_from(pulse_server.as_deref(), xdg_runtime_dir.as_deref())
 }
 
+/// Host-side PulseAudio pstream gate runtime driven by `session_daemon`'s `tema-runner` loop.
+pub(crate) struct AudioBridgeRuntime {
+    sock_path: PathBuf,
+    host_pulse: PathBuf,
+    allow_microphone: bool,
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl AudioBridgeRuntime {
+    /// Binds the audio bridge Unix socket at `sock_path` (`0o600`).
+    pub(crate) fn bind(
+        sock_path: &Path,
+        host_pulse: &Path,
+        allow_microphone: bool,
+    ) -> Result<(Self, UnixListener), SupervisorError> {
+        let listener = crate::ring_accept::bind_unix_listener_0600(sock_path)?;
+        Ok((
+            Self {
+                sock_path: sock_path.to_path_buf(),
+                host_pulse: host_pulse.to_path_buf(),
+                allow_microphone,
+                active_conns: Arc::new(AtomicUsize::new(0)),
+            },
+            listener,
+        ))
+    }
+
+    /// Spawns a bounded worker thread to handle an accepted PulseAudio client stream.
+    pub(crate) fn handle_stream(&self, stream: UnixStream) {
+        let Some(conn_guard) = AudioConnGuard::try_acquire(&self.active_conns) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let target_sock = self.host_pulse.clone();
+        let allow_microphone = self.allow_microphone;
+        let _ = thread::Builder::new()
+            .name("microbox-audio-conn".to_string())
+            .spawn(move || {
+                let _guard = conn_guard;
+                handle_audio_connection(stream, &target_sock, allow_microphone);
+            });
+    }
+}
+
+impl Drop for AudioBridgeRuntime {
+    fn drop(&mut self) {
+        let _ = remove_if_exists(&self.sock_path);
+    }
+}
+
 /// Owns the host-side PulseAudio gate listener thread and removes its socket on drop.
+#[cfg(test)]
 pub struct AudioBridgeGuard {
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl Drop for AudioBridgeGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -348,6 +407,7 @@ fn handle_audio_connection(
 }
 
 /// Starts the host-side PulseAudio pstream gate proxy on `sock_path`.
+#[cfg(test)]
 pub fn start_audio_bridge(
     sock_path: &Path,
     host_pulse_sock: &Path,
