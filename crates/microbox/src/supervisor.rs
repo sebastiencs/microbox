@@ -266,6 +266,7 @@ pub fn build_launch_spec(
                 host_path: usr_path.clone(),
                 read_only: true,
                 fixed_owner: Some((0, 0)),
+                zero_cache: false,
             });
             guest_mounts.push(GuestMount {
                 tag: "usr".to_string(),
@@ -289,6 +290,7 @@ pub fn build_launch_spec(
                         host_path: host_path.clone(),
                         read_only: true,
                         fixed_owner: Some((0, 0)),
+                        zero_cache: false,
                     });
                     guest_mounts.push(GuestMount {
                         tag: tag.to_string(),
@@ -310,6 +312,7 @@ pub fn build_launch_spec(
                 host_path: rootfs_path.clone(),
                 read_only: false,
                 fixed_owner: None,
+                zero_cache: false,
             });
         }
     }
@@ -319,6 +322,7 @@ pub fn build_launch_spec(
         host_path: home_dir.to_path_buf(),
         read_only: false,
         fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+        zero_cache: false,
     });
     guest_mounts.push(GuestMount {
         tag: "home".to_string(),
@@ -339,6 +343,7 @@ pub fn build_launch_spec(
             host_path: mount.host.clone(),
             read_only,
             fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+            zero_cache: false,
         });
         guest_mounts.push(GuestMount {
             tag,
@@ -422,6 +427,10 @@ pub fn build_launch_spec(
         wayland: profile.wayland,
         gpu: profile.gpu,
         clipboard: profile.clipboard,
+        audio: false,
+        open_uri: false,
+        notifications: false,
+        file_chooser: false,
     };
 
     Ok(VmmLaunchSpec {
@@ -438,6 +447,9 @@ pub fn build_launch_spec(
         wayland_socket,
         wl_proxy_binary_path,
         gpu_drm: profile.gpu,
+        vsock_audio_socket: None,
+        vsock_portal_socket: None,
+        grants_dir: None,
     })
 }
 
@@ -630,6 +642,11 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            microphone: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -757,6 +774,11 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            microphone: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -871,6 +893,11 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            microphone: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
         let spec = build_launch_spec(
             &profile,

@@ -22,6 +22,14 @@ pub const GUEST_NET_GATEWAY: [u8; 4] = [192, 0, 2, 1];
 pub const PASTA_DNS_FORWARD_IP: &str = "169.254.53.1";
 pub const GUEST_XDG_RUNTIME_DIR: &str = "/run/user/1000";
 pub const GUEST_WAYLAND_DISPLAY: &str = "wayland-0";
+pub const VSOCK_AUDIO_PORT: u32 = 5002;
+pub const VSOCK_PORTAL_PORT: u32 = 5003;
+pub const GUEST_PULSE_SOCKET: &str = "/run/user/1000/pulse-native";
+pub const GUEST_PULSE_CLIENT_CONF: &str = "/run/microbox-pulse-client.conf";
+pub const GUEST_DBUS_SOCKET: &str = "/run/user/1000/bus";
+pub const GUEST_PORTAL_SOCKET: &str = "/run/user/1000/microbox-portal.sock";
+pub const GUEST_GRANTS_DIR: &str = "/run/microbox-grants";
+pub const GUEST_SHIM_BIN_DIR: &str = "/run/microbox-bin";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -77,6 +85,14 @@ pub struct GuestLaunchConfig {
     pub gpu: bool,
     #[serde(default)]
     pub clipboard: ClipboardPolicy,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub open_uri: bool,
+    #[serde(default)]
+    pub notifications: bool,
+    #[serde(default)]
+    pub file_chooser: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +101,8 @@ pub struct VmmFsShare {
     pub host_path: PathBuf,
     pub read_only: bool,
     pub fixed_owner: Option<(u32, u32)>,
+    #[serde(default)]
+    pub zero_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +127,12 @@ pub struct VmmLaunchSpec {
     pub wl_proxy_binary_path: Option<PathBuf>,
     #[serde(default)]
     pub gpu_drm: bool,
+    #[serde(default)]
+    pub vsock_audio_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub vsock_portal_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub grants_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -151,6 +175,10 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -170,12 +198,14 @@ mod tests {
                     host_path: PathBuf::from("/usr"),
                     read_only: true,
                     fixed_owner: Some((0, 0)),
+                    zero_cache: false,
                 },
                 VmmFsShare {
                     tag: "mnt-0".to_string(),
                     host_path: PathBuf::from("/tmp/project"),
                     read_only: false,
                     fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+                    zero_cache: false,
                 },
             ],
             vsock_exec_socket: None,
@@ -185,6 +215,9 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            vsock_audio_socket: None,
+            vsock_portal_socket: None,
+            grants_dir: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -248,6 +281,10 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -287,6 +324,10 @@ mod tests {
                 wayland: false,
                 gpu: false,
                 clipboard: ClipboardPolicy::FocusedPaste,
+                audio: false,
+                open_uri: false,
+                notifications: false,
+                file_chooser: false,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -322,6 +363,10 @@ mod tests {
                 wayland: false,
                 gpu: false,
                 clipboard: ClipboardPolicy::FocusedPaste,
+                audio: false,
+                open_uri: false,
+                notifications: false,
+                file_chooser: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -334,6 +379,9 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            vsock_audio_socket: None,
+            vsock_portal_socket: None,
+            grants_dir: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -366,6 +414,10 @@ mod tests {
                 wayland: false,
                 gpu: false,
                 clipboard: ClipboardPolicy::FocusedPaste,
+                audio: false,
+                open_uri: false,
+                notifications: false,
+                file_chooser: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -375,6 +427,9 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            vsock_audio_socket: None,
+            vsock_portal_socket: None,
+            grants_dir: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

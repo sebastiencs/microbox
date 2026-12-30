@@ -93,6 +93,44 @@ pub enum HostControl {
     Error { message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum PortalRequest {
+    OpenUri {
+        uri: String,
+        #[serde(default)]
+        oauth_port: Option<u16>,
+    },
+    Notify {
+        app_name: String,
+        summary: String,
+        body: String,
+        #[serde(default)]
+        replaces_id: u32,
+        #[serde(default)]
+        expire_timeout_ms: i32,
+    },
+    OpenFile {
+        title: String,
+        #[serde(default)]
+        multiple: bool,
+    },
+    SaveFile {
+        title: String,
+        suggested_name: String,
+        staged_file: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum PortalResponse {
+    Ok,
+    NotificationId { id: u32 },
+    GrantedFiles { guest_paths: Vec<PathBuf> },
+    Error { message: String },
+}
+
 /// Writes a binary-framed message (`[u8 kind][u32 be len][payload]`), rejecting payloads over `MAX_FRAME_LEN`.
 pub fn write_frame<W: Write>(w: &mut W, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_FRAME_LEN {
@@ -321,6 +359,91 @@ mod tests {
         }
         assert_eq!(
             read_json_frame::<_, HostControl>(&mut cursor).expect("EOF"),
+            None
+        );
+    }
+
+    #[test]
+    fn portal_request_and_response_json_roundtrip() {
+        let requests = vec![
+            PortalRequest::OpenUri {
+                uri: "https://example.com/auth".to_string(),
+                oauth_port: Some(8085),
+            },
+            PortalRequest::OpenUri {
+                uri: "http://localhost:3000".to_string(),
+                oauth_port: None,
+            },
+            PortalRequest::Notify {
+                app_name: "Firefox".to_string(),
+                summary: "Download complete".to_string(),
+                body: "archive.tar.gz".to_string(),
+                replaces_id: 42,
+                expire_timeout_ms: -1,
+            },
+            PortalRequest::OpenFile {
+                title: "Select file".to_string(),
+                multiple: true,
+            },
+            PortalRequest::SaveFile {
+                title: "Save output".to_string(),
+                suggested_name: "report.pdf".to_string(),
+                staged_file: "report.pdf".to_string(),
+            },
+        ];
+
+        let mut req_buf = Vec::new();
+        for req in &requests {
+            write_json_frame(&mut req_buf, req).expect("write PortalRequest");
+        }
+        let mut req_cursor = Cursor::new(&req_buf);
+        for expected in &requests {
+            let decoded: Option<PortalRequest> =
+                read_json_frame(&mut req_cursor).expect("read PortalRequest");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, PortalRequest>(&mut req_cursor).expect("EOF"),
+            None
+        );
+
+        let open_uri_defaults: PortalRequest =
+            serde_json::from_str(r#"{"type":"open-uri","uri":"https://example.com"}"#)
+                .expect("deserialize OpenUri defaults");
+        assert_eq!(
+            open_uri_defaults,
+            PortalRequest::OpenUri {
+                uri: "https://example.com".to_string(),
+                oauth_port: None,
+            }
+        );
+
+        let responses = vec![
+            PortalResponse::Ok,
+            PortalResponse::NotificationId { id: 7 },
+            PortalResponse::GrantedFiles {
+                guest_paths: vec![
+                    PathBuf::from("/run/microbox-grants/abc-doc.pdf"),
+                    PathBuf::from("/run/microbox-grants/def-img.png"),
+                ],
+            },
+            PortalResponse::Error {
+                message: "permission denied".to_string(),
+            },
+        ];
+
+        let mut resp_buf = Vec::new();
+        for resp in &responses {
+            write_json_frame(&mut resp_buf, resp).expect("write PortalResponse");
+        }
+        let mut resp_cursor = Cursor::new(&resp_buf);
+        for expected in &responses {
+            let decoded: Option<PortalResponse> =
+                read_json_frame(&mut resp_cursor).expect("read PortalResponse");
+            assert_eq!(decoded.as_ref(), Some(expected));
+        }
+        assert_eq!(
+            read_json_frame::<_, PortalResponse>(&mut resp_cursor).expect("EOF"),
             None
         );
     }

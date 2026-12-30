@@ -331,12 +331,17 @@ mod tests {
                 wayland: false,
                 gpu: false,
                 clipboard: ClipboardPolicy::FocusedPaste,
+                audio: false,
+                open_uri: false,
+                notifications: false,
+                file_chooser: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
                 host_path: PathBuf::from("/usr"),
                 read_only: true,
                 fixed_owner: Some((0, 0)),
+                zero_cache: false,
             }],
             vsock_exec_socket: None,
             console_log_path: None,
@@ -345,6 +350,9 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            vsock_audio_socket: None,
+            vsock_portal_socket: None,
+            grants_dir: None,
         }
     }
 
@@ -371,6 +379,7 @@ mod tests {
             host_path: PathBuf::from("/tmp"),
             read_only: true,
             fixed_owner: None,
+            zero_cache: false,
         });
         assert!(validate_vmm_launch_spec(&root_tag).is_err());
 
@@ -380,6 +389,7 @@ mod tests {
             host_path: PathBuf::from("/tmp"),
             read_only: true,
             fixed_owner: None,
+            zero_cache: false,
         });
         assert!(validate_vmm_launch_spec(&empty_tag).is_err());
 
@@ -389,6 +399,7 @@ mod tests {
             host_path: PathBuf::from("/tmp"),
             read_only: true,
             fixed_owner: None,
+            zero_cache: false,
         });
         assert!(validate_vmm_launch_spec(&duplicate_tag).is_err());
     }

@@ -879,6 +879,10 @@ mod tests {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         };
 
         let mut param_env = BTreeMap::new();

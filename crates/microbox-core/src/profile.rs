@@ -90,6 +90,11 @@ pub struct Profile {
     pub wayland: bool,              // default: false
     pub gpu: bool,                  // default: false
     pub clipboard: ClipboardPolicy, // default: FocusedPaste
+    pub audio: bool,                // default: false
+    pub microphone: bool,           // default: false
+    pub open_uri: bool,             // default: false
+    pub notifications: bool,        // default: false
+    pub file_chooser: bool,         // default: false
 }
 
 impl Profile {
@@ -110,6 +115,11 @@ impl Profile {
             wayland: false,
             gpu: false,
             clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            microphone: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
         }
     }
 }
@@ -315,6 +325,13 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         });
     }
 
+    if profile.microphone && !profile.audio {
+        return Err(ProfileError::InvalidValue {
+            field: "microphone",
+            reason: "microphone requires audio #true".to_string(),
+        });
+    }
+
     Ok(())
 }
 
@@ -414,6 +431,21 @@ pub fn profile_proxy_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, Pro
 /// Returns the host-side Wayland security-context listener path `<runtime_dir>/<name>.wayland`.
 pub fn profile_wayland_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
     profile_runtime_file(runtime_dir, name, "wayland")
+}
+
+/// Returns the host-side PulseAudio bridge Unix listener path `<runtime_dir>/<name>.audio`.
+pub fn profile_audio_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "audio")
+}
+
+/// Returns the host-side desktop portal bridge Unix listener path `<runtime_dir>/<name>.portal`.
+pub fn profile_portal_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "portal")
+}
+
+/// Returns the host-side zero-cache file-chooser grants directory `<runtime_dir>/<name>.grants`.
+pub fn profile_grants_dir(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "grants")
 }
 
 #[cfg(feature = "kdl")]
@@ -675,7 +707,8 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "wayland" | "gpu" | "clipboard" => {
+                | "wayland" | "gpu" | "clipboard" | "audio" | "microphone" | "open-uri"
+                | "notifications" | "file-chooser" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -767,6 +800,21 @@ mod kdl_parser {
                                 }
                             };
                         }
+                        "audio" => {
+                            profile.audio = single_bool_arg(node, "audio")?;
+                        }
+                        "microphone" => {
+                            profile.microphone = single_bool_arg(node, "microphone")?;
+                        }
+                        "open-uri" => {
+                            profile.open_uri = single_bool_arg(node, "open-uri")?;
+                        }
+                        "notifications" => {
+                            profile.notifications = single_bool_arg(node, "notifications")?;
+                        }
+                        "file-chooser" => {
+                            profile.file_chooser = single_bool_arg(node, "file-chooser")?;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -818,6 +866,11 @@ mod tests {
         assert!(!minimal.wayland);
         assert!(!minimal.gpu);
         assert_eq!(minimal.clipboard, ClipboardPolicy::FocusedPaste);
+        assert!(!minimal.audio);
+        assert!(!minimal.microphone);
+        assert!(!minimal.open_uri);
+        assert!(!minimal.notifications);
+        assert!(!minimal.file_chooser);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -831,6 +884,11 @@ mod tests {
             wayland #true
             gpu #true
             clipboard "bidirectional"
+            audio #true
+            microphone #true
+            open-uri #true
+            notifications #true
+            file-chooser #true
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -859,6 +917,11 @@ mod tests {
         assert!(full.wayland);
         assert!(full.gpu);
         assert_eq!(full.clipboard, ClipboardPolicy::Bidirectional);
+        assert!(full.audio);
+        assert!(full.microphone);
+        assert!(full.open_uri);
+        assert!(full.notifications);
+        assert!(full.file_chooser);
         assert_eq!(
             full.mounts,
             vec![
@@ -909,6 +972,11 @@ mod tests {
             "wayland #true\nwayland #false",
             "gpu #true\ngpu #false",
             "clipboard \"focused-paste\"\nclipboard \"disabled\"",
+            "audio #true\naudio #false",
+            "microphone #true\nmicrophone #false",
+            "open-uri #true\nopen-uri #false",
+            "notifications #true\nnotifications #false",
+            "file-chooser #true\nfile-chooser #false",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -942,6 +1010,19 @@ mod tests {
             "clipboard",
             "clipboard \"disabled\" \"bidirectional\"",
             "clipboard \"disabled\" { child 1; }",
+            "audio \"true\"",
+            "audio 1",
+            "audio",
+            "audio #true #false",
+            "audio #true { child 1; }",
+            "microphone \"true\"",
+            "microphone",
+            "open-uri \"true\"",
+            "open-uri",
+            "notifications \"true\"",
+            "notifications",
+            "file-chooser \"true\"",
+            "file-chooser",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
@@ -949,6 +1030,24 @@ mod tests {
                 "expected InvalidValue for `{bad_bounds}`, got {err:?}"
             );
         }
+
+        let mut mic_no_audio = parse_profile_kdl(
+            "mic-only",
+            r#"
+                command "/usr/bin/sh"
+                microphone #true
+            "#,
+        )
+        .expect("microphone without audio parses before validation");
+        assert!(matches!(
+            validate_profile(&mic_no_audio),
+            Err(ProfileError::InvalidValue {
+                field: "microphone",
+                ..
+            })
+        ));
+        mic_no_audio.audio = true;
+        validate_profile(&mic_no_audio).expect("microphone with audio #true validates");
 
         let bad_syntax = parse_profile_kdl("p", "vcpus \"not-an-int");
         assert!(matches!(bad_syntax, Err(ProfileError::KdlParse(_))));
@@ -1095,6 +1194,18 @@ mod tests {
             profile_wayland_path(runtime_dir, "dev-box").unwrap(),
             PathBuf::from("/run/user/1000/microbox/dev-box.wayland")
         );
+        assert_eq!(
+            profile_audio_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.audio")
+        );
+        assert_eq!(
+            profile_portal_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.portal")
+        );
+        assert_eq!(
+            profile_grants_dir(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.grants")
+        );
 
         for invalid in ["", ".", "..", "../escape", "foo/bar"] {
             assert!(profile_socket_path(runtime_dir, invalid).is_err());
@@ -1104,6 +1215,9 @@ mod tests {
             assert!(profile_passt_path(runtime_dir, invalid).is_err());
             assert!(profile_proxy_path(runtime_dir, invalid).is_err());
             assert!(profile_wayland_path(runtime_dir, invalid).is_err());
+            assert!(profile_audio_path(runtime_dir, invalid).is_err());
+            assert!(profile_portal_path(runtime_dir, invalid).is_err());
+            assert!(profile_grants_dir(runtime_dir, invalid).is_err());
         }
 
         let fallback = default_runtime_dir(1000);
