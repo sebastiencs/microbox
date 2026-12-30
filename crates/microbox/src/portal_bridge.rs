@@ -296,9 +296,24 @@ impl Drop for ActiveCountGuard {
 }
 
 /// Binds a one-shot time-bounded localhost HTTP listener on `127.0.0.1:<port>` for OAuth callbacks.
+#[cfg(test)]
 pub fn spawn_one_shot_oauth_relay(
     port: u16,
     stop: Arc<AtomicBool>,
+    active_relays: Arc<AtomicUsize>,
+) -> Result<SocketAddr, SupervisorError> {
+    spawn_one_shot_oauth_relay_with_cancel(
+        port,
+        stop,
+        Arc::new(AtomicBool::new(false)),
+        active_relays,
+    )
+}
+
+fn spawn_one_shot_oauth_relay_with_cancel(
+    port: u16,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     active_relays: Arc<AtomicUsize>,
 ) -> Result<SocketAddr, SupervisorError> {
     #[cfg(not(test))]
@@ -336,7 +351,7 @@ pub fn spawn_one_shot_oauth_relay(
             let _guard = relay_guard;
             let deadline = Instant::now() + OAUTH_RELAY_TIMEOUT;
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -461,7 +476,8 @@ fn sanitize_suggested_filename(name: &str) -> String {
         cleaned.remove(0);
     }
     if cleaned.len() > 200 {
-        cleaned.truncate(200);
+        let end = cleaned.floor_char_boundary(200);
+        cleaned.truncate(end);
     }
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "file".to_string()
@@ -491,9 +507,14 @@ fn handle_portal_request(
             if let Err(msg) = validate_open_uri(&uri) {
                 return err_resp(msg);
             }
+            let relay_cancel = Arc::new(AtomicBool::new(false));
             if let Some(port) = oauth_port
-                && let Err(err) =
-                    spawn_one_shot_oauth_relay(port, Arc::clone(stop), Arc::clone(active_relays))
+                && let Err(err) = spawn_one_shot_oauth_relay_with_cancel(
+                    port,
+                    Arc::clone(stop),
+                    Arc::clone(&relay_cancel),
+                    Arc::clone(active_relays),
+                )
             {
                 return err_resp(err.to_string());
             }
@@ -512,7 +533,10 @@ fn handle_portal_request(
                         });
                     PortalResponse::Ok
                 }
-                Err(err) => err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display())),
+                Err(err) => {
+                    relay_cancel.store(true, Ordering::Relaxed);
+                    err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display()))
+                }
             }
         }
         PortalRequest::Notify {
@@ -1178,5 +1202,14 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sanitize_suggested_filename_truncates_multibyte_utf8_without_panicking() {
+        let input = format!("a{}", "é".repeat(120));
+        assert!(input.len() > 200);
+        let sanitized = sanitize_suggested_filename(&input);
+        assert!(sanitized.len() <= 200);
+        assert!(sanitized.starts_with("aé"));
     }
 }
