@@ -99,6 +99,22 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), SANDBOX_HOME.to_string());
+    env.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        format!("{SANDBOX_HOME}/.config"),
+    );
+    env.insert(
+        "XDG_DATA_HOME".to_string(),
+        format!("{SANDBOX_HOME}/.local/share"),
+    );
+    env.insert(
+        "XDG_CACHE_HOME".to_string(),
+        format!("{SANDBOX_HOME}/.cache"),
+    );
+    env.insert(
+        "XDG_STATE_HOME".to_string(),
+        format!("{SANDBOX_HOME}/.local/state"),
+    );
     env.insert("USER".to_string(), SANDBOX_USER.to_string());
     env.insert("LOGNAME".to_string(), SANDBOX_USER.to_string());
     env.insert("PATH".to_string(), default_path);
@@ -285,6 +301,7 @@ fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::
                 fs::create_dir_all(&gl_parent)?;
             }
             mount_fs("tmpfs", &gl_parent, "tmpfs", 0, Some("size=1M,mode=0755"))?;
+            let _ = unix_fs::symlink("default/lib", gl_parent.join("lib"));
             mounted_gl_tmpfs = true;
         }
         if !target.is_dir() {
@@ -610,6 +627,15 @@ pub fn mount_virtual_filesystems() -> io::Result<()> {
         "devpts",
         libc::MS_NOSUID | libc::MS_NOEXEC,
         None,
+    )?;
+
+    fs::create_dir_all("/newroot/dev/shm")?;
+    mount_fs(
+        "tmpfs",
+        Path::new("/newroot/dev/shm"),
+        "tmpfs",
+        libc::MS_NODEV | libc::MS_NOSUID,
+        Some("mode=1777"),
     )?;
 
     mount_fs(
