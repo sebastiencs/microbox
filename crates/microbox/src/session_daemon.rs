@@ -25,6 +25,7 @@ use tema_runner::{
 use crate::audio_bridge::AudioBridgeRuntime;
 use crate::net_proxy::ProxyBridgeRuntime;
 use crate::portal_bridge::{PortalBridgeConfig, PortalBridgeRuntime};
+use crate::pw_bridge::PwBridgeGuard;
 use crate::ring_accept::{UnixAcceptId, UnixAcceptModel, bind_unix_listener_0600};
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
 use crate::wayland_dnd_proxy::WaylandDndProxyGuard;
@@ -656,6 +657,13 @@ pub fn run_supervisor(
     } else {
         None
     };
+    let pw_guard = match spec.pw_socket {
+        Some(ref pw_sock) => {
+            let (guard, _pw_handle) = PwBridgeGuard::start(pw_sock)?;
+            Some(guard)
+        }
+        None => None,
+    };
     let (audio_rt, audio_listener) = match spec.vsock_audio_socket {
         Some(ref audio_sock) => {
             let host_pulse = audio_bridge::resolve_host_pulse_socket()?;
@@ -846,6 +854,7 @@ pub fn run_supervisor(
     let _ = wait_for_vmm_exit_flag(&vmm_exited, Duration::from_secs(1));
     let _ = reaper_handle.join();
     drop(wl_dnd_guard);
+    drop(pw_guard);
 
     Ok(())
 }
