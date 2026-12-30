@@ -1,0 +1,14 @@
+[package]
+name = "microbox-wl-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+libc = "0.2.192"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"

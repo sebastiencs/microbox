@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/microbox-core", "crates/microbox-vmm", "crates/microbox"]
-exclude = ["crates/microbox-init"]
+exclude = ["crates/microbox-init", "crates/microbox-wl-proxy"]
 resolver = "2"
 
 [workspace.package]
