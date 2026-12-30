@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use microbox_core::proto::{PortalRequest, PortalResponse};
+use microbox_core::proto::{
+    PortalRequest, PortalResponse, SettingValue, read_json_frame, write_json_frame,
+};
 use microbox_core::spec::ThemeSnapshot;
 use tema_dbus::address::BusAddress;
 use tema_dbus::bridge::{command_bridge, CommandSender};
@@ -36,6 +40,7 @@ struct PortalState {
     next_seq: u64,
     cmd_tx: CommandSender<PortalCommand>,
     portal_sock: PathBuf,
+    pub settings: SettingsStore,
 }
 
 impl RunnerState for PortalState {
@@ -60,6 +65,11 @@ enum PortalCommand {
         dest: Option<String>,
         response_code: u32,
         results: Vec<(String, Value)>,
+    },
+    SettingChanged {
+        namespace: String,
+        key: String,
+        value: SettingValue,
     },
 }
 
@@ -152,8 +162,42 @@ impl Model for PortalAppModel {
                 msg.body = vec![Value::Uint32(response_code), Value::dict_sv(results)];
                 dispatcher.dispatch_to(self.conn_id, DbusAction::Send { msg, fds: Vec::new() });
             }
+            PortalAppAction::WorkerCommand(PortalCommand::SettingChanged {
+                namespace,
+                key,
+                value,
+            }) => {
+                let dbus_val = setting_value_to_dbus(&value);
+                state
+                    .settings
+                    .set(namespace.clone(), key.clone(), dbus_val.clone());
+                self.server.signal_emitter().emit(
+                    dispatcher,
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Settings",
+                    "SettingChanged",
+                    vec![
+                        Value::String(namespace),
+                        Value::String(key),
+                        Value::Variant(Box::new(dbus_val)),
+                    ],
+                );
+            }
         }
         Ok(())
+    }
+}
+
+fn setting_value_to_dbus(sv: &SettingValue) -> Value {
+    match sv {
+        SettingValue::Uint32(n) => Value::Uint32(*n),
+        SettingValue::Int32(n) => Value::Int32(*n),
+        SettingValue::String(s) => Value::String(s.clone()),
+        SettingValue::AccentColorRgb([r, g, b]) => Value::Struct(vec![
+            Value::Double(*r as f64 / 65535.0),
+            Value::Double(*g as f64 / 65535.0),
+            Value::Double(*b as f64 / 65535.0),
+        ]),
     }
 }
 
@@ -175,14 +219,10 @@ impl SettingsStore {
         let mut appearance = BTreeMap::new();
         appearance.insert("color-scheme".to_string(), Value::Uint32(color_scheme));
         appearance.insert("contrast".to_string(), Value::Uint32(contrast));
-        if let Some([r, g, b]) = theme.and_then(|t| t.accent_color_rgb) {
+        if let Some(rgb) = theme.and_then(|t| t.accent_color_rgb) {
             appearance.insert(
                 "accent-color".to_string(),
-                Value::Struct(vec![
-                    Value::Double(f64::from(r) / 65535.0),
-                    Value::Double(f64::from(g) / 65535.0),
-                    Value::Double(f64::from(b) / 65535.0),
-                ]),
+                setting_value_to_dbus(&SettingValue::AccentColorRgb(rgb)),
             );
         }
 
@@ -264,6 +304,13 @@ impl SettingsStore {
         )))))
     }
 
+    fn set(&mut self, namespace: String, key: String, val: Value) {
+        self.namespaces
+            .entry(namespace)
+            .or_default()
+            .insert(key, val);
+    }
+
     fn read_one(&self, namespace: &str, key: &str) -> Result<Value, String> {
         let inner = self.get(namespace, key)?;
         Ok(Value::Variant(Box::new(inner.clone())))
@@ -281,22 +328,12 @@ fn namespace_matches(pattern: &str, namespace: &str) -> bool {
     pattern == namespace
 }
 
-struct SettingsHandler {
-    store: SettingsStore,
-}
-
-impl SettingsHandler {
-    fn new(theme: Option<&ThemeSnapshot>) -> Self {
-        Self {
-            store: SettingsStore::from_theme(theme),
-        }
-    }
-}
+struct SettingsHandler;
 
 impl InterfaceHandler<PortalState> for SettingsHandler {
     fn call(
         &mut self,
-        _state: &mut PortalState,
+        state: &mut PortalState,
         _ctx: &mut CallContext<'_, PortalState>,
         member: &str,
         args: Vec<Value>,
@@ -326,7 +363,7 @@ impl InterfaceHandler<PortalState> for SettingsHandler {
                     };
                     namespaces.push(ns.clone());
                 }
-                CallOutcome::Reply(vec![self.store.read_all(&namespaces)])
+                CallOutcome::Reply(vec![state.settings.read_all(&namespaces)])
             }
             "Read" => {
                 let [Value::String(ns), Value::String(key)] = args.as_slice() else {
@@ -335,7 +372,7 @@ impl InterfaceHandler<PortalState> for SettingsHandler {
                         message: "Read expects (string namespace, string key)".to_string(),
                     };
                 };
-                match self.store.read(ns, key) {
+                match state.settings.read(ns, key) {
                     Ok(val) => CallOutcome::Reply(vec![val]),
                     Err(message) => CallOutcome::Error {
                         name: ERR_FAILED.to_string(),
@@ -350,7 +387,7 @@ impl InterfaceHandler<PortalState> for SettingsHandler {
                         message: "ReadOne expects (string namespace, string key)".to_string(),
                     };
                 };
-                match self.store.read_one(ns, key) {
+                match state.settings.read_one(ns, key) {
                     Ok(val) => CallOutcome::Reply(vec![val]),
                     Err(message) => CallOutcome::Error {
                         name: ERR_FAILED.to_string(),
@@ -684,6 +721,23 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
     }
 }
 
+fn file_chooser_response_from_portal(
+    res: Result<(PortalResponse, UnixStream), String>,
+) -> (u32, Vec<(String, Value)>) {
+    match res {
+        Ok((PortalResponse::GrantedFiles { guest_paths }, _)) => {
+            let uris: Vec<String> = guest_paths.iter().map(|p| encode_file_uri(p)).collect();
+            (0, vec![("uris".to_string(), Value::string_array(uris))])
+        }
+        Ok((PortalResponse::Error { message }, _))
+            if message.to_ascii_lowercase().contains("cancelled") =>
+        {
+            (1, Vec::new())
+        }
+        Ok(_) | Err(_) => (2, Vec::new()),
+    }
+}
+
 struct FileChooserHandler;
 
 impl InterfaceHandler<PortalState> for FileChooserHandler {
@@ -728,20 +782,9 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(20));
                     let req = PortalRequest::OpenFile { title, multiple };
-                    let (response_code, results) =
-                        match portal_roundtrip(&sock, &req, Duration::from_secs(300)) {
-                            Ok((PortalResponse::GrantedFiles { guest_paths }, _)) => {
-                                let uris: Vec<String> =
-                                    guest_paths.iter().map(|p| encode_file_uri(p)).collect();
-                                (0, vec![("uris".to_string(), Value::string_array(uris))])
-                            }
-                            Ok((PortalResponse::Error { message }, _))
-                                if message.to_ascii_lowercase().contains("cancelled") =>
-                            {
-                                (1, Vec::new())
-                            }
-                            Ok(_) | Err(_) => (2, Vec::new()),
-                        };
+                    let (response_code, results) = file_chooser_response_from_portal(
+                        portal_roundtrip(&sock, &req, Duration::from_secs(300)),
+                    );
                     let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
                         handle_path: handle_clone,
                         dest,
@@ -756,7 +799,7 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                 let mut iter = args.into_iter();
                 let (
                     Some(Value::String(_parent_window)),
-                    Some(Value::String(_title)),
+                    Some(Value::String(title)),
                     Some(Value::Array { elem_sig, items }),
                     None,
                 ) = (iter.next(), iter.next(), iter.next(), iter.next())
@@ -773,19 +816,31 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                     };
                 }
 
+                let suggested_name = match find_option(&items, "current_name") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => "file".to_string(),
+                };
                 let seq = state.alloc_seq();
                 let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
                 let dest = ctx.sender().map(str::to_owned);
+                let sock = state.portal_sock.clone();
                 let cmd_tx = state.cmd_tx.clone();
                 let handle_clone = handle_path.clone();
 
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(20));
+                    let req = PortalRequest::PrepareSaveFile {
+                        title,
+                        suggested_name,
+                    };
+                    let (response_code, results) = file_chooser_response_from_portal(
+                        portal_roundtrip(&sock, &req, Duration::from_secs(300)),
+                    );
                     let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
                         handle_path: handle_clone,
                         dest,
-                        response_code: 2,
-                        results: Vec::new(),
+                        response_code,
+                        results,
                     });
                 });
 
@@ -825,6 +880,42 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
     }
 }
 
+fn spawn_settings_subscriber(portal_sock: PathBuf, cmd_tx: CommandSender<PortalCommand>) {
+    std::thread::spawn(move || {
+        let Ok(mut stream) = UnixStream::connect(&portal_sock) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if write_json_frame(&mut stream, &PortalRequest::SubscribeSettings).is_err()
+            || stream.flush().is_err()
+        {
+            return;
+        }
+        loop {
+            match read_json_frame::<_, PortalResponse>(&mut stream) {
+                Ok(Some(PortalResponse::SettingChanged {
+                    namespace,
+                    key,
+                    value,
+                })) => {
+                    if cmd_tx
+                        .send(PortalCommand::SettingChanged {
+                            namespace,
+                            key,
+                            value,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args_os())?;
     let theme = load_theme_best_effort(args.theme_json.as_deref());
@@ -856,7 +947,7 @@ fn run() -> Result<(), String> {
     server.at(
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings",
-        SettingsHandler::new(theme.as_ref()),
+        SettingsHandler,
     );
     if args.open_uri {
         server.at(
@@ -895,8 +986,9 @@ fn run() -> Result<(), String> {
     let state = PortalState {
         pending_replies: BTreeMap::new(),
         next_seq: 1,
-        cmd_tx,
-        portal_sock: args.portal_sock,
+        cmd_tx: cmd_tx.clone(),
+        portal_sock: args.portal_sock.clone(),
+        settings: SettingsStore::from_theme(theme.as_ref()),
     };
 
     let mut runner = Runner::with_state(state);
@@ -906,6 +998,7 @@ fn run() -> Result<(), String> {
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.start_model2(bridge);
+    spawn_settings_subscriber(args.portal_sock, cmd_tx);
     dispatcher.dispatch_to(conn_id, DbusAction::Start);
 
     for name in names {
@@ -1102,5 +1195,80 @@ mod tests {
             p4,
             "/org/freedesktop/portal/desktop/request/___/microbox_10"
         );
+    }
+
+    #[test]
+    fn settings_store_updates_on_setting_changed_and_encodes_accent_color() {
+        let mut store = SettingsStore::from_theme(None);
+        assert_eq!(
+            store
+                .read_one("org.freedesktop.appearance", "color-scheme")
+                .unwrap(),
+            Value::Variant(Box::new(Value::Uint32(0)))
+        );
+
+        let scheme_val = setting_value_to_dbus(&SettingValue::Uint32(1));
+        store.set(
+            "org.freedesktop.appearance".to_string(),
+            "color-scheme".to_string(),
+            scheme_val,
+        );
+        assert_eq!(
+            store
+                .read_one("org.freedesktop.appearance", "color-scheme")
+                .unwrap(),
+            Value::Variant(Box::new(Value::Uint32(1)))
+        );
+
+        let size_val = setting_value_to_dbus(&SettingValue::Int32(32));
+        store.set(
+            "org.gnome.desktop.interface".to_string(),
+            "cursor-size".to_string(),
+            size_val,
+        );
+        assert_eq!(
+            store
+                .read_one("org.gnome.desktop.interface", "cursor-size")
+                .unwrap(),
+            Value::Variant(Box::new(Value::Int32(32)))
+        );
+
+        let theme_val = setting_value_to_dbus(&SettingValue::String("Adwaita-dark".to_string()));
+        store.set(
+            "org.gnome.desktop.interface".to_string(),
+            "gtk-theme".to_string(),
+            theme_val,
+        );
+        assert_eq!(
+            store
+                .read_one("org.gnome.desktop.interface", "gtk-theme")
+                .unwrap(),
+            Value::Variant(Box::new(Value::String("Adwaita-dark".to_string())))
+        );
+
+        let accent_val = setting_value_to_dbus(&SettingValue::AccentColorRgb([65535, 32768, 0]));
+        store.set(
+            "org.freedesktop.appearance".to_string(),
+            "accent-color".to_string(),
+            accent_val,
+        );
+        let accent_one = store
+            .read_one("org.freedesktop.appearance", "accent-color")
+            .unwrap();
+        let Value::Variant(inner) = accent_one else {
+            panic!("expected Variant, got {accent_one:?}");
+        };
+        let Value::Struct(fields) = *inner else {
+            panic!("expected Struct, got {inner:?}");
+        };
+        assert_eq!(fields.len(), 3);
+        let (Value::Double(r), Value::Double(g), Value::Double(b)) =
+            (&fields[0], &fields[1], &fields[2])
+        else {
+            panic!("expected 3 Doubles, got {fields:?}");
+        };
+        assert!((*r - 1.0).abs() < 1e-9);
+        assert!((*g - (32768.0 / 65535.0)).abs() < 1e-9);
+        assert!((*b - 0.0).abs() < 1e-9);
     }
 }
