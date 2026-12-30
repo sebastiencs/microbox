@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use krun::DeviceManager;
-use microbox_core::VmmLaunchSpec;
+use microbox_core::{GuestNetworkConfig, VmmLaunchSpec};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -63,6 +63,33 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
 
     if spec.guest_config.session_mode && spec.vsock_exec_socket.is_none() {
         return Err("vsock_exec_socket must be set in session mode".to_string());
+    }
+
+    match spec.guest_config.network {
+        GuestNetworkConfig::None => {
+            if spec.net.is_some() || spec.vsock_proxy_socket.is_some() {
+                return Err(
+                    "net and vsock_proxy_socket must be unset when guest network is none"
+                        .to_string(),
+                );
+            }
+        }
+        GuestNetworkConfig::StaticIpv4 { .. } => {
+            if spec.net.is_none() || spec.vsock_proxy_socket.is_some() {
+                return Err(
+                    "net must be set and vsock_proxy_socket must be unset for static-ipv4 network"
+                        .to_string(),
+                );
+            }
+        }
+        GuestNetworkConfig::AllowlistProxy { .. } => {
+            if spec.vsock_proxy_socket.is_none() || spec.net.is_some() {
+                return Err(
+                    "vsock_proxy_socket must be set and net must be unset for allowlist-proxy network"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     Ok(())
@@ -168,13 +195,29 @@ fn run(args: Args) -> Result<(), VmmError> {
     devices.add(console_builder.build()?);
     devices.add(krun::RngDevice::new()?);
 
-    if let Some(ref vsock_path) = spec.vsock_exec_socket {
+    if spec.vsock_exec_socket.is_some() || spec.vsock_proxy_socket.is_some() {
         let mut vsock =
             krun::VsockDevice::new(microbox_core::VSOCK_GUEST_CID, krun::TsiFlags::empty())?;
         vsock.set_proxy_limit(microbox_core::VSOCK_PROXY_LIMIT);
         vsock.set_send_queue_budget(microbox_core::VSOCK_SEND_QUEUE_BUDGET);
-        vsock.add_unix_port(microbox_core::VSOCK_EXEC_PORT, vsock_path, true);
+        if let Some(ref exec_sock) = spec.vsock_exec_socket {
+            vsock.add_unix_port(microbox_core::VSOCK_EXEC_PORT, exec_sock, true);
+        }
+        if let Some(ref proxy_sock) = spec.vsock_proxy_socket {
+            vsock.add_unix_port(microbox_core::VSOCK_PROXY_PORT, proxy_sock, false);
+        }
         devices.add(vsock);
+    }
+
+    if let Some(ref net_cfg) = spec.net {
+        let net_dev = krun::NetDevice::new_unixstream_path(
+            "net0",
+            &net_cfg.passt_socket,
+            net_cfg.mac,
+            0,
+            krun::NetFlags::empty(),
+        )?;
+        devices.add(net_dev);
     }
 
     let mut builder = krun::VmmBuilder::new();
@@ -205,7 +248,9 @@ mod tests {
     use std::path::PathBuf;
 
     use microbox_core::{
-        GuestLaunchConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VmmFsShare,
+        GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
+        RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
+        VmmNetConfig,
     };
 
     use super::*;
@@ -229,6 +274,7 @@ mod tests {
                 timezone_link: None,
                 has_ld_so_cache: false,
                 session_mode: false,
+                network: GuestNetworkConfig::None,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -238,6 +284,8 @@ mod tests {
             }],
             vsock_exec_socket: None,
             console_log_path: None,
+            net: None,
+            vsock_proxy_socket: None,
         }
     }
 
@@ -296,6 +344,66 @@ mod tests {
         session_with_vsock.guest_config.session_mode = true;
         session_with_vsock.vsock_exec_socket = Some(PathBuf::from("/tmp/test.vsock"));
         assert!(validate_vmm_launch_spec(&session_with_vsock).is_ok());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_enforces_network_invariants() {
+        let passt_cfg = VmmNetConfig {
+            passt_socket: PathBuf::from("/tmp/test.passt"),
+            mac: [0x02, 0x12, 0x34, 0x56, 0x78, 0x9a],
+        };
+        let proxy_sock = PathBuf::from("/tmp/test.proxy");
+        let static_net = GuestNetworkConfig::StaticIpv4 {
+            ip: GUEST_NET_IP,
+            netmask: GUEST_NET_MASK,
+            gateway: GUEST_NET_GATEWAY,
+            dns: GUEST_NET_GATEWAY,
+        };
+        let allowlist_net = GuestNetworkConfig::AllowlistProxy {
+            listen_port: GUEST_PROXY_PORT,
+            vsock_port: VSOCK_PROXY_PORT,
+        };
+
+        // GuestNetworkConfig::None rejects net or vsock_proxy_socket.
+        let mut none_with_net = sample_spec();
+        none_with_net.net = Some(passt_cfg.clone());
+        assert!(validate_vmm_launch_spec(&none_with_net).is_err());
+
+        let mut none_with_proxy = sample_spec();
+        none_with_proxy.vsock_proxy_socket = Some(proxy_sock.clone());
+        assert!(validate_vmm_launch_spec(&none_with_proxy).is_err());
+
+        // StaticIpv4 requires net and rejects vsock_proxy_socket.
+        let mut static_missing_net = sample_spec();
+        static_missing_net.guest_config.network = static_net.clone();
+        assert!(validate_vmm_launch_spec(&static_missing_net).is_err());
+
+        let mut static_with_proxy = sample_spec();
+        static_with_proxy.guest_config.network = static_net.clone();
+        static_with_proxy.net = Some(passt_cfg.clone());
+        static_with_proxy.vsock_proxy_socket = Some(proxy_sock.clone());
+        assert!(validate_vmm_launch_spec(&static_with_proxy).is_err());
+
+        let mut static_valid = sample_spec();
+        static_valid.guest_config.network = static_net;
+        static_valid.net = Some(passt_cfg.clone());
+        assert!(validate_vmm_launch_spec(&static_valid).is_ok());
+
+        // AllowlistProxy requires vsock_proxy_socket and rejects net.
+        let mut allowlist_missing_proxy = sample_spec();
+        allowlist_missing_proxy.guest_config.network = allowlist_net.clone();
+        assert!(validate_vmm_launch_spec(&allowlist_missing_proxy).is_err());
+
+        let mut allowlist_with_net = sample_spec();
+        allowlist_with_net.guest_config.network = allowlist_net.clone();
+        allowlist_with_net.net = Some(passt_cfg);
+        allowlist_with_net.vsock_proxy_socket = Some(proxy_sock.clone());
+        assert!(validate_vmm_launch_spec(&allowlist_with_net).is_err());
+
+        let mut allowlist_valid = sample_spec();
+        allowlist_valid.guest_config.network = allowlist_net;
+        allowlist_valid.vsock_proxy_socket = Some(proxy_sock);
+        assert!(validate_vmm_launch_spec(&allowlist_valid).is_ok());
     }
 
     #[test]
