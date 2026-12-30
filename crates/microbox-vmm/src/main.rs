@@ -410,6 +410,7 @@ mod tests {
                 open_uri: false,
                 notifications: false,
                 file_chooser: false,
+                theme: None,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),

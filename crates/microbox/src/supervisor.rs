@@ -470,6 +470,7 @@ pub fn build_launch_spec(
         open_uri: profile.open_uri,
         notifications: profile.notifications,
         file_chooser: profile.file_chooser,
+        theme: None,
     };
 
     Ok(VmmLaunchSpec {

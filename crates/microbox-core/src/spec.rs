@@ -62,6 +62,28 @@ pub struct GuestMount {
     pub nosuid: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThemeSnapshot {
+    #[serde(default)]
+    pub color_scheme: Option<u32>,
+    #[serde(default)]
+    pub accent_color_rgb: Option<[u16; 3]>,
+    #[serde(default)]
+    pub contrast: Option<u32>,
+    #[serde(default)]
+    pub prefer_dark: bool,
+    #[serde(default)]
+    pub gtk_theme: Option<String>,
+    #[serde(default)]
+    pub icon_theme: Option<String>,
+    #[serde(default)]
+    pub cursor_theme: Option<String>,
+    #[serde(default)]
+    pub cursor_size: Option<u32>,
+    #[serde(default)]
+    pub font_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestLaunchConfig {
     pub rootfs_mode: RootfsMode,
@@ -95,6 +117,8 @@ pub struct GuestLaunchConfig {
     pub notifications: bool,
     #[serde(default)]
     pub file_chooser: bool,
+    #[serde(default)]
+    pub theme: Option<ThemeSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +208,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -303,6 +328,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -347,6 +373,7 @@ mod tests {
                 open_uri: false,
                 notifications: false,
                 file_chooser: false,
+                theme: None,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -387,6 +414,7 @@ mod tests {
                 open_uri: false,
                 notifications: false,
                 file_chooser: false,
+                theme: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -440,6 +468,7 @@ mod tests {
                 open_uri: false,
                 notifications: false,
                 file_chooser: false,
+                theme: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -459,5 +488,67 @@ mod tests {
         let vmm_allowlist_decoded: VmmLaunchSpec =
             serde_json::from_str(&vmm_allowlist_json).expect("deserialize allowlist VmmLaunchSpec");
         assert_eq!(vmm_allowlist_decoded, vmm_allowlist);
+    }
+
+    #[test]
+    fn theme_snapshot_roundtrip_and_defaults() {
+        let populated = ThemeSnapshot {
+            color_scheme: Some(1),
+            accent_color_rgb: Some([27500, 42148, 65535]),
+            contrast: Some(0),
+            prefer_dark: true,
+            gtk_theme: Some("Adwaita:dark".to_string()),
+            icon_theme: Some("Papirus-Dark".to_string()),
+            cursor_theme: Some("Bibata-Modern-Classic".to_string()),
+            cursor_size: Some(24),
+            font_name: Some("Cantarell 11".to_string()),
+        };
+
+        let json = serde_json::to_string(&populated).expect("serialize ThemeSnapshot");
+        let decoded: ThemeSnapshot =
+            serde_json::from_str(&json).expect("deserialize ThemeSnapshot");
+        assert_eq!(decoded, populated);
+
+        let defaulted: ThemeSnapshot =
+            serde_json::from_str("{}").expect("deserialize empty ThemeSnapshot");
+        assert_eq!(defaulted, ThemeSnapshot::default());
+        assert!(!defaulted.prefer_dark);
+        assert_eq!(defaulted.color_scheme, None);
+
+        let mut guest = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "theme-test".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/bin/true".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: vec![],
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: false,
+            network: GuestNetworkConfig::None,
+            wayland: true,
+            gpu: false,
+            gpu_backend: GpuBackend::Venus,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+            theme: Some(populated),
+        };
+        let guest_json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
+        let guest_decoded: GuestLaunchConfig =
+            serde_json::from_str(&guest_json).expect("deserialize GuestLaunchConfig");
+        assert_eq!(guest_decoded, guest);
+
+        guest.theme = None;
+        let mut value = serde_json::to_value(&guest).expect("to_value GuestLaunchConfig");
+        value.as_object_mut().unwrap().remove("theme");
+        let omitted_decoded: GuestLaunchConfig =
+            serde_json::from_value(value).expect("deserialize GuestLaunchConfig without theme");
+        assert_eq!(omitted_decoded, guest);
     }
 }

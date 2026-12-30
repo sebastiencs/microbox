@@ -885,6 +885,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let mut param_env = BTreeMap::new();

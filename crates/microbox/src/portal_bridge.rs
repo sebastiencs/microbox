@@ -697,6 +697,9 @@ fn handle_portal_request(
                 Err(err) => err_resp(err.to_string()),
             }
         }
+        PortalRequest::OAuthResponse { .. } => {
+            err_resp("unexpected oauth-response outside active OAuth relay")
+        }
     }
 }
 

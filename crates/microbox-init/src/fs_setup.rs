@@ -536,6 +536,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -593,6 +594,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -649,6 +651,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -702,6 +705,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -796,6 +800,7 @@ mod tests {
             open_uri: false,
             notifications: false,
             file_chooser: false,
+            theme: None,
         };
 
         // 1. gpu: false + Venus -> omitted

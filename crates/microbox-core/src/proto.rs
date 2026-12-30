@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME_LEN: usize = 1024 * 1024; // 1 MiB
+pub const MAX_OAUTH_HTTP_BYTES: usize = 65_536;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,9 @@ pub enum PortalRequest {
         suggested_name: String,
         staged_file: String,
     },
+    OAuthResponse {
+        response: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +132,9 @@ pub enum PortalResponse {
     Ok,
     NotificationId { id: u32 },
     GrantedFiles { guest_paths: Vec<PathBuf> },
+    OAuthCallback {
+        request: Vec<u8>,
+    },
     Error { message: String },
 }
 
@@ -390,6 +397,9 @@ mod tests {
                 suggested_name: "report.pdf".to_string(),
                 staged_file: "report.pdf".to_string(),
             },
+            PortalRequest::OAuthResponse {
+                response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec(),
+            },
         ];
 
         let mut req_buf = Vec::new();
@@ -426,6 +436,9 @@ mod tests {
                     PathBuf::from("/run/microbox-grants/abc-doc.pdf"),
                     PathBuf::from("/run/microbox-grants/def-img.png"),
                 ],
+            },
+            PortalResponse::OAuthCallback {
+                request: b"GET /cb?code=123 HTTP/1.1\r\nHost: 127.0.0.1:8085\r\n\r\n".to_vec(),
             },
             PortalResponse::Error {
                 message: "permission denied".to_string(),
