@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use virtgpu::{CrossDomainContext, HostBlob};
-use wire::{ProxyState, recv_unix_with_fds, send_all_unix_with_fds};
+use virtgpu::{CrossDomainContext, CrossDomainEvent, HostBlob};
+use wire::{ClipboardPolicy, ProxyState, recv_unix_with_fds, send_all_unix_with_fds};
 
 const DEFAULT_SOCKET_PATH: &str = "/run/user/1000/wayland-0";
 const MAX_CONCURRENT_CLIENTS: usize = 128;
@@ -47,10 +47,22 @@ fn try_acquire_client(active: &Arc<AtomicUsize>) -> Option<ClientGuard> {
     }
 }
 
-fn parse_socket_arg() -> Result<PathBuf, String> {
+fn parse_clipboard_policy(val: &str) -> Result<ClipboardPolicy, String> {
+    match val {
+        "focused-paste" => Ok(ClipboardPolicy::FocusedPaste),
+        "bidirectional" => Ok(ClipboardPolicy::Bidirectional),
+        "disabled" => Ok(ClipboardPolicy::Disabled),
+        _ => Err(format!(
+            "invalid --clipboard policy '{val}': expected focused-paste, bidirectional, or disabled"
+        )),
+    }
+}
+
+fn parse_args() -> Result<(PathBuf, ClipboardPolicy), String> {
     let mut args = env::args_os();
     let _program = args.next();
     let mut socket_path = None;
+    let mut clipboard_policy = ClipboardPolicy::FocusedPaste;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -64,42 +76,82 @@ fn parse_socket_arg() -> Result<PathBuf, String> {
                 return Err("--socket= requires a non-empty path".to_string());
             }
             socket_path = Some(PathBuf::from(rest));
+        } else if s == "--clipboard" {
+            let val = args
+                .next()
+                .ok_or_else(|| "--clipboard requires a policy argument".to_string())?;
+            clipboard_policy = parse_clipboard_policy(&val.to_string_lossy())?;
+        } else if let Some(rest) = s.strip_prefix("--clipboard=") {
+            if rest.is_empty() {
+                return Err("--clipboard= requires a non-empty policy".to_string());
+            }
+            clipboard_policy = parse_clipboard_policy(rest)?;
         } else {
             return Err(format!("unexpected argument: {s}"));
         }
     }
 
-    Ok(socket_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH)))
+    Ok((
+        socket_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH)),
+        clipboard_policy,
+    ))
 }
 
-fn handle_client(stream: UnixStream, _guard: ClientGuard) -> io::Result<()> {
+fn handle_client(
+    stream: UnixStream,
+    clipboard_policy: ClipboardPolicy,
+    _guard: ClientGuard,
+) -> io::Result<()> {
     let mut ctx = CrossDomainContext::open_wayland()?;
+    let mut state: ProxyState<HostBlob> = ProxyState::new(clipboard_policy);
+    let res = run_client_loop(&stream, &mut ctx, &mut state);
+    state.close_all_write_pipes(&ctx);
+    res
+}
+
+fn run_client_loop(
+    stream: &UnixStream,
+    ctx: &mut CrossDomainContext,
+    state: &mut ProxyState<HostBlob>,
+) -> io::Result<()> {
     let client_fd = stream.as_raw_fd();
     let drm_fd = ctx.drm_raw_fd();
 
-    let mut state: ProxyState<HostBlob> = ProxyState::new();
     let mut client_buf = Vec::with_capacity(4096);
     let mut client_fds: VecDeque<OwnedFd> = VecDeque::new();
     let mut recv_buf = [0u8; 4096];
 
-    let mut poll_fds = [
-        libc::pollfd {
+    loop {
+        let write_pipe_fds = state.write_pipe_raw_fds();
+        let read_pipe_fds = state.writable_read_pipe_raw_fds();
+
+        let mut pfds = Vec::with_capacity(2 + write_pipe_fds.len() + read_pipe_fds.len());
+        pfds.push(libc::pollfd {
             fd: client_fd,
             events: libc::POLLIN,
             revents: 0,
-        },
-        libc::pollfd {
+        });
+        pfds.push(libc::pollfd {
             fd: drm_fd,
             events: libc::POLLIN,
             revents: 0,
-        },
-    ];
+        });
+        for &fd in &write_pipe_fds {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for &(_, fd) in &read_pipe_fds {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            });
+        }
 
-    loop {
-        poll_fds[0].revents = 0;
-        poll_fds[1].revents = 0;
-
-        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -108,24 +160,24 @@ fn handle_client(stream: UnixStream, _guard: ClientGuard) -> io::Result<()> {
             return Err(err);
         }
 
-        let client_revents = poll_fds[0].revents;
+        let client_revents = pfds[0].revents;
         if (client_revents & libc::POLLIN) != 0 {
             let n = recv_unix_with_fds(client_fd, &mut recv_buf, &mut client_fds)?;
             if n == 0 {
                 break;
             }
             client_buf.extend_from_slice(&recv_buf[..n]);
-            state.handle_client_data(&ctx, &mut client_buf, &mut client_fds)?;
+            state.handle_client_data(ctx, &mut client_buf, &mut client_fds)?;
         } else if (client_revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
             break;
         }
 
-        let drm_revents = poll_fds[1].revents;
+        let drm_revents = pfds[1].revents;
         if (drm_revents & libc::POLLIN) != 0 {
             match ctx.receive_event()? {
                 None => break,
-                Some(ev) => {
-                    let chunks = state.handle_host_event(&ctx, ev)?;
+                Some(CrossDomainEvent::Receive(recv)) => {
+                    let chunks = state.handle_host_event(ctx, recv)?;
                     for chunk in chunks {
                         let fds: [RawFd; 1];
                         let fd_slice: &[RawFd] = match chunk.fd {
@@ -138,9 +190,32 @@ fn handle_client(stream: UnixStream, _guard: ClientGuard) -> io::Result<()> {
                         send_all_unix_with_fds(client_fd, &chunk.bytes, fd_slice)?;
                     }
                 }
+                Some(CrossDomainEvent::ReadPipe {
+                    identifier,
+                    hang_up,
+                    data,
+                }) => {
+                    state.handle_read_pipe_event(identifier, &data, hang_up);
+                }
             }
         } else if (drm_revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
             break;
+        }
+
+        let wp_offset = 2;
+        for (i, &fd) in write_pipe_fds.iter().enumerate() {
+            let revents = pfds[wp_offset + i].revents;
+            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                state.handle_write_pipe_ready(ctx, fd);
+            }
+        }
+
+        let rp_offset = wp_offset + write_pipe_fds.len();
+        for (i, &(identifier, _)) in read_pipe_fds.iter().enumerate() {
+            let revents = pfds[rp_offset + i].revents;
+            if (revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                state.handle_read_pipe_writable(identifier);
+            }
         }
     }
 
@@ -148,8 +223,8 @@ fn handle_client(stream: UnixStream, _guard: ClientGuard) -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
-    let socket_path = match parse_socket_arg() {
-        Ok(path) => path,
+    let (socket_path, clipboard_policy) = match parse_args() {
+        Ok(parsed) => parsed,
         Err(msg) => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
@@ -184,7 +259,7 @@ fn run() -> io::Result<()> {
                 client_seq = client_seq.wrapping_add(1);
                 let builder = thread::Builder::new().name(format!("wl-client-{client_seq}"));
                 if let Err(err) = builder.spawn(move || {
-                    if let Err(client_err) = handle_client(stream, guard)
+                    if let Err(client_err) = handle_client(stream, clipboard_policy, guard)
                         && client_err.kind() != io::ErrorKind::BrokenPipe
                         && client_err.kind() != io::ErrorKind::ConnectionReset
                     {

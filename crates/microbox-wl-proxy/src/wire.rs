@@ -7,9 +7,10 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::virtgpu::{
-    CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB, CROSS_DOMAIN_MAX_IDENTIFIERS,
-    CROSS_DOMAIN_MAX_SEND_RECV_SIZE, CrossDomainContext, CrossDomainReceive, HostBlob,
-    ImportedDmabuf,
+    CROSS_DOMAIN_ID_TYPE_READ_PIPE, CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB,
+    CROSS_DOMAIN_ID_TYPE_WRITE_PIPE, CROSS_DOMAIN_MAX_IDENTIFIERS,
+    CROSS_DOMAIN_MAX_READ_WRITE_SIZE, CROSS_DOMAIN_MAX_SEND_RECV_SIZE,
+    CROSS_DOMAIN_PIPE_READ_START, CrossDomainContext, CrossDomainReceive, HostBlob, ImportedDmabuf,
 };
 
 pub const ALLOWED_GLOBALS: &[&str] = &[
@@ -29,9 +30,22 @@ pub const ALLOWED_GLOBALS: &[&str] = &[
 
 const PROXY_ID_START: u32 = 0xfe00_0000;
 const PROXY_ID_MAX: u32 = 0xfeff_ffff;
+const MAX_READ_PIPE_BUFFER: usize = 16 * 1024 * 1024;
 
-pub fn is_allowed_global(interface: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardPolicy {
+    FocusedPaste,
+    Bidirectional,
+    Disabled,
+}
+
+pub fn is_allowed_global(interface: &str, policy: ClipboardPolicy) -> bool {
     ALLOWED_GLOBALS.contains(&interface)
+        || (policy != ClipboardPolicy::Disabled
+            && matches!(
+                interface,
+                "wl_data_device_manager" | "zwp_primary_selection_device_manager_v1"
+            ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +281,7 @@ pub trait CrossDomainTransport {
         identifiers: &[(u32, u32, u32)],
         bo_handles: &[u32],
     ) -> io::Result<()>;
+    fn write_pipe(&self, identifier: u32, data: &[u8], hang_up: bool) -> io::Result<()>;
 }
 
 impl CrossDomainTransport for CrossDomainContext {
@@ -296,6 +311,10 @@ impl CrossDomainTransport for CrossDomainContext {
     ) -> io::Result<()> {
         self.send_wayland(data, identifiers, bo_handles)
     }
+
+    fn write_pipe(&self, identifier: u32, data: &[u8], hang_up: bool) -> io::Result<()> {
+        CrossDomainContext::write_pipe(self, identifier, data, hang_up)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +331,14 @@ enum ObjectKind {
     LinuxDmabuf,
     LinuxBufferParams,
     LinuxDmabufFeedback,
+    DataDeviceManager,
+    DataDevice,
+    DataOffer,
+    DataSource,
+    PrimarySelectionManager,
+    PrimarySelectionDevice,
+    PrimarySelectionOffer,
+    PrimarySelectionSource,
     Other,
 }
 
@@ -433,12 +460,24 @@ pub struct HostOutChunk {
     pub fd: Option<OwnedFd>,
 }
 
+struct PendingReadPipe {
+    fd: OwnedFd,
+    pending: VecDeque<u8>,
+    hang_up: bool,
+}
+
 pub struct ProxyState<B: ShmBlob = HostBlob> {
+    clipboard_policy: ClipboardPolicy,
     objects: HashMap<u32, ObjectKind>,
     pools: HashMap<u32, Arc<Mutex<ShmPoolState<B>>>>,
     buffers: HashMap<u32, BufferState<B>>,
     surfaces: HashMap<u32, SurfaceState>,
+    focused_keyboards: HashSet<u32>,
+    dnd_offers: HashMap<u32, u32>,
     next_proxy_id: u32,
+    next_read_pipe_id: u32,
+    read_pipes: HashMap<u32, PendingReadPipe>,
+    write_pipes: HashMap<RawFd, (u32, OwnedFd)>,
     suppressed_delete_ids: HashSet<u32>,
     proxy_pool_to_client_id: HashMap<u32, u32>,
     host_buf: Vec<u8>,
@@ -447,25 +486,40 @@ pub struct ProxyState<B: ShmBlob = HostBlob> {
 
 impl<B: ShmBlob> Default for ProxyState<B> {
     fn default() -> Self {
-        Self::new()
+        Self::new(ClipboardPolicy::FocusedPaste)
     }
 }
 
 impl<B: ShmBlob> ProxyState<B> {
-    pub fn new() -> Self {
+    pub fn new(clipboard_policy: ClipboardPolicy) -> Self {
         let mut objects = HashMap::new();
         objects.insert(1, ObjectKind::Display);
         Self {
+            clipboard_policy,
             objects,
             pools: HashMap::new(),
             buffers: HashMap::new(),
             surfaces: HashMap::new(),
+            focused_keyboards: HashSet::new(),
+            dnd_offers: HashMap::new(),
             next_proxy_id: PROXY_ID_START,
+            next_read_pipe_id: CROSS_DOMAIN_PIPE_READ_START,
+            read_pipes: HashMap::new(),
+            write_pipes: HashMap::new(),
             suppressed_delete_ids: HashSet::new(),
             proxy_pool_to_client_id: HashMap::new(),
             host_buf: Vec::new(),
             host_ids: VecDeque::new(),
         }
+    }
+
+    fn alloc_read_pipe_id(&mut self) -> u32 {
+        self.next_read_pipe_id = if self.next_read_pipe_id == u32::MAX {
+            CROSS_DOMAIN_PIPE_READ_START + 1
+        } else {
+            self.next_read_pipe_id + 1
+        };
+        self.next_read_pipe_id
     }
 
     fn alloc_proxy_id(&mut self) -> io::Result<u32> {
@@ -511,7 +565,7 @@ impl<B: ShmBlob> ProxyState<B> {
                     let (interface, next) = read_wl_string(&msg.payload, next)?;
                     let (_version, next) = (read_u32(&msg.payload, next)?, next + 4);
                     let new_id = read_u32(&msg.payload, next)?;
-                    if !is_allowed_global(interface) {
+                    if !is_allowed_global(interface, self.clipboard_policy) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!("disallowed Wayland global bind: {interface}"),
@@ -522,6 +576,10 @@ impl<B: ShmBlob> ProxyState<B> {
                         "wl_shm" => ObjectKind::Shm,
                         "wl_seat" => ObjectKind::Seat,
                         "zwp_linux_dmabuf_v1" => ObjectKind::LinuxDmabuf,
+                        "wl_data_device_manager" => ObjectKind::DataDeviceManager,
+                        "zwp_primary_selection_device_manager_v1" => {
+                            ObjectKind::PrimarySelectionManager
+                        }
                         _ => ObjectKind::Other,
                     };
                     self.objects.insert(new_id, obj_kind);
@@ -546,6 +604,57 @@ impl<B: ShmBlob> ProxyState<B> {
                 (Some(ObjectKind::Seat), 1) => {
                     let new_id = read_u32(&msg.payload, 0)?;
                     self.objects.insert(new_id, ObjectKind::Keyboard);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::Keyboard), 0) => {
+                    self.focused_keyboards.remove(&msg.obj_id);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::DataDeviceManager), 0) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(new_id, ObjectKind::DataSource);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::DataDeviceManager), 1) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(new_id, ObjectKind::DataDevice);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::DataDevice), 2) => {
+                    self.dnd_offers.remove(&msg.obj_id);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::PrimarySelectionManager), 0) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects
+                        .insert(new_id, ObjectKind::PrimarySelectionSource);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::PrimarySelectionManager), 1) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects
+                        .insert(new_id, ObjectKind::PrimarySelectionDevice);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::DataOffer), 1) => {
+                    let allowed = self.is_data_offer_receive_allowed(msg.obj_id);
+                    self.handle_offer_receive(&msg, client_fds, allowed, &mut outgoing)?;
+                }
+                (Some(ObjectKind::DataOffer), 2) => {
+                    self.objects.remove(&msg.obj_id);
+                    self.dnd_offers.retain(|_, &mut id| id != msg.obj_id);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::DataOffer), 3) => {
+                    self.dnd_offers.retain(|_, &mut id| id != msg.obj_id);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::PrimarySelectionOffer), 0) => {
+                    let allowed = self.is_primary_offer_receive_allowed();
+                    self.handle_offer_receive(&msg, client_fds, allowed, &mut outgoing)?;
+                }
+                (Some(ObjectKind::PrimarySelectionOffer), 1) => {
+                    self.objects.remove(&msg.obj_id);
                     push_plain(&msg, &mut outgoing);
                 }
                 (Some(ObjectKind::Shm), 0) => {
@@ -801,6 +910,174 @@ impl<B: ShmBlob> ProxyState<B> {
         send_outgoing_batches(transport, &outgoing)
     }
 
+    fn is_data_offer_receive_allowed(&self, offer_id: u32) -> bool {
+        match self.clipboard_policy {
+            ClipboardPolicy::Bidirectional => true,
+            ClipboardPolicy::Disabled => false,
+            ClipboardPolicy::FocusedPaste => {
+                !self.focused_keyboards.is_empty()
+                    || self.dnd_offers.values().any(|&id| id == offer_id)
+            }
+        }
+    }
+
+    fn is_primary_offer_receive_allowed(&self) -> bool {
+        match self.clipboard_policy {
+            ClipboardPolicy::Bidirectional => true,
+            ClipboardPolicy::Disabled => false,
+            ClipboardPolicy::FocusedPaste => !self.focused_keyboards.is_empty(),
+        }
+    }
+
+    fn handle_offer_receive(
+        &mut self,
+        msg: &WlMsg,
+        client_fds: &mut VecDeque<OwnedFd>,
+        allowed: bool,
+        outgoing: &mut Vec<OutgoingMsg<B>>,
+    ) -> io::Result<()> {
+        let guest_fd = client_fds.pop_front().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing FD for clipboard offer receive",
+            )
+        })?;
+        if !allowed {
+            drop(guest_fd);
+            return Ok(());
+        }
+
+        set_nonblocking(guest_fd.as_raw_fd())?;
+        let pipe_id = self.alloc_read_pipe_id();
+        self.read_pipes.insert(
+            pipe_id,
+            PendingReadPipe {
+                fd: guest_fd,
+                pending: VecDeque::new(),
+                hang_up: false,
+            },
+        );
+        let mut bytes = Vec::with_capacity(8 + msg.payload.len());
+        encode_wl_message(msg, &mut bytes);
+        outgoing.push(OutgoingMsg {
+            bytes,
+            identifier: Some((pipe_id, CROSS_DOMAIN_ID_TYPE_READ_PIPE, 0)),
+            bo_handle: None,
+            _keepalive: None,
+        });
+        Ok(())
+    }
+
+    pub fn handle_read_pipe_event(&mut self, identifier: u32, data: &[u8], hang_up: bool) {
+        let Some(pipe) = self.read_pipes.get_mut(&identifier) else {
+            return;
+        };
+        if pipe.pending.len().saturating_add(data.len()) > MAX_READ_PIPE_BUFFER {
+            self.read_pipes.remove(&identifier);
+            return;
+        }
+        pipe.pending.extend(data);
+        pipe.hang_up |= hang_up;
+        self.drain_read_pipe(identifier);
+    }
+
+    pub fn writable_read_pipe_raw_fds(&self) -> Vec<(u32, RawFd)> {
+        self.read_pipes
+            .iter()
+            .filter(|(_, pipe)| !pipe.pending.is_empty())
+            .map(|(&id, pipe)| (id, pipe.fd.as_raw_fd()))
+            .collect()
+    }
+
+    pub fn handle_read_pipe_writable(&mut self, identifier: u32) {
+        self.drain_read_pipe(identifier);
+    }
+
+    fn drain_read_pipe(&mut self, identifier: u32) {
+        let remove = {
+            let Some(pipe) = self.read_pipes.get_mut(&identifier) else {
+                return;
+            };
+            let mut should_remove = false;
+            while !pipe.pending.is_empty() {
+                let (s1, s2) = pipe.pending.as_slices();
+                let chunk = if !s1.is_empty() { s1 } else { s2 };
+                let rc = unsafe {
+                    libc::write(
+                        pipe.fd.as_raw_fd(),
+                        chunk.as_ptr().cast::<libc::c_void>(),
+                        chunk.len(),
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        should_remove = true;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    should_remove = true;
+                    break;
+                }
+                pipe.pending.drain(..rc as usize);
+            }
+            should_remove || (pipe.pending.is_empty() && pipe.hang_up)
+        };
+        if remove {
+            self.read_pipes.remove(&identifier);
+        }
+    }
+
+    pub fn write_pipe_raw_fds(&self) -> Vec<RawFd> {
+        self.write_pipes.keys().copied().collect()
+    }
+
+    pub fn handle_write_pipe_ready<T: CrossDomainTransport<Blob = B>>(
+        &mut self,
+        transport: &T,
+        fd: RawFd,
+    ) {
+        let Some(&(item_id, _)) = self.write_pipes.get(&fd) else {
+            return;
+        };
+        let mut buf = [0u8; CROSS_DOMAIN_MAX_READ_WRITE_SIZE];
+        loop {
+            let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return;
+                }
+                self.write_pipes.remove(&fd);
+                let _ = transport.write_pipe(item_id, &[], true);
+                return;
+            }
+            let n = rc as usize;
+            if n == 0 {
+                self.write_pipes.remove(&fd);
+                let _ = transport.write_pipe(item_id, &[], true);
+                return;
+            }
+            if transport.write_pipe(item_id, &buf[..n], false).is_err() {
+                self.write_pipes.remove(&fd);
+            }
+            return;
+        }
+    }
+
+    pub fn close_all_write_pipes<T: CrossDomainTransport<Blob = B>>(&mut self, transport: &T) {
+        for (_, (item_id, _fd)) in self.write_pipes.drain() {
+            let _ = transport.write_pipe(item_id, &[], true);
+        }
+    }
+
     pub fn handle_host_event<T: CrossDomainTransport<Blob = B>>(
         &mut self,
         transport: &T,
@@ -820,7 +1097,7 @@ impl<B: ShmBlob> ProxyState<B> {
                     let (_name, next) = (read_u32(&msg.payload, 0)?, 4usize);
                     let (interface, next) = read_wl_string(&msg.payload, next)?;
                     let _version = read_u32(&msg.payload, next)?;
-                    if !is_allowed_global(interface) {
+                    if !is_allowed_global(interface, self.clipboard_policy) {
                         continue;
                     }
                     encode_wl_message(&msg, &mut plain_buf);
@@ -838,6 +1115,57 @@ impl<B: ShmBlob> ProxyState<B> {
                         blob_size,
                     )?;
                     push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, memfd);
+                }
+                (Some(ObjectKind::Keyboard), 1) => {
+                    self.focused_keyboards.insert(msg.obj_id);
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::Keyboard), 2) => {
+                    self.focused_keyboards.remove(&msg.obj_id);
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::DataDevice), 0) => {
+                    let offer_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(offer_id, ObjectKind::DataOffer);
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::DataDevice), 1) => {
+                    let offer_id = read_u32(&msg.payload, 16)?;
+                    if offer_id != 0 {
+                        self.dnd_offers.insert(msg.obj_id, offer_id);
+                    } else {
+                        self.dnd_offers.remove(&msg.obj_id);
+                    }
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::DataDevice), 2) => {
+                    self.dnd_offers.remove(&msg.obj_id);
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::PrimarySelectionDevice), 0) => {
+                    let offer_id = read_u32(&msg.payload, 0)?;
+                    self.objects
+                        .insert(offer_id, ObjectKind::PrimarySelectionOffer);
+                    encode_wl_message(&msg, &mut plain_buf);
+                }
+                (Some(ObjectKind::DataSource), 1)
+                | (Some(ObjectKind::PrimarySelectionSource), 0) => {
+                    let (item_id, id_type, _) = self.host_ids.pop_front().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing cross-domain identifier for source::send",
+                        )
+                    })?;
+                    if id_type != CROSS_DOMAIN_ID_TYPE_WRITE_PIPE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unexpected source::send identifier type: {id_type}"),
+                        ));
+                    }
+                    let (read_fd, write_fd) = create_pipe_cloexec_nonblock_read()?;
+                    self.write_pipes
+                        .insert(read_fd.as_raw_fd(), (item_id, read_fd));
+                    push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, write_fd);
                 }
                 (Some(ObjectKind::LinuxDmabufFeedback), 1) => {
                     let size = read_u32(&msg.payload, 0)?;
@@ -864,6 +1192,8 @@ impl<B: ShmBlob> ProxyState<B> {
                         msg.payload[..4].copy_from_slice(&client_id.to_ne_bytes());
                     } else {
                         self.objects.remove(&id);
+                        self.focused_keyboards.remove(&id);
+                        self.dnd_offers.remove(&id);
                     }
                     encode_wl_message(&msg, &mut plain_buf);
                 }
@@ -960,14 +1290,20 @@ fn send_outgoing_batches<T: CrossDomainTransport>(
     let mut batch_bytes = Vec::new();
     let mut batch_ids = Vec::new();
     let mut batch_bos = Vec::new();
+    let mut batch_has_read_pipe = false;
 
     for msg in outgoing {
+        let msg_is_read_pipe = msg
+            .identifier
+            .is_some_and(|(_, id_type, _)| id_type == CROSS_DOMAIN_ID_TYPE_READ_PIPE);
+
         if msg.bytes.len() > CROSS_DOMAIN_MAX_SEND_RECV_SIZE {
             if !batch_bytes.is_empty() {
                 transport.send_wl(&batch_bytes, &batch_ids, &batch_bos)?;
                 batch_bytes.clear();
                 batch_ids.clear();
                 batch_bos.clear();
+                batch_has_read_pipe = false;
             }
 
             let mut first = true;
@@ -993,11 +1329,14 @@ fn send_outgoing_batches<T: CrossDomainTransport>(
         let need_id = usize::from(msg.identifier.is_some());
         if batch_bytes.len() + msg.bytes.len() > CROSS_DOMAIN_MAX_SEND_RECV_SIZE
             || batch_ids.len() + need_id > CROSS_DOMAIN_MAX_IDENTIFIERS
+            || batch_has_read_pipe
+            || (msg_is_read_pipe && !batch_bytes.is_empty())
         {
             transport.send_wl(&batch_bytes, &batch_ids, &batch_bos)?;
             batch_bytes.clear();
             batch_ids.clear();
             batch_bos.clear();
+            batch_has_read_pipe = false;
         }
 
         batch_bytes.extend_from_slice(&msg.bytes);
@@ -1008,6 +1347,9 @@ fn send_outgoing_batches<T: CrossDomainTransport>(
             && !batch_bos.contains(&bo)
         {
             batch_bos.push(bo);
+        }
+        if msg_is_read_pipe {
+            batch_has_read_pipe = true;
         }
     }
 
@@ -1071,6 +1413,28 @@ fn parse_positive_usize(val: i32, field: &str) -> io::Result<usize> {
         ));
     }
     Ok(val as usize)
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_pipe_cloexec_nonblock_read() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_nonblocking(read_fd.as_raw_fd())?;
+    Ok((read_fd, write_fd))
 }
 
 fn create_memfd(name: &CStr) -> io::Result<OwnedFd> {
@@ -1177,6 +1541,8 @@ mod tests {
         alive_blobs: Arc<std::sync::atomic::AtomicUsize>,
         dmabuf_results: RefCell<VecDeque<io::Result<ImportedDmabuf>>>,
         closed_gem_handles: RefCell<Vec<u32>>,
+        write_pipes: RefCell<Vec<(u32, Vec<u8>, bool)>>,
+        fail_write_pipe: std::sync::atomic::AtomicBool,
     }
 
     impl CrossDomainTransport for MockTransport {
@@ -1250,6 +1616,22 @@ mod tests {
                 .push((data.to_vec(), identifiers.to_vec(), bo_handles.to_vec()));
             Ok(())
         }
+
+        fn write_pipe(&self, identifier: u32, data: &[u8], hang_up: bool) -> io::Result<()> {
+            if self
+                .fail_write_pipe
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock write_pipe failure",
+                ));
+            }
+            self.write_pipes
+                .borrow_mut()
+                .push((identifier, data.to_vec(), hang_up));
+            Ok(())
+        }
     }
 
     #[test]
@@ -1297,13 +1679,26 @@ mod tests {
             "wp_fractional_scale_manager_v1",
             "wp_cursor_shape_manager_v1",
         ] {
-            assert!(is_allowed_global(allowed), "expected {allowed} allowed");
+            assert!(
+                is_allowed_global(allowed, ClipboardPolicy::Disabled),
+                "expected {allowed} allowed"
+            );
         }
-        assert!(!is_allowed_global("wp_linux_drm_syncobj_manager_v1"));
-        assert!(!is_allowed_global("wl_data_device_manager"));
+        assert!(!is_allowed_global(
+            "wp_linux_drm_syncobj_manager_v1",
+            ClipboardPolicy::Disabled
+        ));
+        assert!(!is_allowed_global(
+            "wl_data_device_manager",
+            ClipboardPolicy::Disabled
+        ));
+        assert!(!is_allowed_global(
+            "zwp_primary_selection_device_manager_v1",
+            ClipboardPolicy::Disabled
+        ));
 
         let transport = MockTransport::default();
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::Disabled);
         let mut fds = VecDeque::new();
 
         let mut client_bytes = Vec::new();
@@ -1405,7 +1800,7 @@ mod tests {
     #[test]
     fn shm_pool_survives_pool_destroy_while_buffer_is_live() {
         let transport = MockTransport::default();
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         let mut fds = VecDeque::new();
 
         // Setup registry (2), wl_compositor (3), wl_shm (4), wl_surface (5).
@@ -1630,7 +2025,7 @@ mod tests {
             .borrow_mut()
             .insert(77, keymap_data.clone());
 
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         let mut fds = VecDeque::new();
 
         // Setup registry (2), wl_seat (3), wl_keyboard (4).
@@ -1767,7 +2162,7 @@ mod tests {
 
         // Large outgoing message > CROSS_DOMAIN_MAX_SEND_RECV_SIZE splits cleanly.
         let transport = MockTransport::default();
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         let mut fds = VecDeque::new();
         let big_payload = vec![0x42u8; CROSS_DOMAIN_MAX_SEND_RECV_SIZE + 128];
         let mut wire = Vec::new();
@@ -1802,7 +2197,7 @@ mod tests {
             }),
         ]);
 
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         let mut fds = VecDeque::new();
 
         // Setup registry (2), bind zwp_linux_dmabuf_v1 (3), create_params (4).
@@ -1925,7 +2320,7 @@ mod tests {
             .borrow_mut()
             .insert(55, table_data.clone());
 
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         let mut fds = VecDeque::new();
 
         // Setup registry (2), wl_compositor (3), wl_surface (4), zwp_linux_dmabuf_v1 (5),
@@ -2065,10 +2460,643 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        let mut state = ProxyState::<MockBlob>::new();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
         state.next_proxy_id = PROXY_ID_MAX;
         assert_eq!(state.alloc_proxy_id().unwrap(), PROXY_ID_MAX);
         let exhaust_err = state.alloc_proxy_id().unwrap_err();
         assert_eq!(exhaust_err.kind(), io::ErrorKind::Other);
+    }
+
+    fn bind_global_msg(
+        registry_id: u32,
+        name: u32,
+        iface: &str,
+        version: u32,
+        new_id: u32,
+    ) -> WlMsg {
+        let mut p = Vec::new();
+        p.extend_from_slice(&name.to_ne_bytes());
+        encode_wl_string(iface, &mut p);
+        p.extend_from_slice(&version.to_ne_bytes());
+        p.extend_from_slice(&new_id.to_ne_bytes());
+        WlMsg {
+            obj_id: registry_id,
+            opcode: 0,
+            payload: p,
+        }
+    }
+
+    fn make_receive_msg(offer_id: u32, opcode: u16, mime: &str) -> WlMsg {
+        let mut p = Vec::new();
+        encode_wl_string(mime, &mut p);
+        WlMsg {
+            obj_id: offer_id,
+            opcode,
+            payload: p,
+        }
+    }
+
+    fn make_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn clipboard_disabled_hides_and_rejects_data_device_and_primary_selection() {
+        for policy in [
+            ClipboardPolicy::FocusedPaste,
+            ClipboardPolicy::Bidirectional,
+        ] {
+            assert!(is_allowed_global("wl_data_device_manager", policy));
+            assert!(is_allowed_global(
+                "zwp_primary_selection_device_manager_v1",
+                policy
+            ));
+        }
+        assert!(!is_allowed_global(
+            "wl_data_device_manager",
+            ClipboardPolicy::Disabled
+        ));
+        assert!(!is_allowed_global(
+            "zwp_primary_selection_device_manager_v1",
+            ClipboardPolicy::Disabled
+        ));
+
+        let transport = MockTransport::default();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::Disabled);
+        let mut fds = VecDeque::new();
+
+        let mut get_reg = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut get_reg,
+        );
+        state
+            .handle_client_data(&transport, &mut get_reg, &mut fds)
+            .unwrap();
+
+        let mut host_bytes = Vec::new();
+        for (name, iface) in [
+            (1u32, "wl_seat"),
+            (2, "wl_data_device_manager"),
+            (3, "zwp_primary_selection_device_manager_v1"),
+        ] {
+            let mut p = Vec::new();
+            p.extend_from_slice(&name.to_ne_bytes());
+            encode_wl_string(iface, &mut p);
+            p.extend_from_slice(&1u32.to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 2,
+                    opcode: 0,
+                    payload: p,
+                },
+                &mut host_bytes,
+            );
+        }
+        let chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: host_bytes,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        let mut out_buf = chunks[0].bytes.clone();
+        let out_msgs = parse_wl_messages(&mut out_buf).unwrap();
+        let got_ifaces: Vec<String> = out_msgs
+            .iter()
+            .map(|m| read_wl_string(&m.payload, 4).unwrap().0.to_string())
+            .collect();
+        assert_eq!(got_ifaces, vec!["wl_seat"]);
+
+        for (name, iface, new_id) in [
+            (2u32, "wl_data_device_manager", 50u32),
+            (3u32, "zwp_primary_selection_device_manager_v1", 51u32),
+        ] {
+            let mut bad_bind = Vec::new();
+            encode_wl_message(&bind_global_msg(2, name, iface, 1, new_id), &mut bad_bind);
+            let err = state
+                .handle_client_data(&transport, &mut bad_bind, &mut fds)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn focused_paste_blocks_unfocused_receive_and_allows_focused_or_dnd_offer() {
+        use std::io::Read;
+
+        let transport = MockTransport::default();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::FocusedPaste);
+        let mut fds = VecDeque::new();
+
+        // Registry(2), Seat(3), Keyboard(4), DataDeviceManager(5), DataDevice(6),
+        // PrimarySelectionManager(7), PrimarySelectionDevice(8).
+        let mut setup = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        encode_wl_message(&bind_global_msg(2, 1, "wl_seat", 1, 3), &mut setup);
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 3,
+                opcode: 1,
+                payload: 4u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &bind_global_msg(2, 2, "wl_data_device_manager", 3, 5),
+            &mut setup,
+        );
+        let mut get_dd = Vec::new();
+        get_dd.extend_from_slice(&6u32.to_ne_bytes());
+        get_dd.extend_from_slice(&3u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 1,
+                payload: get_dd,
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &bind_global_msg(2, 3, "zwp_primary_selection_device_manager_v1", 1, 7),
+            &mut setup,
+        );
+        let mut get_psd = Vec::new();
+        get_psd.extend_from_slice(&8u32.to_ne_bytes());
+        get_psd.extend_from_slice(&3u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 7,
+                opcode: 1,
+                payload: get_psd,
+            },
+            &mut setup,
+        );
+        state
+            .handle_client_data(&transport, &mut setup, &mut fds)
+            .unwrap();
+        transport.sent.borrow_mut().clear();
+
+        // Host announces DataOffer (0xff00_0001), another DataOffer (0xff00_0002),
+        // and PrimarySelectionOffer (0xff00_0003).
+        let mut offers = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 0,
+                payload: 0xff00_0001u32.to_ne_bytes().to_vec(),
+            },
+            &mut offers,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 0,
+                payload: 0xff00_0002u32.to_ne_bytes().to_vec(),
+            },
+            &mut offers,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 8,
+                opcode: 0,
+                payload: 0xff00_0003u32.to_ne_bytes().to_vec(),
+            },
+            &mut offers,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: offers,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // 1. Unfocused receive on DataOffer and PrimarySelectionOffer: denied, closes guest FD, no send_wl.
+        let (r1, w1) = make_pipe();
+        fds.push_back(w1);
+        let mut recv_denied = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0001, 1, "text/plain"),
+            &mut recv_denied,
+        );
+        state
+            .handle_client_data(&transport, &mut recv_denied, &mut fds)
+            .unwrap();
+        assert!(transport.sent.borrow().is_empty());
+        let mut eof_buf = Vec::new();
+        assert_eq!(
+            std::fs::File::from(r1).read_to_end(&mut eof_buf).unwrap(),
+            0
+        );
+
+        let (r2, w2) = make_pipe();
+        fds.push_back(w2);
+        let mut primary_denied = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0003, 0, "text/plain"),
+            &mut primary_denied,
+        );
+        state
+            .handle_client_data(&transport, &mut primary_denied, &mut fds)
+            .unwrap();
+        assert!(transport.sent.borrow().is_empty());
+        let mut eof_buf2 = Vec::new();
+        assert_eq!(
+            std::fs::File::from(r2).read_to_end(&mut eof_buf2).unwrap(),
+            0
+        );
+
+        // 2. wl_keyboard::enter allows receive with read_pipe_id == 0x8000_0001.
+        let mut kb_enter = Vec::new();
+        let mut kb_enter_payload = Vec::new();
+        kb_enter_payload.extend_from_slice(&1u32.to_ne_bytes()); // serial
+        kb_enter_payload.extend_from_slice(&10u32.to_ne_bytes()); // surface
+        kb_enter_payload.extend_from_slice(&0u32.to_ne_bytes()); // keys array
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 4,
+                opcode: 1,
+                payload: kb_enter_payload,
+            },
+            &mut kb_enter,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: kb_enter,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let (_r3, w3) = make_pipe();
+        fds.push_back(w3);
+        let mut recv_ok = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0001, 1, "text/plain"),
+            &mut recv_ok,
+        );
+        state
+            .handle_client_data(&transport, &mut recv_ok, &mut fds)
+            .unwrap();
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].1,
+                vec![(0x8000_0001, CROSS_DOMAIN_ID_TYPE_READ_PIPE, 0)]
+            );
+        }
+        transport.sent.borrow_mut().clear();
+
+        // wl_keyboard::leave drops keyboard focus.
+        let mut kb_leave = Vec::new();
+        let mut kb_leave_payload = Vec::new();
+        kb_leave_payload.extend_from_slice(&2u32.to_ne_bytes());
+        kb_leave_payload.extend_from_slice(&10u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 4,
+                opcode: 2,
+                payload: kb_leave_payload,
+            },
+            &mut kb_leave,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: kb_leave,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // 3. wl_data_device::enter allows ONLY the entered DnD offer_id (0xff00_0002),
+        //    and still blocks non-DnD DataOffer (0xff00_0001) and PrimarySelectionOffer (0xff00_0003).
+        let mut dnd_enter = Vec::new();
+        let mut dnd_payload = Vec::new();
+        dnd_payload.extend_from_slice(&3u32.to_ne_bytes()); // serial
+        dnd_payload.extend_from_slice(&10u32.to_ne_bytes()); // surface
+        dnd_payload.extend_from_slice(&0i32.to_ne_bytes()); // x
+        dnd_payload.extend_from_slice(&0i32.to_ne_bytes()); // y
+        dnd_payload.extend_from_slice(&0xff00_0002u32.to_ne_bytes()); // offer_id at offset 16
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 1,
+                payload: dnd_payload,
+            },
+            &mut dnd_enter,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: dnd_enter,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // Non-DnD DataOffer blocked while unfocused.
+        let (r4, w4) = make_pipe();
+        fds.push_back(w4);
+        let mut non_dnd = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0001, 1, "text/plain"),
+            &mut non_dnd,
+        );
+        state
+            .handle_client_data(&transport, &mut non_dnd, &mut fds)
+            .unwrap();
+        assert!(transport.sent.borrow().is_empty());
+        let mut eof4 = Vec::new();
+        assert_eq!(std::fs::File::from(r4).read_to_end(&mut eof4).unwrap(), 0);
+
+        // PrimarySelectionOffer blocked while unfocused even during DnD.
+        let (r5, w5) = make_pipe();
+        fds.push_back(w5);
+        let mut prim_during_dnd = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0003, 0, "text/plain"),
+            &mut prim_during_dnd,
+        );
+        state
+            .handle_client_data(&transport, &mut prim_during_dnd, &mut fds)
+            .unwrap();
+        assert!(transport.sent.borrow().is_empty());
+        let mut eof5 = Vec::new();
+        assert_eq!(std::fs::File::from(r5).read_to_end(&mut eof5).unwrap(), 0);
+
+        // Entered DnD offer (0xff00_0002) succeeds.
+        let (_r6, w6) = make_pipe();
+        fds.push_back(w6);
+        let mut dnd_ok = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0002, 1, "text/uri-list"),
+            &mut dnd_ok,
+        );
+        state
+            .handle_client_data(&transport, &mut dnd_ok, &mut fds)
+            .unwrap();
+        assert_eq!(transport.sent.borrow().len(), 1);
+        assert_eq!(
+            transport.sent.borrow()[0].1,
+            vec![(0x8000_0002, CROSS_DOMAIN_ID_TYPE_READ_PIPE, 0)]
+        );
+        transport.sent.borrow_mut().clear();
+
+        // 4. wl_data_offer::finish clears DnD offer so post-drop snooping is blocked;
+        //    re-entering then calling wl_data_offer::destroy also clears it & removes object.
+        let mut finish_msg = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 0xff00_0002,
+                opcode: 3,
+                payload: Vec::new(),
+            },
+            &mut finish_msg,
+        );
+        state
+            .handle_client_data(&transport, &mut finish_msg, &mut fds)
+            .unwrap();
+        transport.sent.borrow_mut().clear();
+
+        let (r7, w7) = make_pipe();
+        fds.push_back(w7);
+        let mut post_finish = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0002, 1, "text/plain"),
+            &mut post_finish,
+        );
+        state
+            .handle_client_data(&transport, &mut post_finish, &mut fds)
+            .unwrap();
+        assert!(transport.sent.borrow().is_empty());
+        let mut eof7 = Vec::new();
+        assert_eq!(std::fs::File::from(r7).read_to_end(&mut eof7).unwrap(), 0);
+
+        // Destroy removes server-allocated offer from state.objects as well.
+        let mut destroy_msg = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 0xff00_0002,
+                opcode: 2,
+                payload: Vec::new(),
+            },
+            &mut destroy_msg,
+        );
+        state
+            .handle_client_data(&transport, &mut destroy_msg, &mut fds)
+            .unwrap();
+        assert!(!state.objects.contains_key(&0xff00_0002));
+    }
+
+    #[test]
+    fn read_pipe_batches_are_isolated_one_per_send_and_write_pipe_streams_to_host() {
+        use std::io::{Read, Write};
+
+        let transport = MockTransport::default();
+        let mut state = ProxyState::<MockBlob>::new(ClipboardPolicy::Bidirectional);
+        let mut fds = VecDeque::new();
+
+        // Setup registry(2), DataDeviceManager(3), DataDevice(4), DataSource(5),
+        // and host-created DataOffer(0xff00_0001).
+        let mut setup = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &bind_global_msg(2, 1, "wl_data_device_manager", 3, 3),
+            &mut setup,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 3,
+                opcode: 0,
+                payload: 5u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        let mut get_dd = Vec::new();
+        get_dd.extend_from_slice(&4u32.to_ne_bytes());
+        get_dd.extend_from_slice(&99u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 3,
+                opcode: 1,
+                payload: get_dd,
+            },
+            &mut setup,
+        );
+        state
+            .handle_client_data(&transport, &mut setup, &mut fds)
+            .unwrap();
+        transport.sent.borrow_mut().clear();
+
+        let mut offer_ev = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 4,
+                opcode: 0,
+                payload: 0xff00_0001u32.to_ne_bytes().to_vec(),
+            },
+            &mut offer_ev,
+        );
+        state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: offer_ev,
+                    identifiers: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // Two back-to-back receive requests must produce two separate send_wl calls.
+        let (r1, w1) = make_pipe();
+        let (r2, w2) = make_pipe();
+        fds.push_back(w1);
+        fds.push_back(w2);
+        let mut two_recvs = Vec::new();
+        encode_wl_message(
+            &make_receive_msg(0xff00_0001, 1, "text/plain"),
+            &mut two_recvs,
+        );
+        encode_wl_message(
+            &make_receive_msg(0xff00_0001, 1, "text/html"),
+            &mut two_recvs,
+        );
+        state
+            .handle_client_data(&transport, &mut two_recvs, &mut fds)
+            .unwrap();
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                sent[0].1,
+                vec![(0x8000_0001, CROSS_DOMAIN_ID_TYPE_READ_PIPE, 0)]
+            );
+            assert_eq!(
+                sent[1].1,
+                vec![(0x8000_0002, CROSS_DOMAIN_ID_TYPE_READ_PIPE, 0)]
+            );
+        }
+
+        // Non-blocking read_pipe drain + hang_up closes the pipe cleanly.
+        state.handle_read_pipe_event(0x8000_0001, b"hello ", false);
+        assert!(state.read_pipes.contains_key(&0x8000_0001));
+        state.handle_read_pipe_event(0x8000_0001, b"clipboard", true);
+        assert!(!state.read_pipes.contains_key(&0x8000_0001));
+        let mut got1 = String::new();
+        std::fs::File::from(r1).read_to_string(&mut got1).unwrap();
+        assert_eq!(got1, "hello clipboard");
+
+        // Second pipe: test handle_read_pipe_writable path + clean EOF.
+        state.handle_read_pipe_event(0x8000_0002, b"part1", false);
+        state.handle_read_pipe_writable(0x8000_0002);
+        state.handle_read_pipe_event(0x8000_0002, b"", true);
+        assert!(!state.read_pipes.contains_key(&0x8000_0002));
+        let mut got2 = String::new();
+        std::fs::File::from(r2).read_to_string(&mut got2).unwrap();
+        assert_eq!(got2, "part1");
+
+        // wl_data_source::send creates a local pipe whose writes flow to transport.write_pipe.
+        let mut send_ev = Vec::new();
+        let mut send_payload = Vec::new();
+        encode_wl_string("text/plain", &mut send_payload);
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 1,
+                payload: send_payload,
+            },
+            &mut send_ev,
+        );
+        let chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: send_ev,
+                    identifiers: vec![(700, CROSS_DOMAIN_ID_TYPE_WRITE_PIPE, 0)],
+                },
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        let mut guest_write_end =
+            std::fs::File::from(chunks.into_iter().next().unwrap().fd.unwrap());
+        let raw_fds = state.write_pipe_raw_fds();
+        assert_eq!(raw_fds.len(), 1);
+        let wp_fd = raw_fds[0];
+
+        guest_write_end.write_all(b"copied-bytes").unwrap();
+        state.handle_write_pipe_ready(&transport, wp_fd);
+        drop(guest_write_end);
+        state.handle_write_pipe_ready(&transport, wp_fd);
+        assert!(state.write_pipe_raw_fds().is_empty());
+        assert_eq!(
+            *transport.write_pipes.borrow(),
+            vec![
+                (700, b"copied-bytes".to_vec(), false),
+                (700, Vec::new(), true),
+            ]
+        );
+
+        // If transport.write_pipe fails, handle_write_pipe_ready removes the fd so poll() won't spin.
+        let mut send_ev2 = Vec::new();
+        let mut send_payload2 = Vec::new();
+        encode_wl_string("text/plain", &mut send_payload2);
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 1,
+                payload: send_payload2,
+            },
+            &mut send_ev2,
+        );
+        let chunks2 = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: send_ev2,
+                    identifiers: vec![(701, CROSS_DOMAIN_ID_TYPE_WRITE_PIPE, 0)],
+                },
+            )
+            .unwrap();
+        let mut guest_write_end2 =
+            std::fs::File::from(chunks2.into_iter().next().unwrap().fd.unwrap());
+        let wp_fd2 = state.write_pipe_raw_fds()[0];
+        guest_write_end2.write_all(b"fail-me").unwrap();
+        transport
+            .fail_write_pipe
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.handle_write_pipe_ready(&transport, wp_fd2);
+        assert!(state.write_pipe_raw_fds().is_empty());
     }
 }
