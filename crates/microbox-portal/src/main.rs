@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use microbox_core::proto::{
     FileFilter, FileFilterPattern, MAX_FILE_FILTERS, MAX_PATTERNS_PER_FILTER, PortalRequest,
-    PortalResponse, SettingValue, read_json_frame, sanitize_file_filter, write_json_frame,
+    PortalResponse, SettingValue, TrayHostMsg, read_json_frame, sanitize_file_filter,
+    write_json_frame,
 };
 use microbox_core::spec::ThemeSnapshot;
 use microbox_portal::secrets_store::SecretStore;
@@ -32,6 +33,7 @@ use tema_runner::{
 
 mod portal_io;
 mod secrets_dbus;
+mod tray_guest;
 
 use crate::portal_io::{
     encode_file_uri, extract_oauth_redirect_port, load_theme_best_effort, parse_args,
@@ -46,6 +48,7 @@ pub(crate) struct PortalState {
     pub settings: SettingsStore,
     portal_notifications: BTreeMap<String, u32>,
     pub(crate) secrets: Option<secrets_dbus::SecretsRuntime>,
+    pub(crate) tray: tray_guest::GuestTrayState,
 }
 
 impl RunnerState for PortalState {
@@ -60,7 +63,7 @@ impl PortalState {
     }
 }
 
-enum PortalCommand {
+pub(crate) enum PortalCommand {
     NotifyDone {
         req_id: u64,
         result: Result<u32, String>,
@@ -85,18 +88,24 @@ enum PortalCommand {
         key: String,
         value: SettingValue,
     },
+    TrayHostMsg(TrayHostMsg),
 }
 
-enum PortalAppAction {
+pub(crate) enum PortalAppAction {
     MethodCall(ReceivedMessage),
+    Signal(ReceivedMessage),
     NameAcquired(CallResult),
+    TrayGetAllReply { item_id: u64, result: CallResult },
+    TrayMenuLayoutReply { req_id: u64, result: CallResult },
+    TrayMenuAboutToShowReply { req_id: u64, result: CallResult },
+    TrayNoopReply(CallResult),
     Disconnected(DbusError),
     WorkerCommand(PortalCommand),
 }
 
 impl ModelAction for PortalAppAction {}
 
-struct PortalAppModel {
+pub(crate) struct PortalAppModel {
     conn_id: DbusConnectionId<PortalState>,
     server: ObjectServer<PortalState>,
     pending_names: usize,
@@ -118,6 +127,27 @@ impl Model for PortalAppModel {
             PortalAppAction::MethodCall(received) => {
                 self.server.dispatch_method_call(state, received, dispatcher);
                 secrets_dbus::flush_secret_ops(&mut self.server, state);
+            }
+            PortalAppAction::Signal(received) => {
+                tray_guest::handle_dbus_signal(
+                    state,
+                    self.conn_id,
+                    dispatcher,
+                    self.server.signal_emitter(),
+                    received,
+                );
+            }
+            PortalAppAction::TrayGetAllReply { item_id, result } => {
+                tray_guest::handle_get_all_reply(state, item_id, result);
+            }
+            PortalAppAction::TrayMenuLayoutReply { req_id, result } => {
+                tray_guest::handle_menu_layout_reply(state, req_id, result);
+            }
+            PortalAppAction::TrayMenuAboutToShowReply { req_id, result } => {
+                tray_guest::handle_menu_about_to_show_reply(state, req_id, result);
+            }
+            PortalAppAction::TrayNoopReply(res) => {
+                let _ = res;
             }
             PortalAppAction::NameAcquired(res) => {
                 let msg = res.map_err(|err| {
@@ -243,6 +273,9 @@ impl Model for PortalAppModel {
                         Value::Variant(Box::new(dbus_val)),
                     ],
                 );
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::TrayHostMsg(msg)) => {
+                tray_guest::handle_tray_host_msg(state, self.conn_id, dispatcher, msg);
             }
         }
         Ok(())
@@ -1211,7 +1244,7 @@ fn run() -> Result<(), String> {
     let conn_id = DbusConnectionId::new(1);
     let addr = BusAddress::UnixPath(args.bus.clone());
     let callbacks = DbusCallbacks {
-        on_signal: Redispatcher::None,
+        on_signal: Redispatcher::to::<PortalAppModel>(PortalAppAction::Signal),
         on_method_call: Redispatcher::to::<PortalAppModel>(PortalAppAction::MethodCall),
         on_disconnect: Redispatcher::to::<PortalAppModel>(PortalAppAction::Disconnected),
     };
@@ -1272,6 +1305,12 @@ fn run() -> Result<(), String> {
         secrets_dbus::export_initial_secret_objects(&mut server, rt);
         names.push(secrets_dbus::SECRETS_BUS_NAME);
     }
+    server.at(
+        tray_guest::SNW_PATH,
+        tray_guest::SNW_BUS_NAME,
+        tray_guest::StatusNotifierWatcherHandler,
+    );
+    names.push(tray_guest::SNW_BUS_NAME);
 
     let app_model = PortalAppModel {
         conn_id,
@@ -1281,6 +1320,7 @@ fn run() -> Result<(), String> {
         ready_fd: args.ready_fd,
     };
 
+    let tray_tx = tray_guest::spawn_tray_relay(args.portal_sock.clone(), cmd_tx.clone());
     let state = PortalState {
         pending_replies: BTreeMap::new(),
         next_seq: 1,
@@ -1289,6 +1329,7 @@ fn run() -> Result<(), String> {
         settings: SettingsStore::from_theme(theme.as_ref()),
         portal_notifications: BTreeMap::new(),
         secrets,
+        tray: tray_guest::GuestTrayState::new(tray_tx),
     };
 
     let mut runner = Runner::with_state(state);
@@ -1300,6 +1341,22 @@ fn run() -> Result<(), String> {
     dispatcher.start_model2(bridge);
     spawn_settings_subscriber(args.portal_sock, cmd_tx);
     dispatcher.dispatch_to(conn_id, DbusAction::Start);
+
+    for rule in [
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+        "type='signal',interface='org.kde.StatusNotifierItem'",
+        "type='signal',interface='com.canonical.dbusmenu'",
+    ] {
+        dispatcher.dispatch_to(
+            conn_id,
+            DbusAction::Call {
+                msg: bus::add_match(rule),
+                fds: Vec::new(),
+                timeout: Duration::from_secs(5),
+                dispatch_to: Redispatcher::to::<PortalAppModel>(PortalAppAction::TrayNoopReply),
+            },
+        );
+    }
 
     for name in names {
         dispatcher.dispatch_to(
@@ -1586,6 +1643,7 @@ mod tests {
             settings: SettingsStore::from_theme(None),
             portal_notifications: BTreeMap::new(),
             secrets: None,
+            tray: tray_guest::GuestTrayState::new_inert(),
         };
 
         let handler = PortalNotificationHandler;

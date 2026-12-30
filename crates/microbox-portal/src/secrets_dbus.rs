@@ -1381,6 +1381,7 @@ mod tests {
                     settings: SettingsStore::from_theme(None),
                     portal_notifications: BTreeMap::new(),
                     secrets: Some(rt),
+                    tray: crate::tray_guest::GuestTrayState::new_inert(),
                 };
 
                 let callbacks = DbusCallbacks {
