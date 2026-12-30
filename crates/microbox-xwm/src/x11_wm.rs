@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 
 use x11rb::connection::Connection;
@@ -9,8 +9,8 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GetGeometryReply,
-    GetPropertyReply, InputFocus, PropMode, SelectionNotifyEvent, StackMode, Window, WindowClass,
-    SELECTION_NOTIFY_EVENT,
+    GetPropertyReply, InputFocus, PropMode, Property, SelectionNotifyEvent, StackMode, Window,
+    WindowClass, SELECTION_NOTIFY_EVENT,
 };
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -54,6 +54,10 @@ pub struct X11Atoms {
     pub string: Atom,
     pub text: Atom,
     pub microbox_clip_prop: Atom,
+    pub incr: Atom,
+    pub multiple: Atom,
+    pub save_targets: Atom,
+    pub timestamp: Atom,
 }
 
 impl X11Atoms {
@@ -114,6 +118,10 @@ impl X11Atoms {
         let string = conn.intern_atom(false, b"STRING").map_err(map_send)?;
         let text = conn.intern_atom(false, b"TEXT").map_err(map_send)?;
         let microbox_clip_prop = conn.intern_atom(false, b"_MICROBOX_CLIPBOARD").map_err(map_send)?;
+        let incr = conn.intern_atom(false, b"INCR").map_err(map_send)?;
+        let multiple = conn.intern_atom(false, b"MULTIPLE").map_err(map_send)?;
+        let save_targets = conn.intern_atom(false, b"SAVE_TARGETS").map_err(map_send)?;
+        let timestamp = conn.intern_atom(false, b"TIMESTAMP").map_err(map_send)?;
 
         Ok(Self {
             wl_surface_serial: wl_surface_serial
@@ -245,6 +253,19 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("_MICROBOX_CLIPBOARD", e))?
                 .atom,
+            incr: incr.reply().map_err(|e| map_reply("INCR", e))?.atom,
+            multiple: multiple
+                .reply()
+                .map_err(|e| map_reply("MULTIPLE", e))?
+                .atom,
+            save_targets: save_targets
+                .reply()
+                .map_err(|e| map_reply("SAVE_TARGETS", e))?
+                .atom,
+            timestamp: timestamp
+                .reply()
+                .map_err(|e| map_reply("TIMESTAMP", e))?
+                .atom,
         })
     }
 }
@@ -301,6 +322,19 @@ pub enum ClipboardIoAction {
     },
 }
 
+enum ActiveX11Send {
+    WaitingNotify { target: Atom, fd: OwnedFd },
+    ReadingIncr { fd: OwnedFd, buf: Vec<u8> },
+}
+
+struct OutgoingIncr {
+    requestor: Window,
+    property: Atom,
+    target: Atom,
+    data: Vec<u8>,
+    offset: usize,
+}
+
 /// Rootless X11 window manager state machine bridging Xwayland windows to
 /// [`WlProxyState`] `xdg_toplevel` surfaces.
 pub struct X11Wm<C: Connection> {
@@ -318,7 +352,9 @@ pub struct X11Wm<C: Connection> {
     owns_x11_clipboard: bool,
     wayland_offer_mimes: Vec<String>,
     x11_clipboard_targets: Vec<Atom>,
-    pending_x11_send: Option<(Atom, OwnedFd)>,
+    active_x11_send: Option<ActiveX11Send>,
+    queued_x11_sends: VecDeque<(Atom, OwnedFd)>,
+    outgoing_incrs: HashMap<(Window, Atom), OutgoingIncr>,
     clipboard_actions: Vec<ClipboardIoAction>,
 }
 
@@ -394,7 +430,9 @@ impl<C: Connection> X11Wm<C> {
             0,
             WindowClass::INPUT_ONLY,
             0,
-            &CreateWindowAux::new().override_redirect(1),
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .event_mask(EventMask::PROPERTY_CHANGE),
         )
         .map_err(|e| format!("X11 create_window for EWMH check failed: {e}"))?;
 
@@ -475,7 +513,9 @@ impl<C: Connection> X11Wm<C> {
             owns_x11_clipboard: false,
             wayland_offer_mimes: Vec::new(),
             x11_clipboard_targets: Vec::new(),
-            pending_x11_send: None,
+            active_x11_send: None,
+            queued_x11_sends: VecDeque::new(),
+            outgoing_incrs: HashMap::new(),
             clipboard_actions: Vec::new(),
         })
     }
@@ -516,6 +556,28 @@ impl<C: Connection> X11Wm<C> {
         }
     }
 
+    fn incr_chunk_size(&self) -> usize {
+        (self.conn.maximum_request_bytes().saturating_sub(64)).clamp(4096, 262_144)
+    }
+
+    fn pump_x11_send_queue(&mut self) -> bool {
+        if self.active_x11_send.is_none()
+            && let Some((target, fd)) = self.queued_x11_sends.pop_front()
+        {
+            self.active_x11_send = Some(ActiveX11Send::WaitingNotify { target, fd });
+            let _ = self.conn.convert_selection(
+                self.wm_check_window,
+                self.atoms.clipboard,
+                target,
+                self.atoms.microbox_clip_prop,
+                x11rb::CURRENT_TIME,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn on_wayland_data_source_send(&mut self, mime_type: &str, fd: OwnedFd) {
         let target_atom = match mime_type {
             "text/plain;charset=utf-8" => self.atoms.utf8_string,
@@ -541,23 +603,52 @@ impl<C: Connection> X11Wm<C> {
                 reply.atom
             }
         };
-        self.pending_x11_send = Some((target_atom, fd));
-        let _ = self.conn.convert_selection(
-            self.wm_check_window,
-            self.atoms.clipboard,
-            target_atom,
-            self.atoms.microbox_clip_prop,
-            x11rb::CURRENT_TIME,
-        );
-        let _ = self.conn.flush();
+        self.queued_x11_sends.push_back((target_atom, fd));
+        if self.pump_x11_send_queue() {
+            let _ = self.conn.flush();
+        }
     }
 
     pub fn on_wayland_data_source_cancelled(&mut self) {
-        self.pending_x11_send = None;
+        self.active_x11_send = None;
+        self.queued_x11_sends.clear();
     }
 
     pub fn complete_x11_paste(&mut self, paste: PendingX11Paste, data: Option<&[u8]>) {
         let reply_prop = match data {
+            Some(bytes) if bytes.len() > self.incr_chunk_size() => {
+                if paste.requestor != self.root {
+                    let _ = self.conn.change_window_attributes(
+                        paste.requestor,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                    );
+                }
+                if self
+                    .conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        paste.requestor,
+                        paste.property,
+                        self.atoms.incr,
+                        &[bytes.len() as u32],
+                    )
+                    .is_ok()
+                {
+                    self.outgoing_incrs.insert(
+                        (paste.requestor, paste.property),
+                        OutgoingIncr {
+                            requestor: paste.requestor,
+                            property: paste.property,
+                            target: paste.target,
+                            data: bytes.to_vec(),
+                            offset: 0,
+                        },
+                    );
+                    paste.property
+                } else {
+                    x11rb::NONE
+                }
+            }
             Some(bytes)
                 if self
                     .conn
@@ -1031,6 +1122,82 @@ impl<C: Connection> X11Wm<C> {
                     }
                 }
                 Event::PropertyNotify(e) => {
+                    if e.window == self.wm_check_window
+                        && e.atom == self.atoms.microbox_clip_prop
+                        && e.state == Property::NEW_VALUE
+                        && matches!(self.active_x11_send, Some(ActiveX11Send::ReadingIncr { .. }))
+                    {
+                        let reply = self.get_property_best_effort(
+                            self.wm_check_window,
+                            e.atom,
+                            AtomEnum::ANY.into(),
+                            (MAX_CLIPBOARD_BYTES / 4) as u32,
+                        )?;
+                        let _ = self.conn.delete_property(self.wm_check_window, e.atom);
+                        sent_x11_request = true;
+                        match reply {
+                            Some(reply) if !reply.value.is_empty() => {
+                                let exceeded = if let Some(ActiveX11Send::ReadingIncr { buf, .. }) =
+                                    self.active_x11_send.as_mut()
+                                {
+                                    buf.extend_from_slice(&reply.value);
+                                    buf.len() > MAX_CLIPBOARD_BYTES
+                                } else {
+                                    false
+                                };
+                                if exceeded {
+                                    self.active_x11_send = None;
+                                    if self.pump_x11_send_queue() {
+                                        sent_x11_request = true;
+                                    }
+                                }
+                            }
+                            other => {
+                                if let Some(ActiveX11Send::ReadingIncr { fd, buf }) =
+                                    self.active_x11_send.take()
+                                    && other.is_some()
+                                {
+                                    self.clipboard_actions
+                                        .push(ClipboardIoAction::WriteToWayland { fd, data: buf });
+                                }
+                                if self.pump_x11_send_queue() {
+                                    sent_x11_request = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if e.state == Property::DELETE
+                        && let Some(mut incr) = self.outgoing_incrs.remove(&(e.window, e.atom))
+                    {
+                        if incr.offset < incr.data.len() {
+                            let end = (incr.offset + self.incr_chunk_size()).min(incr.data.len());
+                            if self
+                                .conn
+                                .change_property8(
+                                    PropMode::REPLACE,
+                                    incr.requestor,
+                                    incr.property,
+                                    incr.target,
+                                    &incr.data[incr.offset..end],
+                                )
+                                .is_ok()
+                            {
+                                incr.offset = end;
+                                self.outgoing_incrs.insert((e.window, e.atom), incr);
+                            }
+                        } else {
+                            let _ = self.conn.change_property8(
+                                PropMode::REPLACE,
+                                incr.requestor,
+                                incr.property,
+                                incr.target,
+                                &[],
+                            );
+                        }
+                        sent_x11_request = true;
+                        continue;
+                    }
                     if e.window == self.root
                         || e.window == self.wm_check_window
                         || !self.windows.contains_key(&e.window)
@@ -1153,6 +1320,7 @@ impl<C: Connection> X11Wm<C> {
                     if e.window == self.wm_check_window {
                         continue;
                     }
+                    self.outgoing_incrs.retain(|&(w, _), _| w != e.window);
                     if self.withdraw_focus_and_hover(e.window) {
                         sent_x11_request = true;
                     }
@@ -1178,6 +1346,8 @@ impl<C: Connection> X11Wm<C> {
                         continue;
                     }
                     self.owns_x11_clipboard = false;
+                    self.active_x11_send = None;
+                    self.queued_x11_sends.clear();
                     if e.owner == x11rb::NONE {
                         self.x11_clipboard_targets.clear();
                         out.extend_from_slice(&wl_proxy.clear_selection());
@@ -1218,12 +1388,15 @@ impl<C: Connection> X11Wm<C> {
                                 }
                             }
                         }
-                    } else if self
-                        .pending_x11_send
-                        .as_ref()
-                        .is_some_and(|(expected, _)| *expected == e.target)
-                    {
-                        let (_, fd) = self.pending_x11_send.take().unwrap();
+                    } else if matches!(
+                        self.active_x11_send,
+                        Some(ActiveX11Send::WaitingNotify { target, .. }) if target == e.target
+                    ) {
+                        let Some(ActiveX11Send::WaitingNotify { fd, .. }) =
+                            self.active_x11_send.take()
+                        else {
+                            unreachable!();
+                        };
                         if e.property != x11rb::NONE {
                             let reply = self.get_property_best_effort(
                                 self.wm_check_window,
@@ -1234,11 +1407,26 @@ impl<C: Connection> X11Wm<C> {
                             let _ = self.conn.delete_property(self.wm_check_window, e.property);
                             sent_x11_request = true;
                             if let Some(reply) = reply {
-                                self.clipboard_actions.push(ClipboardIoAction::WriteToWayland {
-                                    fd,
-                                    data: reply.value,
-                                });
+                                if reply.type_ == self.atoms.incr {
+                                    self.active_x11_send = Some(ActiveX11Send::ReadingIncr {
+                                        fd,
+                                        buf: Vec::new(),
+                                    });
+                                } else {
+                                    self.clipboard_actions
+                                        .push(ClipboardIoAction::WriteToWayland {
+                                            fd,
+                                            data: reply.value,
+                                        });
+                                    if self.pump_x11_send_queue() {
+                                        sent_x11_request = true;
+                                    }
+                                }
+                            } else if self.pump_x11_send_queue() {
+                                sent_x11_request = true;
                             }
+                        } else if self.pump_x11_send_queue() {
+                            sent_x11_request = true;
                         }
                     }
                 }
@@ -1267,6 +1455,30 @@ impl<C: Connection> X11Wm<C> {
                                 prop,
                                 AtomEnum::ATOM,
                                 &target_atoms,
+                            )
+                            .is_ok()
+                        {
+                            prop
+                        } else {
+                            x11rb::NONE
+                        };
+                        self.send_selection_notify(
+                            e.time,
+                            e.requestor,
+                            e.selection,
+                            e.target,
+                            reply_prop,
+                        );
+                        sent_x11_request = true;
+                    } else if e.target == self.atoms.timestamp {
+                        let reply_prop = if self
+                            .conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                prop,
+                                AtomEnum::INTEGER,
+                                &[0],
                             )
                             .is_ok()
                         {
@@ -1616,6 +1828,14 @@ impl<C: Connection> X11Wm<C> {
             }
         };
         for &atom in targets {
+            if atom == self.atoms.targets
+                || atom == self.atoms.multiple
+                || atom == self.atoms.save_targets
+                || atom == self.atoms.timestamp
+                || atom == self.atoms.incr
+            {
+                continue;
+            }
             if atom == self.atoms.utf8_string {
                 push_unique("text/plain;charset=utf-8".to_string());
                 push_unique("text/plain".to_string());
@@ -1634,7 +1854,7 @@ impl<C: Connection> X11Wm<C> {
     }
 
     fn wayland_mimes_to_x11_targets(&self) -> Vec<Atom> {
-        let mut target_atoms = vec![self.atoms.targets];
+        let mut target_atoms = vec![self.atoms.targets, self.atoms.timestamp];
         let has_plain_text = self
             .wayland_offer_mimes
             .iter()
@@ -2041,6 +2261,7 @@ mod tests {
         reject_root_mask: bool,
         composite_opcode: Option<u8>,
         xfixes_ext: Option<ExtensionInformation>,
+        max_request_bytes: usize,
     }
 
     struct MockExtInfo {
@@ -2130,6 +2351,7 @@ mod tests {
                     reject_root_mask: false,
                     composite_opcode: None,
                     xfixes_ext: None,
+                    max_request_bytes: 262_144,
                 }),
             }
         }
@@ -2188,6 +2410,10 @@ mod tests {
                 first_event,
                 first_error: 0,
             });
+        }
+
+        fn set_max_request_bytes(&self, n: usize) {
+            self.state.borrow_mut().max_request_bytes = n;
         }
 
         fn take_requests(&self) -> Vec<RecordedRequest> {
@@ -2469,7 +2695,7 @@ mod tests {
         fn prefetch_maximum_request_bytes(&self) {}
 
         fn maximum_request_bytes(&self) -> usize {
-            262_144
+            self.state.borrow().max_request_bytes
         }
 
         fn parse_error(&self, error: &[u8]) -> Result<X11Error, ParseError> {
@@ -2547,10 +2773,10 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 35 InternAtom (33 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // 39 InternAtom (37 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
         // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
         // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 35);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 39);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -3534,6 +3760,7 @@ mod tests {
             advertised,
             vec![
                 atoms.targets,
+                atoms.timestamp,
                 atoms.utf8_string,
                 atoms.string,
                 atoms.text,
@@ -3805,6 +4032,487 @@ mod tests {
         );
         wm.drain_events(&mut wl_proxy).unwrap();
         assert!(!wm.owns_x11_clipboard);
+    }
+
+    #[test]
+    fn clipboard_fifo_queue_serializes_concurrent_sends() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy_with_clipboard();
+        let atoms = *wm.atoms();
+        let html_atom = wm
+            .conn()
+            .intern_atom(false, b"text/html")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        wm.x11_clipboard_targets = vec![atoms.utf8_string, html_atom];
+        wm.conn().take_requests();
+
+        // Queue 3 concurrent wl_data_source.send requests: only the first issues ConvertSelection.
+        let (s1, _p1) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s2, _p2) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s3, _p3) = std::os::unix::net::UnixStream::pair().unwrap();
+        wm.on_wayland_data_source_send("text/plain", s1.into());
+        wm.on_wayland_data_source_send("text/html", s2.into());
+        wm.on_wayland_data_source_send("text/plain;charset=utf-8", s3.into());
+
+        let reqs = wm.conn().take_requests();
+        let convs: Vec<_> = reqs.iter().filter(|r| r.opcode == 24).collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(
+            u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
+            atoms.utf8_string
+        );
+        assert_eq!(wm.queued_x11_sends.len(), 2);
+
+        // First SelectionNotify delivers UTF8_STRING and pumps the second (text/html).
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            b"first-payload",
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 20,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: atoms.utf8_string,
+                property: atoms.microbox_clip_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, b"first-payload"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let reqs = wm.conn().take_requests();
+        let convs: Vec<_> = reqs.iter().filter(|r| r.opcode == 24).collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(
+            u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
+            html_atom
+        );
+        assert_eq!(wm.queued_x11_sends.len(), 1);
+
+        // Second SelectionNotify fails with property == NONE -> drops FD and still pumps third!
+        let flushes_before = wm.conn().flushes();
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 21,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: html_atom,
+                property: x11rb::NONE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.take_clipboard_actions().is_empty());
+        assert!(wm.conn().flushes() > flushes_before);
+        let reqs = wm.conn().take_requests();
+        let convs: Vec<_> = reqs.iter().filter(|r| r.opcode == 24).collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(
+            u32::from_ne_bytes(convs[0].bytes[12..16].try_into().unwrap()),
+            atoms.utf8_string
+        );
+        assert!(wm.queued_x11_sends.is_empty());
+
+        // Third SelectionNotify finishes -> active_x11_send becomes None.
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            b"third-payload",
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 22,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: atoms.utf8_string,
+                property: atoms.microbox_clip_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, b"third-payload"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(wm.active_x11_send.is_none());
+
+        // on_wayland_data_source_cancelled clears both active and queued sends.
+        let (s4, _p4) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s5, _p5) = std::os::unix::net::UnixStream::pair().unwrap();
+        wm.on_wayland_data_source_send("text/plain", s4.into());
+        wm.on_wayland_data_source_send("text/html", s5.into());
+        assert!(wm.active_x11_send.is_some());
+        assert_eq!(wm.queued_x11_sends.len(), 1);
+        wm.on_wayland_data_source_cancelled();
+        assert!(wm.active_x11_send.is_none());
+        assert!(wm.queued_x11_sends.is_empty());
+    }
+
+    #[test]
+    fn clipboard_incr_transfers_work_in_both_directions() {
+        const XFIXES_OPCODE: u8 = 141;
+        const XFIXES_FIRST_EVENT: u8 = 80;
+
+        let conn = MockX11Connection::new(0x100);
+        conn.set_xfixes(XFIXES_OPCODE, XFIXES_FIRST_EVENT);
+        // incr_chunk_size() = (4160 - 64).clamp(4096, 262_144) = 4096
+        conn.set_max_request_bytes(4096 + 64);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy_with_clipboard();
+        let atoms = *wm.atoms();
+        assert_eq!(wm.incr_chunk_size(), 4096);
+        wm.conn().take_requests();
+
+        // 1. Wayland -> X11: TIMESTAMP request and outgoing INCR for 5000-byte payload.
+        wm.on_wayland_selection_offer(vec!["text/plain;charset=utf-8".to_string()]);
+        wm.conn().take_requests();
+
+        let ts_prop = 9001;
+        wm.conn().push_event(
+            SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: 0,
+                time: 30,
+                owner: wm.wm_check_window,
+                requestor: 0x800,
+                selection: atoms.clipboard,
+                target: atoms.timestamp,
+                property: ts_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let ts_cp = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(ts_cp.bytes[12..16].try_into().unwrap()),
+            u32::from(AtomEnum::INTEGER)
+        );
+        assert_eq!(
+            u32::from_ne_bytes(ts_cp.bytes[24..28].try_into().unwrap()),
+            0
+        );
+        let ts_notify = reqs.iter().find(|r| r.opcode == 25).unwrap();
+        assert_eq!(
+            SelectionNotifyEvent::try_parse(&ts_notify.bytes[12..44])
+                .unwrap()
+                .0
+                .property,
+            ts_prop
+        );
+
+        let paste_prop = 9002;
+        wm.conn().push_event(
+            SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: 0,
+                time: 31,
+                owner: wm.wm_check_window,
+                requestor: 0x800,
+                selection: atoms.clipboard,
+                target: atoms.utf8_string,
+                property: paste_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let paste = match wm.take_clipboard_actions().into_iter().next().unwrap() {
+            ClipboardIoAction::ReceiveFromWayland { paste, .. } => paste,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        wm.conn().take_requests();
+
+        let payload: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        wm.complete_x11_paste(paste, Some(&payload));
+        let reqs = wm.conn().take_requests();
+        // Subscribes PropertyChange on requestor 0x800 != root
+        assert!(reqs.iter().any(|r| {
+            r.opcode == 2
+                && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x800
+                && u32::from_ne_bytes(r.bytes[12..16].try_into().unwrap())
+                    == u32::from(EventMask::PROPERTY_CHANGE)
+        }));
+        // Writes INCR size property (32-bit, type = atoms.incr, value = [5000])
+        let incr_prop = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(incr_prop.bytes[12..16].try_into().unwrap()),
+            atoms.incr
+        );
+        assert_eq!(
+            u32::from_ne_bytes(incr_prop.bytes[24..28].try_into().unwrap()),
+            5000
+        );
+        let notify = SelectionNotifyEvent::try_parse(
+            &reqs.iter().find(|r| r.opcode == 25).unwrap().bytes[12..44],
+        )
+        .unwrap()
+        .0;
+        assert_eq!(notify.property, paste_prop);
+        assert_eq!(wm.outgoing_incrs.len(), 1);
+
+        // Chunk 1: requestor deletes property -> WM writes bytes[0..4096]
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x800,
+                atom: paste_prop,
+                time: 32,
+                state: Property::DELETE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let chunk1 = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        let len1 = u32::from_ne_bytes(chunk1.bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(len1, 4096);
+        assert_eq!(&chunk1.bytes[24..24 + len1], &payload[0..4096]);
+
+        // Chunk 2: requestor deletes property -> WM writes bytes[4096..5000]
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x800,
+                atom: paste_prop,
+                time: 33,
+                state: Property::DELETE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let chunk2 = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        let len2 = u32::from_ne_bytes(chunk2.bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(len2, 904);
+        assert_eq!(&chunk2.bytes[24..24 + len2], &payload[4096..5000]);
+
+        // Terminator: requestor deletes property -> WM writes 0 bytes and removes outgoing_incr
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x800,
+                atom: paste_prop,
+                time: 34,
+                state: Property::DELETE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let reqs = wm.conn().take_requests();
+        let term = reqs.iter().find(|r| r.opcode == 18).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(term.bytes[20..24].try_into().unwrap()),
+            0
+        );
+        assert!(wm.outgoing_incrs.is_empty());
+
+        // 2. X11 -> Wayland: meta-target filtering and incoming INCR with queued follow-up.
+        let image_atom = wm
+            .conn()
+            .intern_atom(false, b"image/png")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        wm.conn().set_prop_u32(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            u32::from(AtomEnum::ATOM),
+            &[
+                atoms.targets,
+                atoms.multiple,
+                atoms.save_targets,
+                atoms.timestamp,
+                atoms.incr,
+                atoms.utf8_string,
+                image_atom,
+            ],
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 40,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: atoms.targets,
+                property: atoms.microbox_clip_prop,
+            }
+            .into(),
+        );
+        let wl_bytes = wm.drain_events(&mut wl_proxy).unwrap();
+        let wl_msgs = parse_all_wl(&wl_bytes);
+        let create_msg = wl_msgs
+            .iter()
+            .find(|m| m.opcode == WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE)
+            .expect("create_data_source should be emitted");
+        let source_id = read_u32(&create_msg.payload, 0).unwrap();
+        let offered: Vec<String> = wl_msgs
+            .iter()
+            .filter(|m| m.obj_id == source_id && m.opcode == WL_DATA_SOURCE_REQ_OFFER)
+            .map(|m| read_string(&m.payload, 0).unwrap().0.to_string())
+            .collect();
+        assert_eq!(
+            offered,
+            vec!["text/plain;charset=utf-8", "text/plain", "image/png"]
+        );
+        wm.conn().take_requests();
+
+        let (s1, _p1) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (s2, _p2) = std::os::unix::net::UnixStream::pair().unwrap();
+        wm.on_wayland_data_source_send("text/plain", s1.into());
+        wm.on_wayland_data_source_send("image/png", s2.into());
+        wm.conn().take_requests();
+
+        // Owner responds with INCR sentinel
+        wm.conn().set_prop_u32(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.incr,
+            &[5000],
+        );
+        wm.conn().push_event(
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 41,
+                requestor: wm.wm_check_window,
+                selection: atoms.clipboard,
+                target: atoms.utf8_string,
+                property: atoms.microbox_clip_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.take_clipboard_actions().is_empty());
+        assert!(matches!(
+            wm.active_x11_send,
+            Some(ActiveX11Send::ReadingIncr { .. })
+        ));
+        let reqs = wm.conn().take_requests();
+        assert!(reqs.iter().any(|r| r.opcode == 19)); // DeleteProperty acks INCR
+        assert!(!reqs.iter().any(|r| r.opcode == 24)); // Queued image/png waits
+
+        // Chunk 1 (4096 bytes)
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            &payload[0..4096],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_clip_prop,
+                time: 42,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.take_clipboard_actions().is_empty());
+        assert!(wm.conn().take_requests().iter().any(|r| r.opcode == 19));
+
+        // Chunk 2 (904 bytes)
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            &payload[4096..5000],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_clip_prop,
+                time: 43,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.take_clipboard_actions().is_empty());
+        wm.conn().take_requests();
+
+        // EOF chunk (0 bytes) -> emits WriteToWayland(5000 bytes) and pumps queued image/png!
+        wm.conn().set_prop_bytes(
+            wm.wm_check_window,
+            atoms.microbox_clip_prop,
+            atoms.utf8_string,
+            &[],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: wm.wm_check_window,
+                atom: atoms.microbox_clip_prop,
+                time: 44,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ClipboardIoAction::WriteToWayland { data, .. } => assert_eq!(data, &payload),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let reqs = wm.conn().take_requests();
+        let next_conv = reqs.iter().find(|r| r.opcode == 24).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(next_conv.bytes[12..16].try_into().unwrap()),
+            image_atom
+        );
+        assert!(matches!(
+            wm.active_x11_send,
+            Some(ActiveX11Send::WaitingNotify { target, .. }) if target == image_atom
+        ));
+
+        // New XFixes owner cancels in-flight send/queue before requesting TARGETS
+        wm.conn().push_event(
+            xfixes::SelectionNotifyEvent {
+                response_type: XFIXES_FIRST_EVENT + xfixes::SELECTION_NOTIFY_EVENT,
+                subtype: xfixes::SelectionEvent::SET_SELECTION_OWNER,
+                sequence: 0,
+                window: 0x100,
+                owner: 0x600,
+                selection: atoms.clipboard,
+                timestamp: 45,
+                selection_timestamp: 45,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(wm.active_x11_send.is_none());
+        assert!(wm.queued_x11_sends.is_empty());
     }
 
     #[test]
