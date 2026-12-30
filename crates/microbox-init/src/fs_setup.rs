@@ -8,8 +8,9 @@ use std::path::Path;
 
 use microbox_core::{
     GUEST_DBUS_SOCKET, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR,
-    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount,
-    GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER, ThemeSnapshot,
+    GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend,
+    GuestLaunchConfig, GuestMount, GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
+    ThemeSnapshot,
 };
 
 use crate::net::render_resolv_conf_for_network;
@@ -82,7 +83,7 @@ pub fn render_gtk_settings_ini(theme: &ThemeSnapshot) -> String {
 
 /// Builds the child process environment with sandbox defaults plus `cfg.env` overrides.
 pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
-    let portal_enabled = cfg.open_uri || cfg.notifications || cfg.file_chooser;
+    let dbus_portal_enabled = cfg.wayland || cfg.open_uri || cfg.notifications || cfg.file_chooser;
     let default_path = if cfg.open_uri {
         format!("{GUEST_SHIM_BIN_DIR}:{DEFAULT_PATH}")
     } else {
@@ -107,7 +108,7 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
     }
 
-    if cfg.wayland || cfg.audio || portal_enabled {
+    if cfg.wayland || cfg.audio || dbus_portal_enabled {
         env.insert(
             "XDG_RUNTIME_DIR".to_string(),
             GUEST_XDG_RUNTIME_DIR.to_string(),
@@ -132,11 +133,15 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         );
     }
 
-    if portal_enabled {
+    if dbus_portal_enabled {
         env.insert(
             "DBUS_SESSION_BUS_ADDRESS".to_string(),
             format!("unix:path={GUEST_DBUS_SOCKET}"),
         );
+    }
+
+    if cfg.open_uri || cfg.file_chooser {
+        env.insert("GTK_USE_PORTAL".to_string(), "1".to_string());
     }
 
     if cfg.gpu && cfg.gpu_backend == GpuBackend::Venus {
@@ -269,6 +274,17 @@ pub fn stage_wl_proxy_binary(wl_proxy_bytes: &[u8]) -> io::Result<()> {
         wl_proxy_bytes,
         0o755,
     )
+}
+
+/// Stages the static `microbox-portal` binary into `/newroot/run/microbox-portal` (`0o755`).
+pub fn stage_portal_binary(portal_bytes: &[u8]) -> io::Result<()> {
+    write_mode(Path::new("/newroot/run/microbox-portal"), portal_bytes, 0o755)
+}
+
+/// Writes serialized `ThemeSnapshot` JSON to `/run/microbox-theme.json` (`0o644`).
+pub fn write_theme_json(theme: &ThemeSnapshot) -> io::Result<()> {
+    let bytes = serde_json::to_vec(theme).map_err(io::Error::other)?;
+    write_mode(Path::new(GUEST_THEME_JSON_PATH), &bytes, 0o644)
 }
 
 /// Stages the multi-call `xdg-open` shim into `/newroot/run/microbox-bin/xdg-open` (`0o755`).
@@ -732,6 +748,8 @@ mod tests {
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
         assert!(!disabled.contains_key("XDG_RUNTIME_DIR"));
         assert!(!disabled.contains_key("WAYLAND_DISPLAY"));
+        assert!(!disabled.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!disabled.contains_key("GTK_USE_PORTAL"));
 
         cfg.wayland = true;
         let enabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -743,6 +761,11 @@ mod tests {
             enabled.get("WAYLAND_DISPLAY").map(String::as_str),
             Some(GUEST_WAYLAND_DISPLAY)
         );
+        assert_eq!(
+            enabled.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert!(!enabled.contains_key("GTK_USE_PORTAL"));
 
         cfg.env = overrides;
         let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -754,6 +777,13 @@ mod tests {
             overridden.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-custom")
         );
+        assert_eq!(
+            overridden
+                .get("DBUS_SESSION_BUS_ADDRESS")
+                .map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert!(!overridden.contains_key("GTK_USE_PORTAL"));
     }
 
     #[test]
@@ -788,6 +818,7 @@ mod tests {
         assert!(!base.contains_key("PULSE_SERVER"));
         assert!(!base.contains_key("PULSE_CLIENTCONFIG"));
         assert!(!base.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!base.contains_key("GTK_USE_PORTAL"));
         assert!(!base.contains_key("XDG_RUNTIME_DIR"));
 
         cfg.audio = true;
@@ -805,6 +836,7 @@ mod tests {
             Some(GUEST_PULSE_CLIENT_CONF)
         );
         assert!(!audio_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!audio_env.contains_key("GTK_USE_PORTAL"));
 
         cfg.audio = false;
         cfg.notifications = true;
@@ -819,12 +851,27 @@ mod tests {
                 .map(String::as_str),
             Some("unix:path=/run/user/1000/bus")
         );
+        assert!(!notify_env.contains_key("GTK_USE_PORTAL"));
         assert_eq!(
             notify_env.get("PATH").map(String::as_str),
             Some(DEFAULT_PATH)
         );
 
         cfg.notifications = false;
+        cfg.file_chooser = true;
+        let chooser_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            chooser_env
+                .get("DBUS_SESSION_BUS_ADDRESS")
+                .map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            chooser_env.get("GTK_USE_PORTAL").map(String::as_str),
+            Some("1")
+        );
+
+        cfg.file_chooser = false;
         cfg.open_uri = true;
         cfg.env
             .insert("PULSE_SERVER".to_string(), "unix:/custom/pulse".to_string());
@@ -841,8 +888,21 @@ mod tests {
             Some("unix:path=/run/user/1000/bus")
         );
         assert_eq!(
+            open_uri_env.get("GTK_USE_PORTAL").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             open_uri_env.get("PULSE_SERVER").map(String::as_str),
             Some("unix:/custom/pulse")
+        );
+
+        cfg.env
+            .insert("GTK_USE_PORTAL".to_string(), "0".to_string());
+        let portal_override_env: BTreeMap<String, String> =
+            build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            portal_override_env.get("GTK_USE_PORTAL").map(String::as_str),
+            Some("0")
         );
 
         let dbus_conf = render_dbus_session_conf(GUEST_DBUS_SOCKET);

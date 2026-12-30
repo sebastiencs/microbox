@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use microbox_core::{
-    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_SOCKET, GUEST_PULSE_SOCKET,
-    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
-    MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT,
-    read_json_frame, write_json_frame,
+    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_READY_PATH, GUEST_PORTAL_SOCKET,
+    GUEST_PULSE_SOCKET, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR,
+    GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
+    VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame, write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -408,7 +408,7 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> 
     )
 }
 
-fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<()> {
+fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<bool> {
     const DBUS_DAEMON_BIN: &str = "/usr/bin/dbus-daemon";
     const DBUS_CONF_PATH: &str = "/run/microbox-dbus-session.conf";
 
@@ -417,7 +417,7 @@ fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<()> {
         eprintln!(
             "microbox-init: warning: {DBUS_DAEMON_BIN} not found; skipping session D-Bus daemon"
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let conf_body = fs_setup::render_dbus_session_conf(GUEST_DBUS_SOCKET);
@@ -431,6 +431,42 @@ fn start_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<()> {
         Path::new(GUEST_DBUS_SOCKET),
         uid,
         gid,
+    )?;
+    Ok(true)
+}
+
+fn start_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<()> {
+    const PORTAL_BIN: &str = "/run/microbox-portal";
+
+    let mut args = vec![
+        "--bus",
+        GUEST_DBUS_SOCKET,
+        "--portal-sock",
+        GUEST_PORTAL_SOCKET,
+        "--ready-file",
+        GUEST_PORTAL_READY_PATH,
+    ];
+    if cfg.theme.is_some() {
+        args.push("--theme-json");
+        args.push(GUEST_THEME_JSON_PATH);
+    }
+    if cfg.open_uri {
+        args.push("--open-uri");
+    }
+    if cfg.notifications {
+        args.push("--notifications");
+    }
+    if cfg.file_chooser {
+        args.push("--file-chooser");
+    }
+
+    spawn_guest_daemon_and_wait_socket(
+        "microbox-portal",
+        Path::new(PORTAL_BIN),
+        &args,
+        Path::new(GUEST_PORTAL_READY_PATH),
+        cfg.uid,
+        cfg.gid,
     )
 }
 
@@ -465,8 +501,17 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         None
     };
 
+    let portal_enabled = cfg.open_uri || cfg.notifications || cfg.file_chooser;
+    let dbus_portal_enabled = cfg.wayland || portal_enabled;
+
     let wl_proxy_bytes = if cfg.wayland {
         Some(fs::read("/microbox-wl-proxy").map_err(|e| format!("read /microbox-wl-proxy: {e}"))?)
+    } else {
+        None
+    };
+
+    let portal_bytes = if dbus_portal_enabled {
+        Some(fs::read("/microbox-portal").map_err(|e| format!("read /microbox-portal: {e}"))?)
     } else {
         None
     };
@@ -490,6 +535,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         fs_setup::stage_wl_proxy_binary(proxy_bytes)
             .map_err(|e| format!("stage_wl_proxy_binary: {e}"))?;
     }
+    if let Some(ref bytes) = portal_bytes {
+        fs_setup::stage_portal_binary(bytes).map_err(|e| format!("stage_portal_binary: {e}"))?;
+    }
     if let Some(ref shim_bytes) = init_bytes {
         fs_setup::stage_xdg_open_shim(shim_bytes)
             .map_err(|e| format!("stage_xdg_open_shim: {e}"))?;
@@ -500,8 +548,7 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     if cfg.wayland || cfg.gpu {
         chmod_dri_devices().map_err(|e| format!("chmod_dri_devices: {e}"))?;
     }
-    let portal_enabled = cfg.open_uri || cfg.notifications || cfg.file_chooser;
-    if cfg.wayland || cfg.audio || portal_enabled {
+    if cfg.wayland || cfg.audio || dbus_portal_enabled {
         ensure_xdg_runtime_dir(cfg.uid, cfg.gid)
             .map_err(|e| format!("ensure_xdg_runtime_dir: {e}"))?;
     }
@@ -527,8 +574,17 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
             VSOCK_PORTAL_PORT,
         )
         .map_err(|e| format!("start portal vsock relay: {e}"))?;
-        start_guest_dbus_daemon(cfg.uid, cfg.gid)
-            .map_err(|e| format!("start_guest_dbus_daemon: {e}"))?;
+    }
+    if dbus_portal_enabled {
+        if let Some(ref theme) = cfg.theme {
+            fs_setup::write_theme_json(theme).map_err(|e| format!("write_theme_json: {e}"))?;
+        }
+        if start_guest_dbus_daemon(cfg.uid, cfg.gid)
+            .map_err(|e| format!("start_guest_dbus_daemon: {e}"))?
+        {
+            start_guest_portal_daemon(&cfg)
+                .map_err(|e| format!("start_guest_portal_daemon: {e}"))?;
+        }
     }
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
