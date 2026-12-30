@@ -10,6 +10,7 @@ mod session_daemon;
 mod supervisor;
 mod theme;
 mod wayland_ctx;
+mod wayland_dnd_proxy;
 
 use std::collections::BTreeMap;
 use std::fs;
