@@ -1,6 +1,8 @@
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, FromRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -59,6 +61,10 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         }
     }
 
+    if spec.guest_config.session_mode && spec.vsock_exec_socket.is_none() {
+        return Err("vsock_exec_socket must be set in session mode".to_string());
+    }
+
     Ok(())
 }
 
@@ -73,6 +79,21 @@ fn read_launch_spec(fd: RawFd) -> Result<VmmLaunchSpec, VmmError> {
     let file = unsafe { File::from_raw_fd(fd) };
     let spec: VmmLaunchSpec = serde_json::from_reader(file)?;
     Ok(spec)
+}
+
+fn open_console_log(path: Option<&Path>) -> std::io::Result<File> {
+    if let Some(log_path) = path {
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(log_path)
+        {
+            return Ok(file);
+        }
+    }
+    OpenOptions::new().write(true).open("/dev/null")
 }
 
 fn run(args: Args) -> Result<(), VmmError> {
@@ -90,6 +111,13 @@ fn run(args: Args) -> Result<(), VmmError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
+    let session_console_files = if spec.guest_config.session_mode {
+        let null_in = File::open("/dev/null")?;
+        let log_out = open_console_log(spec.console_log_path.as_deref())?;
+        Some((null_in, log_out))
+    } else {
+        None
+    };
 
     let mut payload = krun::Payload::load_krunfw()?;
     payload.append_cmdline("root=/dev/root init=/microbox-init");
@@ -124,13 +152,30 @@ fn run(args: Args) -> Result<(), VmmError> {
     }
 
     let mut console_builder = krun::ConsoleDevice::builder();
-    console_builder.add_default_console(
-        Some(stdin.as_fd()),
-        Some(stdout.as_fd()),
-        Some(stderr.as_fd()),
-    )?;
+    if let Some((ref null_in, ref log_out)) = session_console_files {
+        console_builder.add_default_console(
+            Some(null_in.as_fd()),
+            Some(log_out.as_fd()),
+            Some(log_out.as_fd()),
+        )?;
+    } else {
+        console_builder.add_default_console(
+            Some(stdin.as_fd()),
+            Some(stdout.as_fd()),
+            Some(stderr.as_fd()),
+        )?;
+    }
     devices.add(console_builder.build()?);
     devices.add(krun::RngDevice::new()?);
+
+    if let Some(ref vsock_path) = spec.vsock_exec_socket {
+        let mut vsock =
+            krun::VsockDevice::new(microbox_core::VSOCK_GUEST_CID, krun::TsiFlags::empty())?;
+        vsock.set_proxy_limit(microbox_core::VSOCK_PROXY_LIMIT);
+        vsock.set_send_queue_budget(microbox_core::VSOCK_SEND_QUEUE_BUDGET);
+        vsock.add_unix_port(microbox_core::VSOCK_EXEC_PORT, vsock_path, true);
+        devices.add(vsock);
+    }
 
     let mut builder = krun::VmmBuilder::new();
     builder
@@ -183,6 +228,7 @@ mod tests {
                 mounts: vec![],
                 timezone_link: None,
                 has_ld_so_cache: false,
+                session_mode: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -190,6 +236,8 @@ mod tests {
                 read_only: true,
                 fixed_owner: Some((0, 0)),
             }],
+            vsock_exec_socket: None,
+            console_log_path: None,
         }
     }
 
@@ -236,6 +284,18 @@ mod tests {
             fixed_owner: None,
         });
         assert!(validate_vmm_launch_spec(&duplicate_tag).is_err());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_requires_vsock_socket_in_session_mode() {
+        let mut session_no_vsock = sample_spec();
+        session_no_vsock.guest_config.session_mode = true;
+        assert!(validate_vmm_launch_spec(&session_no_vsock).is_err());
+
+        let mut session_with_vsock = sample_spec();
+        session_with_vsock.guest_config.session_mode = true;
+        session_with_vsock.vsock_exec_socket = Some(PathBuf::from("/tmp/test.vsock"));
+        assert!(validate_vmm_launch_spec(&session_with_vsock).is_ok());
     }
 
     #[test]
