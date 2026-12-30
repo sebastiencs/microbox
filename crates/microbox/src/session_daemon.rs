@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,9 @@ use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
 use crate::{audio_bridge, net_pasta, wayland_ctx};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const STARTUP_POLL_FAST: Duration = Duration::from_millis(2);
+const STARTUP_POLL_SLOW: Duration = Duration::from_millis(10);
+const STARTUP_FAST_WINDOW: Duration = Duration::from_millis(300);
 const VSOCK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -193,7 +195,8 @@ fn wait_for_vmm_startup(
     vmm_child: &mut Child,
     vsock_path: &Path,
 ) -> Result<(), SupervisorError> {
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + STARTUP_TIMEOUT;
     loop {
         if let Some(status) = vmm_child
             .try_wait()
@@ -214,7 +217,12 @@ fn wait_for_vmm_startup(
         if remaining.is_zero() {
             return Err(SupervisorError::SessionStartupTimeout(profile.to_string()));
         }
-        thread::sleep(remaining.min(STARTUP_POLL_INTERVAL));
+        let poll_interval = if started.elapsed() < STARTUP_FAST_WINDOW {
+            STARTUP_POLL_FAST
+        } else {
+            STARTUP_POLL_SLOW
+        };
+        thread::sleep(remaining.min(poll_interval));
     }
 }
 
@@ -543,7 +551,27 @@ pub fn run_supervisor(
     spec_fd: RawFd,
     allow_hosts: Vec<String>,
     allow_microphone: bool,
+    ready_fd: Option<RawFd>,
 ) -> Result<(), SupervisorError> {
+    let mut ready_fd_owned = match ready_fd {
+        Some(fd) => {
+            if fd < 3 || fd == spec_fd {
+                return Err(SupervisorError::Protocol(format!(
+                    "invalid --ready-fd `{fd}`: must be >= 3 and distinct from --spec-fd"
+                )));
+            }
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io_err(
+                    "set FD_CLOEXEC on ready_fd",
+                    io::Error::last_os_error(),
+                ));
+            }
+            // SAFETY: `fd` was validated (`>= 3` and `!= spec_fd`) and confirmed open by `fcntl`.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        None => None,
+    };
+
     validate_profile_name(profile)?;
     let mut spec = read_spec_from_fd(spec_fd)?;
 
@@ -715,6 +743,26 @@ pub fn run_supervisor(
             return Err(err);
         }
     };
+
+    if let Some(fd) = ready_fd_owned.take() {
+        let mut file = File::from(fd);
+        let payload = b"1\n";
+        let mut written = 0;
+        while written < payload.len() {
+            match file.write(&payload[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(err) => {
+                    let _ = vmm_child.kill();
+                    let _ = vmm_child.wait();
+                    return Err(io_err("write supervisor ready_fd", err));
+                }
+            }
+        }
+        drop(file);
+    }
 
     let vmm_pid = vmm_child.id();
     let supervisor_pid = std::process::id();

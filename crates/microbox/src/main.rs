@@ -13,7 +13,7 @@ mod wayland_ctx;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,6 @@ use crate::supervisor::{
 };
 
 const SUPERVISOR_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -279,6 +278,9 @@ struct SupervisorArgs {
 
     #[arg(long)]
     microphone: bool,
+
+    #[arg(long)]
+    ready_fd: Option<RawFd>,
 }
 
 fn resolve_binary(
@@ -361,6 +363,82 @@ fn map_not_running(profile: &str, err: SupervisorError) -> SupervisorError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadyPipeOutcome {
+    Ready,
+    Eof,
+    TimedOut,
+}
+
+fn create_ready_pipe() -> Result<(OwnedFd, OwnedFd), SupervisorError> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io_err(
+            "create supervisor ready pipe",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly opened file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let mut write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    if write_fd.as_raw_fd() < 3 {
+        let duped = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if duped < 0 {
+            return Err(io_err(
+                "relocate supervisor ready write fd",
+                io::Error::last_os_error(),
+            ));
+        }
+        write_fd = unsafe { OwnedFd::from_raw_fd(duped) };
+    }
+    Ok((read_fd, write_fd))
+}
+
+fn wait_for_ready_pipe(read_fd: RawFd, deadline: Instant) -> io::Result<ReadyPipeOutcome> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(ReadyPipeOutcome::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Ok(ReadyPipeOutcome::TimedOut);
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(ReadyPipeOutcome::TimedOut);
+        }
+        if pfd.revents != 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    return Ok(ReadyPipeOutcome::Ready);
+                }
+                if n == 0 {
+                    return Ok(ReadyPipeOutcome::Eof);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 fn spawn_detached_supervisor(
     profile_name: &str,
     vmm_bin: &Path,
@@ -370,6 +448,8 @@ fn spawn_detached_supervisor(
     allow_microphone: bool,
 ) -> Result<(), SupervisorError> {
     let memfd = create_spec_memfd(spec)?;
+    let (read_fd, write_fd) = create_ready_pipe()?;
+    let write_raw = write_fd.as_raw_fd();
     let current_exe =
         std::env::current_exe().map_err(|e| io_err("resolve current executable", e))?;
 
@@ -380,7 +460,9 @@ fn spawn_detached_supervisor(
         .arg("--vmm")
         .arg(vmm_bin)
         .arg("--spec-fd")
-        .arg(memfd.as_raw_fd().to_string());
+        .arg(memfd.as_raw_fd().to_string())
+        .arg("--ready-fd")
+        .arg(write_raw.to_string());
     for host in allow_hosts {
         cmd.arg(format!("--allow-host={host}"));
     }
@@ -402,10 +484,14 @@ fn spawn_detached_supervisor(
         .stdout(Stdio::null())
         .stderr(sup_stderr);
 
-    // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session.
+    // SAFETY: `setsid()` and `fcntl(F_SETFD)` are async-signal-safe; `setsid()` detaches the
+    // daemon into its own session and `F_SETFD` exposes the readiness pipe write end across exec.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(write_raw, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -416,15 +502,15 @@ fn spawn_detached_supervisor(
         .spawn()
         .map_err(|e| io_err(format!("spawn supervisor `{}`", current_exe.display()), e))?;
     drop(memfd);
+    drop(write_fd);
 
     let deadline = Instant::now() + SUPERVISOR_WAIT_TIMEOUT;
-    let mut check_child = true;
-    loop {
-        if check_child
-            && let Some(status) = supervisor_child
-                .try_wait()
-                .map_err(|e| io_err("poll supervisor status", e))?
-        {
+    match wait_for_ready_pipe(read_fd.as_raw_fd(), deadline) {
+        Ok(ReadyPipeOutcome::Ready) => Ok(()),
+        Ok(ReadyPipeOutcome::Eof) => {
+            let status = supervisor_child
+                .wait()
+                .map_err(|e| io_err("wait for supervisor", e))?;
             if !status.success() {
                 let details = fs::read_to_string(&sup_log_path)
                     .ok()
@@ -435,33 +521,37 @@ fn spawn_detached_supervisor(
                     None => format!("supervisor exited prematurely with {status}"),
                 }));
             }
-            // Exit 0 means a concurrent `run` won the flock race; continue waiting for `.sock`.
-            check_child = false;
-        }
+            // Exit 0 means a concurrent `run` won the flock race; wait for its `.sock`.
+            loop {
+                match UnixStream::connect(sock_path) {
+                    Ok(_probe) => return Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(err) => {
+                        return Err(io_err(format!("connect to `{}`", sock_path.display()), err));
+                    }
+                }
 
-        match UnixStream::connect(sock_path) {
-            Ok(_probe) => return Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
-            Err(err) => {
-                return Err(io_err(format!("connect to `{}`", sock_path.display()), err));
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(SupervisorError::SessionStartupTimeout(
+                        profile_name.to_string(),
+                    ));
+                };
+                if remaining.is_zero() {
+                    return Err(SupervisorError::SessionStartupTimeout(
+                        profile_name.to_string(),
+                    ));
+                }
+                thread::sleep(remaining.min(Duration::from_millis(2)));
             }
         }
-
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(SupervisorError::SessionStartupTimeout(
-                profile_name.to_string(),
-            ));
-        };
-        if remaining.is_zero() {
-            return Err(SupervisorError::SessionStartupTimeout(
-                profile_name.to_string(),
-            ));
-        }
-        thread::sleep(remaining.min(SUPERVISOR_POLL_INTERVAL));
+        Ok(ReadyPipeOutcome::TimedOut) => Err(SupervisorError::SessionStartupTimeout(
+            profile_name.to_string(),
+        )),
+        Err(e) => Err(io_err("wait for supervisor readiness pipe", e)),
     }
 }
 
@@ -766,6 +856,7 @@ fn main() -> ExitCode {
             args.spec_fd,
             args.allow_hosts,
             args.microphone,
+            args.ready_fd,
         )
         .map(|()| 0),
     };
@@ -988,5 +1079,38 @@ mod tests {
             full_args.out,
             Some(PathBuf::from("/tmp/microbox-browser.desktop"))
         );
+    }
+
+    #[test]
+    fn ready_pipe_detects_signal_eof_and_timeout() {
+        use std::io::Write;
+
+        let (read_fd, write_fd) = create_ready_pipe().expect("create ready pipe");
+        let mut write_file = fs::File::from(write_fd);
+        write_file.write_all(b"1\n").expect("write ready byte");
+        drop(write_file);
+        let outcome = wait_for_ready_pipe(
+            read_fd.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("wait ready");
+        assert_eq!(outcome, ReadyPipeOutcome::Ready);
+
+        let (read_fd, write_fd) = create_ready_pipe().expect("create ready pipe");
+        drop(write_fd);
+        let outcome = wait_for_ready_pipe(
+            read_fd.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("wait eof");
+        assert_eq!(outcome, ReadyPipeOutcome::Eof);
+
+        let (read_fd, _write_fd) = create_ready_pipe().expect("create ready pipe");
+        let outcome = wait_for_ready_pipe(
+            read_fd.as_raw_fd(),
+            Instant::now() + Duration::from_millis(10),
+        )
+        .expect("wait timeout");
+        assert_eq!(outcome, ReadyPipeOutcome::TimedOut);
     }
 }
