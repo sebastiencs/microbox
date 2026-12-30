@@ -178,11 +178,11 @@ fn sanitize_basename(raw: &str) -> String {
 }
 
 /// Copies a host regular file into `grants_dir` under an unpredictable non-symlink filename
-/// (`O_NOFOLLOW | create_new`) and returns its guest path under `/run/microbox-grants`.
+/// (`O_NOFOLLOW | create_new`) and returns `(staged_name, guest_path)` under `/run/microbox-grants`.
 pub fn stage_granted_open_file(
     grants_dir: &Path,
     host_file: &Path,
-) -> Result<PathBuf, SupervisorError> {
+) -> Result<(String, PathBuf), SupervisorError> {
     let mut src_file = File::open(host_file)
         .map_err(|e| io_err(format!("open granted file `{}`", host_file.display()), e))?;
     let meta = src_file
@@ -220,7 +220,8 @@ pub fn stage_granted_open_file(
         ));
     }
 
-    Ok(PathBuf::from(GUEST_GRANTS_DIR).join(staged_name))
+    let guest_path = PathBuf::from(GUEST_GRANTS_DIR).join(&staged_name);
+    Ok((staged_name, guest_path))
 }
 
 fn validate_staged_filename(staged_file: &str) -> Result<(), SupervisorError> {
@@ -1306,10 +1307,20 @@ fn handle_portal_request(
             };
             let mut guest_paths = Vec::with_capacity(selected.len());
             for host_path in selected {
-                match stage_granted_open_file(grants_dir, &host_path) {
-                    Ok(guest_path) => guest_paths.push(guest_path),
+                let (staged_name, guest_path) = match stage_granted_open_file(grants_dir, &host_path) {
+                    Ok(staged) => staged,
                     Err(err) => return err_resp(err.to_string()),
+                };
+                if let Err(err) = spawn_save_file_inotify_watcher(
+                    grants_dir.clone(),
+                    staged_name,
+                    host_path,
+                    Arc::clone(stop),
+                    Arc::clone(active_watchers),
+                ) {
+                    eprintln!("microbox: save-back watcher unavailable for OpenFile grant: {err}");
                 }
+                guest_paths.push(guest_path);
             }
             PortalResponse::GrantedFiles { guest_paths }
         }
@@ -1753,7 +1764,8 @@ mod tests {
         let src_file = host_dir.join("My .. Report (final).txt");
         fs::write(&src_file, b"granted-open-payload").unwrap();
 
-        let guest_path = stage_granted_open_file(&grants_dir, &src_file).expect("stage open file");
+        let (_staged_name, guest_path) =
+            stage_granted_open_file(&grants_dir, &src_file).expect("stage open file");
         assert!(guest_path.starts_with(GUEST_GRANTS_DIR));
         let staged_name = guest_path
             .file_name()
@@ -2505,5 +2517,96 @@ mod tests {
         assert!(!peer_disconnected(&host));
         drop(guest);
         assert!(peer_disconnected(&host));
+    }
+
+    #[test]
+    fn open_file_grant_copies_edits_back_to_host() {
+        let dir = TempDir::new("open-file-saveback");
+        let host_dir = dir.path().join("host");
+        let grants_dir = dir.path().join("grants");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+
+        let host_file = host_dir.join("notes.txt");
+        fs::write(&host_file, b"initial-host-content").unwrap();
+
+        let mock_zenity = dir.path().join("mock-zenity");
+        write_exec_script(
+            &mock_zenity,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"{}\"\n", host_file.display()),
+        );
+
+        let cfg = PortalBridgeConfig {
+            profile: "saveback-test".to_string(),
+            open_uri: false,
+            notifications: false,
+            file_chooser: true,
+            grants_dir: Some(grants_dir.clone()),
+        };
+        let bins = PortalBinaries {
+            xdg_open: PathBuf::from("/bin/false"),
+            gdbus: PathBuf::from("/bin/false"),
+            zenity: mock_zenity,
+            prefer_dbus: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+
+        let resp = handle_portal_request(
+            PortalRequest::OpenFile {
+                title: "Open".to_string(),
+                multiple: false,
+            },
+            &cfg,
+            &bins,
+            &stop,
+            &active_watchers,
+        );
+        let staged_name = match resp {
+            PortalResponse::GrantedFiles { guest_paths } => {
+                assert_eq!(guest_paths.len(), 1);
+                assert!(guest_paths[0].starts_with(GUEST_GRANTS_DIR));
+                guest_paths[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("staged file name")
+                    .to_string()
+            }
+            other => panic!("expected GrantedFiles, got {other:?}"),
+        };
+        assert_eq!(active_watchers.load(Ordering::Acquire), 1);
+        assert_eq!(
+            fs::read(grants_dir.join(&staged_name)).unwrap(),
+            b"initial-host-content"
+        );
+
+        let tmp_edit = grants_dir.join(format!(".{staged_name}.tmp"));
+        fs::write(&tmp_edit, b"edited-in-guest").expect("write temp edit");
+        fs::rename(&tmp_edit, grants_dir.join(&staged_name)).expect("atomic rename");
+
+        let copy_deadline = Instant::now() + Duration::from_secs(2);
+        let copied = loop {
+            if fs::read(&host_file).ok().as_deref() == Some(b"edited-in-guest") {
+                break true;
+            }
+            if Instant::now() >= copy_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(copied, "timed out waiting for OpenFile save-back to host_file");
+
+        stop.store(true, Ordering::Release);
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let drained = loop {
+            if active_watchers.load(Ordering::Acquire) == 0 {
+                break true;
+            }
+            if Instant::now() >= drain_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(drained, "timed out waiting for active_watchers to drain to 0");
     }
 }

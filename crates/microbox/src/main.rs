@@ -200,6 +200,14 @@ struct RunArgs {
     #[arg(long)]
     xwayland: bool,
 
+    /// Stage a host file into /run/microbox-grants and append its guest path to the command (repeatable).
+    #[arg(long = "grant", value_name = "HOST_FILE")]
+    grants: Vec<PathBuf>,
+
+    /// Treat trailing arguments (after --) as host files to stage into /run/microbox-grants.
+    #[arg(long = "stage-files")]
+    stage_files: bool,
+
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
     wl_proxy: Option<PathBuf>,
@@ -250,7 +258,7 @@ struct DesktopArgs {
     /// Profile name to launch.
     profile: String,
 
-    /// Import metadata (Name, Icon, Comment, Categories, StartupWMClass) from an existing .desktop file.
+    /// Import metadata (Name, Icon, Comment, Categories, StartupWMClass, MimeType) from an existing .desktop file.
     #[arg(long, value_name = "PATH_OR_NAME")]
     from: Option<PathBuf>,
 
@@ -338,7 +346,7 @@ fn load_or_synthesize_profile(
     match fs::read_to_string(&profile_path) {
         Ok(contents) => Ok(parse_profile_kdl_with_explicit(&args.profile, &contents)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if args.cmd.is_empty() {
+            if args.cmd.is_empty() || args.stage_files {
                 return Err(SupervisorError::Io {
                     context: format!(
                         "read profile `{}` (pass `-- <cmd...>` to run without a profile file)",
@@ -565,6 +573,28 @@ fn spawn_detached_supervisor(
     }
 }
 
+fn stage_cli_files(
+    grants_dir: &Path,
+    profile_name: &str,
+    files: &[PathBuf],
+    command: &mut Vec<String>,
+) -> Result<(), SupervisorError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    if !grants_dir.is_dir() {
+        return Err(SupervisorError::Protocol(format!(
+            "cannot stage files into running session `{profile_name}`: file-chooser is not enabled on this profile"
+        )));
+    }
+    for host_path in files {
+        let (_staged_name, guest_path) =
+            portal_bridge::stage_granted_open_file(grants_dir, host_path)?;
+        command.push(guest_path.to_string_lossy().into_owned());
+    }
+    Ok(())
+}
+
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let passed_boot_overrides = args.desktop
         || args.vcpus.is_some()
@@ -648,20 +678,36 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.xwayland {
         profile.xwayland = true;
     }
-    if !args.cmd.is_empty() {
+    let mut files_to_stage = args.grants;
+    if args.stage_files {
+        files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
+    } else if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
 
     validate_profile(&profile)?;
 
+    for host_file in &files_to_stage {
+        let meta = fs::metadata(host_file)
+            .map_err(|e| io_err(format!("stat granted file `{}`", host_file.display()), e))?;
+        if !meta.file_type().is_file() {
+            return Err(SupervisorError::Protocol(format!(
+                "granted path `{}` is not a regular file",
+                host_file.display()
+            )));
+        }
+    }
+
     let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
     let sock_path = profile_socket_path(&runtime_dir, &profile.name)?;
+    let grants_dir_path = profile_grants_dir(&runtime_dir, &profile.name)?;
 
     let exec_workdir = profile
         .workdir
         .clone()
         .unwrap_or_else(|| PathBuf::from(SANDBOX_HOME));
-    let exec_params = build_exec_params(profile.command.clone(), exec_workdir, profile.env.clone());
+    let mut exec_params =
+        build_exec_params(profile.command.clone(), exec_workdir, profile.env.clone());
 
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
@@ -670,7 +716,17 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
                 profile.name
             );
         }
+        stage_cli_files(
+            &grants_dir_path,
+            &profile.name,
+            &files_to_stage,
+            &mut exec_params.command,
+        )?;
         return run_exec_over_socket(&sock_path, exec_params);
+    }
+
+    if !files_to_stage.is_empty() {
+        profile.file_chooser = true;
     }
 
     let vmm_bin = resolve_binary("microbox-vmm", args.vmm, "MICROBOX_VMM")?;
@@ -760,6 +816,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         &sock_path,
         &profile.allow_hosts,
         profile.microphone,
+    )?;
+    stage_cli_files(
+        &grants_dir_path,
+        &profile.name,
+        &files_to_stage,
+        &mut exec_params.command,
     )?;
     run_exec_over_socket(&sock_path, exec_params)
 }
@@ -988,6 +1050,71 @@ mod tests {
         assert!(desktop_args.desktop);
         assert_eq!(desktop_args.profile, "gui");
         assert_eq!(desktop_args.cmd, vec!["firefox"]);
+        assert!(desktop_args.grants.is_empty());
+        assert!(!desktop_args.stage_files);
+
+        let grant_cli = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "gui",
+            "--grant",
+            "/tmp/one.txt",
+            "--grant",
+            "/tmp/two.txt",
+            "--stage-files",
+            "--",
+            "/tmp/three.txt",
+        ])
+        .expect("parse run --grant --stage-files");
+        let Commands::Run(grant_args) = grant_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(
+            grant_args.grants,
+            vec![PathBuf::from("/tmp/one.txt"), PathBuf::from("/tmp/two.txt")]
+        );
+        assert!(grant_args.stage_files);
+        assert_eq!(grant_args.cmd, vec!["/tmp/three.txt"]);
+    }
+
+    #[test]
+    fn stage_cli_files_stages_and_checks_grants_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-stage-cli-{}-{nanos}",
+            std::process::id()
+        ));
+        let host_dir = root.join("host");
+        let grants_dir = root.join("grants");
+        fs::create_dir_all(&host_dir).unwrap();
+        let missing_grants = root.join("missing-grants");
+
+        let file_a = host_dir.join("a.txt");
+        fs::write(&file_a, b"alpha").unwrap();
+
+        let mut cmd = vec!["cat".to_string()];
+        // Empty files slice is a no-op even if grants_dir does not exist.
+        stage_cli_files(&missing_grants, "gui", &[], &mut cmd).expect("empty files is ok");
+        assert_eq!(cmd, vec!["cat"]);
+
+        // Non-empty files with missing grants_dir fails cleanly.
+        let err = stage_cli_files(&missing_grants, "gui", &[file_a.clone()], &mut cmd)
+            .expect_err("missing grants_dir must error");
+        assert!(
+            err.to_string()
+                .contains("file-chooser is not enabled on this profile")
+        );
+
+        fs::create_dir_all(&grants_dir).unwrap();
+        stage_cli_files(&grants_dir, "gui", &[file_a], &mut cmd).expect("stage file");
+        assert_eq!(cmd.len(), 2);
+        assert_eq!(cmd[0], "cat");
+        assert!(cmd[1].starts_with("/run/microbox-grants/"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

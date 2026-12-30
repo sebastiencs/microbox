@@ -27,6 +27,7 @@ struct SourceDesktopMetadata {
     comment: Option<String>,
     categories: Option<String>,
     startup_wm_class: Option<String>,
+    mime_type: Option<String>,
 }
 
 fn sanitize_imported_value(raw: &str) -> Option<String> {
@@ -83,6 +84,7 @@ fn parse_source_desktop_entry(contents: &str) -> SourceDesktopMetadata {
             "Comment" => meta.comment = Some(val),
             "Categories" => meta.categories = Some(val),
             "StartupWMClass" => meta.startup_wm_class = Some(val),
+            "MimeType" => meta.mime_type = Some(val),
             _ => {}
         }
     }
@@ -214,12 +216,18 @@ pub fn render_desktop_entry(opts: &DesktopEntryOptions) -> Result<String, Superv
         .unwrap_or_else(|| format!("Microbox ({})", opts.profile));
     let icon = explicit_icon.or(imported.icon);
 
+    let exec_line = if imported.mime_type.is_some() {
+        format!("Exec={escaped_bin} run {} --stage-files -- %F", opts.profile)
+    } else {
+        format!("Exec={escaped_bin} run {}", opts.profile)
+    };
+
     let mut lines = vec![
         "[Desktop Entry]".to_string(),
         "Type=Application".to_string(),
         "Version=1.0".to_string(),
         format!("Name={name}"),
-        format!("Exec={escaped_bin} run {}", opts.profile),
+        exec_line,
         "Terminal=false".to_string(),
     ];
     if let Some(icon) = icon {
@@ -233,6 +241,9 @@ pub fn render_desktop_entry(opts: &DesktopEntryOptions) -> Result<String, Superv
     }
     if let Some(startup_wm_class) = imported.startup_wm_class {
         lines.push(format!("StartupWMClass={startup_wm_class}"));
+    }
+    if let Some(mime_type) = imported.mime_type {
+        lines.push(format!("MimeType={mime_type}"));
     }
 
     let mut rendered = lines.join("\n");
@@ -524,6 +535,47 @@ mod tests {
         assert_eq!(
             escape_desktop_exec_arg(r#"/a\b"c`d"#).unwrap(),
             r#""/a\\\\b\\"c\\`d""#
+        );
+    }
+
+    #[test]
+    fn render_desktop_entry_imports_mime_type_and_emits_stage_files_exec() {
+        let tmp = TempDir::new("mime-type");
+        let source_desktop = tmp.path().join("editor.desktop");
+        fs::write(
+            &source_desktop,
+            concat!(
+                "[Desktop Entry]\n",
+                "Type=Application\n",
+                "Name=Text Editor\n",
+                "Icon=accessories-text-editor\n",
+                "MimeType=text/plain;text/markdown;\n",
+                "Exec=/usr/bin/editor %F\n",
+            ),
+        )
+        .unwrap();
+
+        let opts = DesktopEntryOptions {
+            profile: "editor".to_string(),
+            microbox_bin: PathBuf::from("/usr/local/bin/microbox"),
+            from: Some(source_desktop),
+            name: None,
+            icon: None,
+        };
+
+        let rendered = render_desktop_entry(&opts).expect("render desktop entry");
+        assert_eq!(
+            rendered,
+            concat!(
+                "[Desktop Entry]\n",
+                "Type=Application\n",
+                "Version=1.0\n",
+                "Name=Text Editor\n",
+                "Exec=/usr/local/bin/microbox run editor --stage-files -- %F\n",
+                "Terminal=false\n",
+                "Icon=accessories-text-editor\n",
+                "MimeType=text/plain;text/markdown;\n",
+            )
         );
     }
 }
