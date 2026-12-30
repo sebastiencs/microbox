@@ -515,7 +515,7 @@ impl CrossDomainContext {
         let mut req = DrmVirtgpuResourceCreateBlob {
             blob_mem: VIRTGPU_BLOB_MEM_HOST3D,
             blob_flags: VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE,
-            size: size as u64,
+            size: mapped_len as u64,
             blob_id: item_id as u64,
             ..Default::default()
         };
