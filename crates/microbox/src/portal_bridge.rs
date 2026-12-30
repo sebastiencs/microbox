@@ -442,7 +442,7 @@ pub fn spawn_save_file_inotify_watcher(
             let deadline = Instant::now() + SAVE_WATCHER_TIMEOUT;
             let mut buf = [0u8; 4096];
 
-            loop {
+            'watcher: loop {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -515,6 +515,9 @@ pub fn spawn_save_file_inotify_watcher(
                     let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
                     if (ev.mask & libc::IN_CLOSE_WRITE) != 0 && name == staged_name.as_bytes() {
                         let _ = copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file);
+                    }
+                    if (ev.mask & libc::IN_IGNORED) != 0 {
+                        break 'watcher;
                     }
                     offset = next_offset;
                 }
@@ -1233,6 +1236,35 @@ fn handle_portal_request(
     }
 }
 
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc > 0 {
+        if (pfd.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return true;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut byte = 0u8;
+            let n = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    (&mut byte as *mut u8).cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn handle_subscribe_settings(stream: &mut UnixStream, stop: &Arc<AtomicBool>) {
     let Ok(mut client) = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT) else {
         return;
@@ -1248,13 +1280,20 @@ fn handle_subscribe_settings(stream: &mut UnixStream, stop: &Arc<AtomicBool>) {
     }
 
     while !stop.load(Ordering::Acquire) {
-        match client.wait_for_signal(
+        if peer_disconnected(stream) {
+            break;
+        }
+        let sig = client.wait_for_signal(
             |m| {
                 m.msg.interface.as_deref() == Some("org.freedesktop.portal.Settings")
                     && m.msg.member.as_deref() == Some("SettingChanged")
             },
             Some(SETTINGS_POLL_INTERVAL),
-        ) {
+        );
+        if peer_disconnected(stream) {
+            break;
+        }
+        match sig {
             Ok(None) => continue,
             Ok(Some(received)) => {
                 let mut body = received.msg.body.into_iter();
@@ -2244,5 +2283,13 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         };
         assert!(drained, "timed out waiting for active_watchers to drain to 0");
+    }
+
+    #[test]
+    fn peer_disconnected_detects_closed_unix_stream() {
+        let (host, guest) = UnixStream::pair().expect("unix stream pair");
+        assert!(!peer_disconnected(&host));
+        drop(guest);
+        assert!(peer_disconnected(&host));
     }
 }
