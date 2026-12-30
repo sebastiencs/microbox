@@ -33,6 +33,13 @@ pub struct X11Atoms {
     pub wm_transient_for: Atom,
     pub wm_state: Atom,
     pub wm_hints: Atom,
+    pub net_wm_window_type: Atom,
+    pub net_wm_window_type_menu: Atom,
+    pub net_wm_window_type_popup_menu: Atom,
+    pub net_wm_window_type_dropdown_menu: Atom,
+    pub net_wm_window_type_tooltip: Atom,
+    pub net_wm_window_type_combo: Atom,
+    pub net_wm_window_type_dnd: Atom,
     pub net_supported: Atom,
     pub net_supporting_wm_check: Atom,
     pub net_active_window: Atom,
@@ -60,6 +67,27 @@ impl X11Atoms {
         let wm_transient_for = conn.intern_atom(false, b"WM_TRANSIENT_FOR").map_err(map_send)?;
         let wm_state = conn.intern_atom(false, b"WM_STATE").map_err(map_send)?;
         let wm_hints = conn.intern_atom(false, b"WM_HINTS").map_err(map_send)?;
+        let net_wm_window_type = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
+            .map_err(map_send)?;
+        let net_wm_window_type_menu = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_MENU")
+            .map_err(map_send)?;
+        let net_wm_window_type_popup_menu = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")
+            .map_err(map_send)?;
+        let net_wm_window_type_dropdown_menu = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")
+            .map_err(map_send)?;
+        let net_wm_window_type_tooltip = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")
+            .map_err(map_send)?;
+        let net_wm_window_type_combo = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_COMBO")
+            .map_err(map_send)?;
+        let net_wm_window_type_dnd = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DND")
+            .map_err(map_send)?;
         let net_supported = conn.intern_atom(false, b"_NET_SUPPORTED").map_err(map_send)?;
         let net_supporting_wm_check = conn
             .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
@@ -117,6 +145,34 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("WM_HINTS", e))?
                 .atom,
+            net_wm_window_type: net_wm_window_type
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE", e))?
+                .atom,
+            net_wm_window_type_menu: net_wm_window_type_menu
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_MENU", e))?
+                .atom,
+            net_wm_window_type_popup_menu: net_wm_window_type_popup_menu
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_POPUP_MENU", e))?
+                .atom,
+            net_wm_window_type_dropdown_menu: net_wm_window_type_dropdown_menu
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", e))?
+                .atom,
+            net_wm_window_type_tooltip: net_wm_window_type_tooltip
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_TOOLTIP", e))?
+                .atom,
+            net_wm_window_type_combo: net_wm_window_type_combo
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_COMBO", e))?
+                .atom,
+            net_wm_window_type_dnd: net_wm_window_type_dnd
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_DND", e))?
+                .atom,
             net_supported: net_supported
                 .reply()
                 .map_err(|e| map_reply("_NET_SUPPORTED", e))?
@@ -165,8 +221,11 @@ struct X11WindowState {
     supports_delete_window: bool,
     supports_take_focus: bool,
     no_input: bool,
+    window_type_is_popup: bool,
     toplevel_created: bool,
     popup_created: bool,
+    popup_parent: Option<Window>,
+    last_configured_geom: Option<(i16, i16, u16, u16)>,
     x: i16,
     y: i16,
     width: u16,
@@ -569,6 +628,70 @@ impl<C: Connection> X11Wm<C> {
         let _ = self.conn.flush();
     }
 
+    /// Forwards an upstream `xdg_popup.configure` parent-relative geometry back
+    /// to the paired X11 popup window in root coordinates.
+    pub fn on_popup_configure(
+        &mut self,
+        wl_surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
+            return;
+        };
+        let Some((parent_x, parent_y, cur_x, cur_y, cur_w, cur_h)) = self
+            .windows
+            .get(&win)
+            .and_then(|st| st.popup_parent.map(|pw| (pw, st)))
+            .and_then(|(pw, st)| {
+                self.windows
+                    .get(&pw)
+                    .map(|p| (p.x, p.y, st.x, st.y, st.width, st.height))
+            })
+        else {
+            return;
+        };
+
+        let root_x = (i32::from(parent_x) + x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let root_y = (i32::from(parent_y) + y).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let w = if width > 0 {
+            width.min(u16::MAX as i32) as u16
+        } else {
+            cur_w
+        };
+        let h = if height > 0 {
+            height.min(u16::MAX as i32) as u16
+        } else {
+            cur_h
+        };
+
+        if (root_x, root_y, w, h) == (cur_x, cur_y, cur_w, cur_h) {
+            return;
+        }
+
+        if let Some(state) = self.windows.get_mut(&win) {
+            state.last_configured_geom = Some((root_x, root_y, w, h));
+            state.x = root_x;
+            state.y = root_y;
+            state.width = w;
+            state.height = h;
+        }
+
+        let mut aux = ConfigureWindowAux::new()
+            .x(i32::from(root_x))
+            .y(i32::from(root_y));
+        if w > 0 {
+            aux = aux.width(u32::from(w));
+        }
+        if h > 0 {
+            aux = aux.height(u32::from(h));
+        }
+        let _ = self.conn.configure_window(win, &aux);
+        let _ = self.conn.flush();
+    }
+
     /// Forwards an upstream `xdg_popup.popup_done` dismissal by unmapping the
     /// paired X11 override-redirect window.
     pub fn on_popup_done(&mut self, wl_surface_id: u32) {
@@ -619,12 +742,40 @@ impl<C: Connection> X11Wm<C> {
                     if e.window == self.wm_check_window {
                         continue;
                     }
-                    let state = self.windows.entry(e.window).or_default();
-                    state.override_redirect = e.override_redirect;
-                    state.x = e.x;
-                    state.y = e.y;
-                    state.width = e.width;
-                    state.height = e.height;
+                    let mut reposition_info = None;
+                    {
+                        let state = self.windows.entry(e.window).or_default();
+                        let geom_changed = (e.x, e.y, e.width, e.height)
+                            != (state.x, state.y, state.width, state.height);
+                        state.override_redirect = e.override_redirect;
+                        state.x = e.x;
+                        state.y = e.y;
+                        state.width = e.width;
+                        state.height = e.height;
+                        if state.popup_created {
+                            if state.last_configured_geom == Some((e.x, e.y, e.width, e.height)) {
+                                state.last_configured_geom = None;
+                            } else if geom_changed
+                                && let (Some(wl_surface_id), Some(parent_win)) =
+                                    (state.wl_surface_id, state.popup_parent)
+                            {
+                                reposition_info = Some((wl_surface_id, parent_win));
+                            }
+                        }
+                    }
+                    if let Some((wl_surface_id, parent_win)) = reposition_info
+                        && let Some(parent) = self.windows.get(&parent_win)
+                    {
+                        let rel_x = i32::from(e.x) - i32::from(parent.x);
+                        let rel_y = i32::from(e.y) - i32::from(parent.y);
+                        out.extend_from_slice(&wl_proxy.reposition_popup(
+                            wl_surface_id,
+                            rel_x,
+                            rel_y,
+                            i32::from(e.width),
+                            i32::from(e.height),
+                        ));
+                    }
                 }
                 Event::MapRequest(e) => {
                     if e.window == self.wm_check_window {
@@ -636,6 +787,7 @@ impl<C: Connection> X11Wm<C> {
                     let (supports_delete_window, supports_take_focus) =
                         self.read_wm_protocols(e.window)?;
                     let no_input = self.read_wm_hints_no_input(e.window)?;
+                    let window_type_is_popup = self.read_window_type_is_popup(e.window)?;
 
                     let state = self.windows.entry(e.window).or_default();
                     state.mapped = true;
@@ -646,6 +798,7 @@ impl<C: Connection> X11Wm<C> {
                     state.supports_delete_window = supports_delete_window;
                     state.supports_take_focus = supports_take_focus;
                     state.no_input = no_input;
+                    state.window_type_is_popup = window_type_is_popup;
 
                     self.conn
                         .change_window_attributes(
@@ -668,11 +821,13 @@ impl<C: Connection> X11Wm<C> {
                     }
                     if e.override_redirect {
                         let transient_for = self.read_transient_for(e.window)?;
+                        let window_type_is_popup = self.read_window_type_is_popup(e.window)?;
                         let geom = self.get_geometry_best_effort(e.window)?;
                         let state = self.windows.entry(e.window).or_default();
                         state.override_redirect = true;
                         state.mapped = true;
                         state.transient_for = transient_for;
+                        state.window_type_is_popup = window_type_is_popup;
                         if let Some(geom) = geom {
                             state.x = geom.x;
                             state.y = geom.y;
@@ -799,6 +954,11 @@ impl<C: Connection> X11Wm<C> {
                         let no_input = self.read_wm_hints_no_input(e.window)?;
                         if let Some(state) = self.windows.get_mut(&e.window) {
                             state.no_input = no_input;
+                        }
+                    } else if e.atom == self.atoms.net_wm_window_type {
+                        let is_popup = self.read_window_type_is_popup(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.window_type_is_popup = is_popup;
                         }
                     }
                 }
@@ -1083,6 +1243,8 @@ impl<C: Connection> X11Wm<C> {
         if let Some(state) = self.windows.get_mut(&win) {
             state.mapped = false;
             state.toplevel_created = false;
+            state.popup_parent = None;
+            state.last_configured_geom = None;
             let was_popup = std::mem::take(&mut state.popup_created);
             if let Some(serial) = state.pending_serial.take() {
                 self.pending_x11_serials.remove(&serial);
@@ -1114,6 +1276,8 @@ impl<C: Connection> X11Wm<C> {
             old_state.wl_surface_id = None;
             old_state.toplevel_created = false;
             old_state.popup_created = false;
+            old_state.popup_parent = None;
+            old_state.last_configured_geom = None;
         }
 
         let state = self.windows.entry(win).or_default();
@@ -1127,6 +1291,8 @@ impl<C: Connection> X11Wm<C> {
             if state.popup_created {
                 out.extend_from_slice(&wl_proxy.destroy_popup(prev_surface));
                 state.popup_created = false;
+                state.popup_parent = None;
+                state.last_configured_geom = None;
             } else if state.toplevel_created {
                 out.extend_from_slice(&wl_proxy.destroy_toplevel(prev_surface));
                 state.toplevel_created = false;
@@ -1148,57 +1314,71 @@ impl<C: Connection> X11Wm<C> {
             return Vec::new();
         };
 
-        if state.override_redirect {
-            let resolve_toplevel = |pw: Window| -> Option<(u32, i16, i16)> {
+        let wants_popup = state.override_redirect || state.window_type_is_popup;
+        if wants_popup {
+            let resolve_any_parent = |pw: Window| -> Option<(Window, u32, i16, i16)> {
+                if pw == win {
+                    return None;
+                }
                 let p = self.windows.get(&pw)?;
-                if p.toplevel_created {
-                    p.wl_surface_id.map(|sid| (sid, p.x, p.y))
+                if p.toplevel_created || p.popup_created {
+                    p.wl_surface_id.map(|sid| (pw, sid, p.x, p.y))
                 } else {
                     None
                 }
             };
-            let Some((parent_surface_id, parent_x, parent_y)) = state
-                .transient_for
-                .and_then(resolve_toplevel)
-                .or_else(|| self.active_window.and_then(resolve_toplevel))
-            else {
-                return Vec::new();
+            let resolve_toplevel_parent = |pw: Window| -> Option<(Window, u32, i16, i16)> {
+                if pw == win {
+                    return None;
+                }
+                let p = self.windows.get(&pw)?;
+                if p.toplevel_created {
+                    p.wl_surface_id.map(|sid| (pw, sid, p.x, p.y))
+                } else {
+                    None
+                }
             };
-
-            let rel_x = i32::from(state.x) - i32::from(parent_x);
-            let rel_y = i32::from(state.y) - i32::from(parent_y);
-            let width = i32::from(state.width);
-            let height = i32::from(state.height);
-            let bytes = wl_proxy.create_popup(
-                wl_surface_id,
-                parent_surface_id,
-                rel_x,
-                rel_y,
-                width,
-                height,
-            );
-            if !bytes.is_empty()
-                && let Some(state) = self.windows.get_mut(&win)
-            {
-                state.popup_created = true;
-            }
-            bytes
-        } else {
-            let parent_surface_id = state
+            if let Some((parent_win, parent_surface_id, parent_x, parent_y)) = state
                 .transient_for
-                .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
-            let title = state.title.clone();
-            let app_id = state.app_id.clone();
-
-            let bytes =
-                wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
-            if !bytes.is_empty()
-                && let Some(state) = self.windows.get_mut(&win)
+                .and_then(resolve_any_parent)
+                .or_else(|| self.hovered_window.and_then(resolve_any_parent))
+                .or_else(|| self.active_window.and_then(resolve_toplevel_parent))
             {
-                state.toplevel_created = true;
+                let rel_x = i32::from(state.x) - i32::from(parent_x);
+                let rel_y = i32::from(state.y) - i32::from(parent_y);
+                let width = i32::from(state.width);
+                let height = i32::from(state.height);
+                let bytes = wl_proxy.create_popup(
+                    wl_surface_id,
+                    parent_surface_id,
+                    rel_x,
+                    rel_y,
+                    width,
+                    height,
+                );
+                if !bytes.is_empty()
+                    && let Some(state) = self.windows.get_mut(&win)
+                {
+                    state.popup_created = true;
+                    state.popup_parent = Some(parent_win);
+                }
+                return bytes;
             }
-            bytes
         }
+
+        let parent_surface_id = state
+            .transient_for
+            .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
+        let title = state.title.clone();
+        let app_id = state.app_id.clone();
+
+        let bytes = wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
+        if !bytes.is_empty()
+            && let Some(state) = self.windows.get_mut(&win)
+        {
+            state.toplevel_created = true;
+        }
+        bytes
     }
 
     fn send_selection_notify(
@@ -1441,6 +1621,29 @@ impl<C: Connection> X11Wm<C> {
         };
         Ok((flags & 1 != 0) && input == 0)
     }
+
+    fn read_window_type_is_popup(&self, window: Window) -> Result<bool, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.net_wm_window_type,
+            AtomEnum::ATOM.into(),
+            64,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(mut iter) = reply.value32() else {
+            return Ok(false);
+        };
+        Ok(iter.any(|atom| {
+            atom == self.atoms.net_wm_window_type_menu
+                || atom == self.atoms.net_wm_window_type_popup_menu
+                || atom == self.atoms.net_wm_window_type_dropdown_menu
+                || atom == self.atoms.net_wm_window_type_tooltip
+                || atom == self.atoms.net_wm_window_type_combo
+                || atom == self.atoms.net_wm_window_type_dnd
+        }))
+    }
 }
 
 fn decode_text_property(bytes: &[u8]) -> String {
@@ -1496,9 +1699,10 @@ mod tests {
         WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE, WL_DATA_DEVICE_REQ_SET_SELECTION,
         WL_DATA_SOURCE_REQ_OFFER, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY,
         WL_KEYBOARD_EVT_ENTER, WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND,
-        WL_SEAT_REQ_GET_KEYBOARD, WL_SURFACE_REQ_COMMIT, XDG_POPUP_REQ_DESTROY,
-        XDG_POSITIONER_REQ_DESTROY, XDG_POSITIONER_REQ_SET_ANCHOR_RECT,
-        XDG_POSITIONER_REQ_SET_SIZE, XDG_SURFACE_REQ_DESTROY, XDG_SURFACE_REQ_GET_POPUP,
+        WL_SEAT_REQ_GET_KEYBOARD, WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT,
+        XDG_POPUP_REQ_DESTROY, XDG_POPUP_REQ_REPOSITION, XDG_POSITIONER_REQ_DESTROY,
+        XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE,
+        XDG_SURFACE_REQ_DESTROY, XDG_SURFACE_REQ_GET_POPUP, XDG_SURFACE_REQ_GET_TOPLEVEL,
         XDG_TOPLEVEL_REQ_DESTROY, XDG_TOPLEVEL_REQ_SET_APP_ID, XDG_TOPLEVEL_REQ_SET_PARENT,
         XDG_TOPLEVEL_REQ_SET_TITLE, XDG_WM_BASE_REQ_CREATE_POSITIONER,
         XDG_WM_BASE_REQ_GET_XDG_SURFACE,
@@ -2039,10 +2243,10 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 22 InternAtom (20 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // 29 InternAtom (27 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
         // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
         // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 22);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 29);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -2194,9 +2398,12 @@ mod tests {
 
         let wl_bytes = wm.drain_events(&mut wl_proxy).unwrap();
         let msgs = parse_all_wl(&wl_bytes);
-        assert_eq!(msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
-        assert_eq!(read_u32(&msgs[0].payload, 4).unwrap(), 20);
-        let toplevel_id = read_u32(&msgs[1].payload, 0).unwrap();
+        assert_eq!(msgs[0].opcode, WL_SURFACE_REQ_ATTACH);
+        assert_eq!(read_u32(&msgs[0].payload, 0).unwrap(), 0);
+        assert_eq!(msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+        assert_eq!(msgs[2].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&msgs[2].payload, 4).unwrap(), 20);
+        let toplevel_id = read_u32(&msgs[3].payload, 0).unwrap();
         let title_msg = msgs
             .iter()
             .find(|m| m.obj_id == toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_TITLE)
@@ -2245,9 +2452,9 @@ mod tests {
         // Now Wayland set_serial arrives -> immediately creates child toplevel with set_parent
         let child_bytes = wm.on_wl_surface_serial(21, serial2, &mut wl_proxy);
         let child_msgs = parse_all_wl(&child_bytes);
-        assert_eq!(child_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
-        assert_eq!(read_u32(&child_msgs[0].payload, 4).unwrap(), 21);
-        let child_toplevel_id = read_u32(&child_msgs[1].payload, 0).unwrap();
+        assert_eq!(child_msgs[2].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&child_msgs[2].payload, 4).unwrap(), 21);
+        let child_toplevel_id = read_u32(&child_msgs[3].payload, 0).unwrap();
         assert!(
             child_msgs
                 .iter()
@@ -2280,8 +2487,8 @@ mod tests {
         );
         let legacy_bytes = wm.drain_events(&mut wl_proxy).unwrap();
         let legacy_msgs = parse_all_wl(&legacy_bytes);
-        assert_eq!(legacy_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
-        assert_eq!(read_u32(&legacy_msgs[0].payload, 4).unwrap(), 22);
+        assert_eq!(legacy_msgs[2].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&legacy_msgs[2].payload, 4).unwrap(), 22);
     }
 
     #[test]
@@ -2529,8 +2736,11 @@ mod tests {
             .into(),
         );
         let remap_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
-        assert_eq!(remap_msgs[0].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
-        assert_eq!(read_u32(&remap_msgs[0].payload, 4).unwrap(), 51);
+        assert_eq!(remap_msgs[0].opcode, WL_SURFACE_REQ_ATTACH);
+        assert_eq!(read_u32(&remap_msgs[0].payload, 0).unwrap(), 0);
+        assert_eq!(remap_msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+        assert_eq!(remap_msgs[2].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&remap_msgs[2].payload, 4).unwrap(), 51);
 
         // DestroyNotify destroys xdg_toplevel and removes all state for 0x500
         wm.conn().push_event(
@@ -2562,6 +2772,7 @@ mod tests {
         wm.conn().set_prop_error(0x600, atoms.wm_transient_for, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_protocols, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_hints, 3);
+        wm.conn().set_prop_error(0x600, atoms.net_wm_window_type, 3);
 
         let mut err_ev = [0u8; 32];
         err_ev[0] = 0; // X11 Error
@@ -2741,7 +2952,7 @@ mod tests {
             .into(),
         );
         let parent_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
-        let parent_xdg_surface_id = read_u32(&parent_msgs[0].payload, 0).unwrap();
+        let parent_xdg_surface_id = read_u32(&parent_msgs[2].payload, 0).unwrap();
         wm.on_toplevel_configure(70, 800, 600, true);
         wm.conn().take_requests();
 
@@ -2769,23 +2980,25 @@ mod tests {
         );
 
         let popup_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
-        assert_eq!(popup_msgs.len(), 10);
-        assert_eq!(popup_msgs[0].opcode, XDG_WM_BASE_REQ_CREATE_POSITIONER);
-        assert_eq!(popup_msgs[1].opcode, XDG_POSITIONER_REQ_SET_SIZE);
-        assert_eq!(read_i32(&popup_msgs[1].payload, 0).unwrap(), 220);
-        assert_eq!(read_i32(&popup_msgs[1].payload, 4).unwrap(), 180);
-        assert_eq!(popup_msgs[2].opcode, XDG_POSITIONER_REQ_SET_ANCHOR_RECT);
-        assert_eq!(read_i32(&popup_msgs[2].payload, 0).unwrap(), 50);
-        assert_eq!(read_i32(&popup_msgs[2].payload, 4).unwrap(), 60);
-        assert_eq!(popup_msgs[6].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
-        assert_eq!(read_u32(&popup_msgs[6].payload, 4).unwrap(), 71);
-        assert_eq!(popup_msgs[7].opcode, XDG_SURFACE_REQ_GET_POPUP);
+        assert_eq!(popup_msgs.len(), 12);
+        assert_eq!(popup_msgs[0].opcode, WL_SURFACE_REQ_ATTACH);
+        assert_eq!(popup_msgs[1].opcode, WL_SURFACE_REQ_COMMIT);
+        assert_eq!(popup_msgs[2].opcode, XDG_WM_BASE_REQ_CREATE_POSITIONER);
+        assert_eq!(popup_msgs[3].opcode, XDG_POSITIONER_REQ_SET_SIZE);
+        assert_eq!(read_i32(&popup_msgs[3].payload, 0).unwrap(), 220);
+        assert_eq!(read_i32(&popup_msgs[3].payload, 4).unwrap(), 180);
+        assert_eq!(popup_msgs[4].opcode, XDG_POSITIONER_REQ_SET_ANCHOR_RECT);
+        assert_eq!(read_i32(&popup_msgs[4].payload, 0).unwrap(), 50);
+        assert_eq!(read_i32(&popup_msgs[4].payload, 4).unwrap(), 60);
+        assert_eq!(popup_msgs[8].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(read_u32(&popup_msgs[8].payload, 4).unwrap(), 71);
+        assert_eq!(popup_msgs[9].opcode, XDG_SURFACE_REQ_GET_POPUP);
         assert_eq!(
-            read_u32(&popup_msgs[7].payload, 4).unwrap(),
+            read_u32(&popup_msgs[9].payload, 4).unwrap(),
             parent_xdg_surface_id
         );
-        assert_eq!(popup_msgs[8].opcode, XDG_POSITIONER_REQ_DESTROY);
-        assert_eq!(popup_msgs[9].opcode, WL_SURFACE_REQ_COMMIT);
+        assert_eq!(popup_msgs[10].opcode, XDG_POSITIONER_REQ_DESTROY);
+        assert_eq!(popup_msgs[11].opcode, WL_SURFACE_REQ_COMMIT);
         assert!(wm.windows.get(&0x701).unwrap().popup_created);
         assert!(!wm.windows.get(&0x701).unwrap().toplevel_created);
 
@@ -2854,7 +3067,7 @@ mod tests {
             .into(),
         );
         let p2_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
-        let p2_xdg_surface_id = read_u32(&p2_msgs[0].payload, 0).unwrap();
+        let p2_xdg_surface_id = read_u32(&p2_msgs[2].payload, 0).unwrap();
 
         wm.conn()
             .set_prop_u32(0x703, atoms.wm_transient_for, u32::from(AtomEnum::WINDOW), &[0x702]);
@@ -2896,10 +3109,10 @@ mod tests {
             .into(),
         );
         let popup2_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
-        assert_eq!(read_i32(&popup2_msgs[2].payload, 0).unwrap(), 20);
-        assert_eq!(read_i32(&popup2_msgs[2].payload, 4).unwrap(), 30);
+        assert_eq!(read_i32(&popup2_msgs[4].payload, 0).unwrap(), 20);
+        assert_eq!(read_i32(&popup2_msgs[4].payload, 4).unwrap(), 30);
         assert_eq!(
-            read_u32(&popup2_msgs[7].payload, 4).unwrap(),
+            read_u32(&popup2_msgs[9].payload, 4).unwrap(),
             p2_xdg_surface_id
         );
 
@@ -3596,5 +3809,250 @@ mod tests {
             u32::from_ne_bytes(wm_state_withdrawn.bytes[24..28].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn parentless_or_promotes_to_toplevel_and_popup_configure_syncs_geometry() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let mut wl_proxy = setup_wl_proxy();
+        let atoms = *wm.atoms();
+
+        // 1. Parentless override-redirect window 0x710 (no active/hovered/transient parent)
+        // must fall back to creating an xdg_toplevel instead of being dropped.
+        wm.conn().set_geometry(0x710, 100, 200, 400, 300);
+        wm.on_wl_surface_serial(100, 1000, &mut wl_proxy);
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x710,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([1000, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.conn().push_event(
+            MapNotifyEvent {
+                response_type: 19,
+                sequence: 0,
+                event: 0x100,
+                window: 0x710,
+                override_redirect: true,
+            }
+            .into(),
+        );
+        let splash_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(splash_msgs[2].opcode, XDG_WM_BASE_REQ_GET_XDG_SURFACE);
+        assert_eq!(splash_msgs[3].opcode, XDG_SURFACE_REQ_GET_TOPLEVEL);
+        let st_710 = wm.windows.get(&0x710).unwrap();
+        assert!(st_710.toplevel_created);
+        assert!(!st_710.popup_created);
+        assert_eq!(st_710.popup_parent, None);
+
+        // Activate 0x710 as the active parent toplevel
+        wm.on_toplevel_configure(100, 400, 300, true);
+        wm.conn().take_requests();
+
+        // 2. Non-OR window 0x711 with _NET_WM_WINDOW_TYPE_POPUP_MENU maps as a popup
+        // parented to active window 0x710.
+        wm.conn().set_prop_u32(
+            0x711,
+            atoms.net_wm_window_type,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.net_wm_window_type_popup_menu],
+        );
+        wm.conn().push_event(
+            CreateNotifyEvent {
+                response_type: 16,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x711,
+                x: 150,
+                y: 250,
+                width: 180,
+                height: 220,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x711,
+            }
+            .into(),
+        );
+        wm.on_wl_surface_serial(101, 1001, &mut wl_proxy);
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x711,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([1001, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let menu_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(menu_msgs[9].opcode, XDG_SURFACE_REQ_GET_POPUP);
+        let menu_xdg_surf = read_u32(&menu_msgs[8].payload, 0).unwrap();
+        let st_711 = wm.windows.get(&0x711).unwrap();
+        assert!(st_711.window_type_is_popup);
+        assert!(st_711.popup_created);
+        assert!(!st_711.toplevel_created);
+        assert_eq!(st_711.popup_parent, Some(0x710));
+
+        // 3. Nested OR submenu 0x712 with WM_TRANSIENT_FOR -> popup 0x711 (popup-of-popup)
+        wm.conn().set_prop_u32(
+            0x712,
+            atoms.wm_transient_for,
+            u32::from(AtomEnum::WINDOW),
+            &[0x711],
+        );
+        wm.conn().set_geometry(0x712, 320, 290, 120, 90);
+        wm.on_wl_surface_serial(102, 1002, &mut wl_proxy);
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x712,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([1002, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        wm.conn().push_event(
+            MapNotifyEvent {
+                response_type: 19,
+                sequence: 0,
+                event: 0x100,
+                window: 0x712,
+                override_redirect: true,
+            }
+            .into(),
+        );
+        let submenu_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(submenu_msgs[9].opcode, XDG_SURFACE_REQ_GET_POPUP);
+        assert_eq!(read_u32(&submenu_msgs[9].payload, 4).unwrap(), menu_xdg_surf);
+        assert_eq!(read_i32(&submenu_msgs[4].payload, 0).unwrap(), 170);
+        assert_eq!(read_i32(&submenu_msgs[4].payload, 4).unwrap(), 40);
+        assert_eq!(wm.windows.get(&0x712).unwrap().popup_parent, Some(0x711));
+
+        // 4. on_popup_configure translates compositor parent-relative coords back to X11 root coords
+        wm.conn().take_requests();
+        let flushes_before = wm.conn().flushes();
+        wm.on_popup_configure(101, 20, 30, 190, 240);
+        assert_eq!(wm.conn().flushes(), flushes_before + 1);
+        let cfg_reqs = wm.conn().take_requests();
+        let cfg = cfg_reqs.iter().find(|r| r.opcode == 12).unwrap();
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[4..8].try_into().unwrap()), 0x711);
+        assert_eq!(
+            u16::from_ne_bytes(cfg.bytes[8..10].try_into().unwrap()),
+            u16::from(
+                ConfigWindow::X | ConfigWindow::Y | ConfigWindow::WIDTH | ConfigWindow::HEIGHT
+            )
+        );
+        assert_eq!(i32::from_ne_bytes(cfg.bytes[12..16].try_into().unwrap()), 120);
+        assert_eq!(i32::from_ne_bytes(cfg.bytes[16..20].try_into().unwrap()), 230);
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[20..24].try_into().unwrap()), 190);
+        assert_eq!(u32::from_ne_bytes(cfg.bytes[24..28].try_into().unwrap()), 240);
+        assert_eq!(
+            wm.windows.get(&0x711).unwrap().last_configured_geom,
+            Some((120, 230, 190, 240))
+        );
+
+        // No-op on_popup_configure with unchanged geometry does nothing
+        wm.on_popup_configure(101, 20, 30, 190, 240);
+        assert_eq!(wm.conn().flushes(), flushes_before + 1);
+        assert!(wm.conn().take_requests().is_empty());
+
+        // Echo ConfigureNotify matching last_configured_geom clears it and skips reposition_popup
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 0,
+                event: 0x100,
+                window: 0x711,
+                above_sibling: 0,
+                x: 120,
+                y: 230,
+                width: 190,
+                height: 240,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+        assert_eq!(wm.windows.get(&0x711).unwrap().last_configured_geom, None);
+
+        // Stacking-only ConfigureNotify (same geometry) does NOT emit reposition_popup
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 0,
+                event: 0x100,
+                window: 0x711,
+                above_sibling: 0x710,
+                x: 120,
+                y: 230,
+                width: 190,
+                height: 240,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+
+        // Geometry-changing ConfigureNotify DOES emit reposition_popup with parent-relative coords
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 0,
+                event: 0x100,
+                window: 0x711,
+                above_sibling: 0,
+                x: 165,
+                y: 275,
+                width: 210,
+                height: 250,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        let repo_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(repo_msgs.len(), 8);
+        assert_eq!(repo_msgs[1].opcode, XDG_POSITIONER_REQ_SET_SIZE);
+        assert_eq!(read_i32(&repo_msgs[1].payload, 0).unwrap(), 210);
+        assert_eq!(read_i32(&repo_msgs[1].payload, 4).unwrap(), 250);
+        assert_eq!(repo_msgs[2].opcode, XDG_POSITIONER_REQ_SET_ANCHOR_RECT);
+        assert_eq!(read_i32(&repo_msgs[2].payload, 0).unwrap(), 65);
+        assert_eq!(read_i32(&repo_msgs[2].payload, 4).unwrap(), 75);
+        assert_eq!(repo_msgs[6].opcode, XDG_POPUP_REQ_REPOSITION);
+        assert_eq!(repo_msgs[7].opcode, XDG_POSITIONER_REQ_DESTROY);
+
+        // PropertyNotify(_NET_WM_WINDOW_TYPE) clears window_type_is_popup when changed to normal
+        wm.conn().set_prop_u32(
+            0x711,
+            atoms.net_wm_window_type,
+            u32::from(AtomEnum::ATOM),
+            &[99999],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x711,
+                atom: atoms.net_wm_window_type,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(!wm.windows.get(&0x711).unwrap().window_type_is_popup);
     }
 }
