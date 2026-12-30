@@ -1,0 +1,860 @@
+use std::collections::VecDeque;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use microbox_xwm::wl_proxy::{WlProxyEvent, WlProxyState};
+use microbox_xwm::x11_wm::X11Wm;
+use tema_runner::io_uring::model::{IoUringAction, IoUringState};
+use tema_runner::io_uring::ring::{
+    PollCompleted, ReadWriteCompleted, RecvmsgCompleted, SendmsgCompleted,
+};
+use tema_runner::{
+    DefaultShutdown, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, Runner,
+    RunnerState, ShutdownReason,
+};
+use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
+const INTERNAL_WL_SOCK_NAME: &str = "microbox-xwm-wl.sock";
+const DEFAULT_RUNTIME_DIR: &str = "/run/user/1000";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    upstream: PathBuf,
+    display: u32,
+    listen_fds: Vec<RawFd>,
+}
+
+fn parse_fd(val: &str, flag: &str) -> Result<RawFd, String> {
+    let fd: RawFd = val
+        .parse()
+        .map_err(|_| format!("invalid {flag} '{val}': expected integer >= 3"))?;
+    if fd < 3 {
+        return Err(format!("invalid {flag} '{fd}': must be >= 3"));
+    }
+    Ok(fd)
+}
+
+fn parse_display(val: &str) -> Result<u32, String> {
+    let trimmed = val.strip_prefix(':').unwrap_or(val);
+    if trimmed.is_empty() {
+        return Err("invalid --display '': expected integer display number".to_string());
+    }
+    trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --display '{val}': expected unsigned integer"))
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut args = args.into_iter().map(Into::into);
+    let _program = args.next();
+
+    let mut upstream: Option<PathBuf> = None;
+    let mut display: u32 = 0;
+    let mut listen_fds: Vec<RawFd> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "--upstream" {
+            let val = args
+                .next()
+                .ok_or_else(|| "--upstream requires a path argument".to_string())?;
+            if val.is_empty() {
+                return Err("--upstream requires a non-empty path".to_string());
+            }
+            upstream = Some(PathBuf::from(val));
+        } else if let Some(rest) = s.strip_prefix("--upstream=") {
+            if rest.is_empty() {
+                return Err("--upstream= requires a non-empty path".to_string());
+            }
+            upstream = Some(PathBuf::from(rest));
+        } else if s == "--display" {
+            let val = args
+                .next()
+                .ok_or_else(|| "--display requires a display number".to_string())?;
+            display = parse_display(&val.to_string_lossy())?;
+        } else if let Some(rest) = s.strip_prefix("--display=") {
+            display = parse_display(rest)?;
+        } else if s == "-listenfd" || s == "--listenfd" {
+            let flag = s.as_ref();
+            let val = args
+                .next()
+                .ok_or_else(|| format!("{flag} requires a file descriptor argument"))?;
+            let fd = parse_fd(&val.to_string_lossy(), flag)?;
+            if !listen_fds.contains(&fd) {
+                listen_fds.push(fd);
+            }
+        } else if let Some(rest) = s.strip_prefix("--listenfd=") {
+            let fd = parse_fd(rest, "--listenfd=")?;
+            if !listen_fds.contains(&fd) {
+                listen_fds.push(fd);
+            }
+        } else if let Some(rest) = s.strip_prefix("-listenfd=") {
+            let fd = parse_fd(rest, "-listenfd=")?;
+            if !listen_fds.contains(&fd) {
+                listen_fds.push(fd);
+            }
+        } else {
+            return Err(format!("unexpected argument: {s}"));
+        }
+    }
+
+    let upstream = upstream.ok_or_else(|| "missing required --upstream <path>".to_string())?;
+    Ok(Args {
+        upstream,
+        display,
+        listen_fds,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Direction {
+    Upstream,
+    Downstream,
+}
+
+/// Serializes `IoUringAction::Sendmsg` per direction and queues `SCM_RIGHTS`
+/// file descriptors across empty forwarded chunks so 0-byte `Sendmsg` is never issued.
+struct DirectionTx {
+    fd: RawFd,
+    out_queue: VecDeque<(Vec<u8>, Vec<Rc<OwnedFd>>)>,
+    pending_fds: Vec<Rc<OwnedFd>>,
+    send_in_flight: bool,
+}
+
+impl DirectionTx {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd,
+            out_queue: VecDeque::new(),
+            pending_fds: Vec::new(),
+            send_in_flight: false,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        dir: Direction,
+        bytes: Vec<u8>,
+        fds: Vec<Rc<OwnedFd>>,
+        dispatcher: &mut Dispatcher<XwmState>,
+    ) {
+        if !fds.is_empty() {
+            self.pending_fds.extend(fds);
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        let attached_fds = std::mem::take(&mut self.pending_fds);
+        self.out_queue.push_back((bytes, attached_fds));
+        self.maybe_flush(dir, dispatcher);
+    }
+
+    fn maybe_flush(&mut self, dir: Direction, dispatcher: &mut Dispatcher<XwmState>) {
+        if self.send_in_flight {
+            return;
+        }
+        let Some((bytes, fds)) = self.out_queue.pop_front() else {
+            return;
+        };
+        self.send_in_flight = true;
+        dispatcher.dispatch(IoUringAction::Sendmsg {
+            id: None,
+            fd: self.fd,
+            buffer: bytes.into_boxed_slice(),
+            fds,
+            dispatch_to: Redispatcher::to::<XwmModel>(move |res| XwmAction::SendmsgDone {
+                dir,
+                res,
+            }),
+        });
+    }
+
+    fn on_sendmsg_done(&mut self, dir: Direction, dispatcher: &mut Dispatcher<XwmState>) {
+        self.send_in_flight = false;
+        self.maybe_flush(dir, dispatcher);
+    }
+}
+
+struct XwmState {
+    _upstream_stream: UnixStream,
+    _downstream_stream: UnixStream,
+    display_r: OwnedFd,
+    wm_stream: Option<UnixStream>,
+    wl_proxy: WlProxyState,
+    x11_wm: Option<X11Wm<RustConnection<DefaultStream>>>,
+    upstream_tx: DirectionTx,
+    downstream_tx: DirectionTx,
+    pending_surface_serials: Vec<(u32, u64)>,
+}
+
+impl RunnerState for XwmState {
+    type Shutdown = DefaultShutdown;
+}
+
+enum XwmAction {
+    Start,
+    UpstreamRecv(io::Result<RecvmsgCompleted>),
+    DownstreamRecv(io::Result<RecvmsgCompleted>),
+    SendmsgDone {
+        dir: Direction,
+        res: io::Result<SendmsgCompleted>,
+    },
+    DisplayReady(io::Result<ReadWriteCompleted>),
+    X11Poll(io::Result<PollCompleted>),
+}
+
+impl ModelAction for XwmAction {}
+
+struct XwmModel;
+
+impl XwmModel {
+    fn arm_recvmsg(
+        fd: RawFd,
+        map: fn(io::Result<RecvmsgCompleted>) -> XwmAction,
+        dispatcher: &mut Dispatcher<XwmState>,
+    ) {
+        dispatcher.dispatch(IoUringAction::Recvmsg {
+            id: None,
+            fd,
+            dispatch_to: Redispatcher::to::<XwmModel>(map),
+        });
+    }
+
+    fn handle_wl_events(
+        state: &mut XwmState,
+        events: Vec<WlProxyEvent>,
+        dispatcher: &mut Dispatcher<XwmState>,
+    ) {
+        for event in events {
+            match event {
+                WlProxyEvent::SurfaceSerial {
+                    wl_surface_id,
+                    serial,
+                } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        let bytes = x11_wm.on_wl_surface_serial(
+                            wl_surface_id,
+                            serial,
+                            &mut state.wl_proxy,
+                        );
+                        if !bytes.is_empty() {
+                            state.upstream_tx.enqueue(
+                                Direction::Upstream,
+                                bytes,
+                                Vec::new(),
+                                dispatcher,
+                            );
+                        }
+                    } else {
+                        state.pending_surface_serials.push((wl_surface_id, serial));
+                    }
+                }
+                WlProxyEvent::ToplevelConfigure {
+                    wl_surface_id,
+                    width,
+                    height,
+                } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_toplevel_configure(wl_surface_id, width, height);
+                    }
+                }
+                WlProxyEvent::ToplevelClose { wl_surface_id } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.on_toplevel_close(wl_surface_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn init_x11_wm(state: &mut XwmState, dispatcher: &mut Dispatcher<XwmState>) -> Result<(), String> {
+        let wm_stream = state
+            .wm_stream
+            .take()
+            .ok_or_else(|| "X11 WM stream already consumed".to_string())?;
+        let (stream, _) = DefaultStream::from_unix_stream(wm_stream)
+            .map_err(|e| format!("DefaultStream::from_unix_stream failed: {e}"))?;
+        let conn = RustConnection::connect_to_stream(stream, 0)
+            .map_err(|e| format!("RustConnection::connect_to_stream failed: {e}"))?;
+        let mut x11_wm = X11Wm::init(conn, 0)?;
+
+        let pending = std::mem::take(&mut state.pending_surface_serials);
+        for (wl_surface_id, serial) in pending {
+            let bytes = x11_wm.on_wl_surface_serial(wl_surface_id, serial, &mut state.wl_proxy);
+            if !bytes.is_empty() {
+                state.upstream_tx.enqueue(
+                    Direction::Upstream,
+                    bytes,
+                    Vec::new(),
+                    dispatcher,
+                );
+            }
+        }
+
+        let initial_up = x11_wm.drain_events(&mut state.wl_proxy)?;
+        if !initial_up.is_empty() {
+            state.upstream_tx.enqueue(
+                Direction::Upstream,
+                initial_up,
+                Vec::new(),
+                dispatcher,
+            );
+        }
+
+        let x11_fd = x11_wm.conn().stream().as_raw_fd();
+        state.x11_wm = Some(x11_wm);
+
+        // IoUringAction::Poll uses IORING_POLL_ADD_MULTI (multishot) and stays armed
+        // across completions, so submit it exactly once.
+        dispatcher.dispatch(IoUringAction::Poll {
+            id: None,
+            fd: x11_fd,
+            dispatch_to: Redispatcher::to::<XwmModel>(XwmAction::X11Poll),
+        });
+
+        Ok(())
+    }
+}
+
+impl Model for XwmModel {
+    type State = XwmState;
+    type Action = XwmAction;
+    const START: Option<Self::Action> = Some(XwmAction::Start);
+
+    fn process(
+        &mut self,
+        state: &mut XwmState,
+        action: XwmAction,
+        dispatcher: &mut Dispatcher<XwmState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            XwmAction::Start => {
+                Self::arm_recvmsg(state.upstream_tx.fd, XwmAction::UpstreamRecv, dispatcher);
+                Self::arm_recvmsg(state.downstream_tx.fd, XwmAction::DownstreamRecv, dispatcher);
+                dispatcher.dispatch(IoUringAction::ReadSome {
+                    id: None,
+                    fd: state.display_r.as_raw_fd(),
+                    offset: 0,
+                    length: 64,
+                    dispatch_to: Redispatcher::to::<XwmModel>(XwmAction::DisplayReady),
+                });
+            }
+            XwmAction::DownstreamRecv(res) => match res {
+                Ok(RecvmsgCompleted { buffer, fds, .. }) => {
+                    if buffer.is_empty() {
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                        return Ok(());
+                    }
+                    Self::arm_recvmsg(
+                        state.downstream_tx.fd,
+                        XwmAction::DownstreamRecv,
+                        dispatcher,
+                    );
+                    let wrapped_fds: Vec<Rc<OwnedFd>> = fds.into_iter().map(Rc::new).collect();
+                    match state.wl_proxy.process_downstream(&buffer) {
+                        Ok((to_up, syn_down, events)) => {
+                            state.upstream_tx.enqueue(
+                                Direction::Upstream,
+                                to_up,
+                                wrapped_fds,
+                                dispatcher,
+                            );
+                            if !syn_down.is_empty() {
+                                state.downstream_tx.enqueue(
+                                    Direction::Downstream,
+                                    syn_down,
+                                    Vec::new(),
+                                    dispatcher,
+                                );
+                            }
+                            Self::handle_wl_events(state, events, dispatcher);
+                        }
+                        Err(err) => {
+                            eprintln!("microbox-xwm: downstream Wayland wire error: {err}");
+                            dispatcher.request_shutdown(ShutdownReason::Quit);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("microbox-xwm: downstream recvmsg error: {err}");
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                }
+            },
+            XwmAction::UpstreamRecv(res) => match res {
+                Ok(RecvmsgCompleted { buffer, fds, .. }) => {
+                    if buffer.is_empty() {
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                        return Ok(());
+                    }
+                    Self::arm_recvmsg(state.upstream_tx.fd, XwmAction::UpstreamRecv, dispatcher);
+                    let wrapped_fds: Vec<Rc<OwnedFd>> = fds.into_iter().map(Rc::new).collect();
+                    match state.wl_proxy.process_upstream(&buffer) {
+                        Ok((to_down, syn_up, events)) => {
+                            state.downstream_tx.enqueue(
+                                Direction::Downstream,
+                                to_down,
+                                wrapped_fds,
+                                dispatcher,
+                            );
+                            if !syn_up.is_empty() {
+                                state.upstream_tx.enqueue(
+                                    Direction::Upstream,
+                                    syn_up,
+                                    Vec::new(),
+                                    dispatcher,
+                                );
+                            }
+                            Self::handle_wl_events(state, events, dispatcher);
+                        }
+                        Err(err) => {
+                            eprintln!("microbox-xwm: upstream Wayland wire error: {err}");
+                            dispatcher.request_shutdown(ShutdownReason::Quit);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("microbox-xwm: upstream recvmsg error: {err}");
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                }
+            },
+            XwmAction::SendmsgDone { dir, res } => {
+                if let Err(err) = res {
+                    eprintln!("microbox-xwm: sendmsg ({dir:?}) error: {err}");
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                    return Ok(());
+                }
+                match dir {
+                    Direction::Upstream => state.upstream_tx.on_sendmsg_done(dir, dispatcher),
+                    Direction::Downstream => state.downstream_tx.on_sendmsg_done(dir, dispatcher),
+                }
+            }
+            XwmAction::DisplayReady(res) => match res {
+                Ok(ReadWriteCompleted { buffer, .. }) => {
+                    if buffer.is_empty() {
+                        eprintln!("microbox-xwm: Xwayland closed displayfd without readiness");
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                        return Ok(());
+                    }
+                    if let Err(err) = Self::init_x11_wm(state, dispatcher) {
+                        eprintln!("microbox-xwm: failed to initialize X11 WM: {err}");
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("microbox-xwm: displayfd read failed: {err}");
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                }
+            },
+            XwmAction::X11Poll(res) => {
+                if let Err(err) = res {
+                    eprintln!("microbox-xwm: X11 poll error: {err}");
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                    return Ok(());
+                }
+                if let Some(ref mut x11_wm) = state.x11_wm {
+                    match x11_wm.drain_events(&mut state.wl_proxy) {
+                        Ok(up_bytes) => {
+                            if !up_bytes.is_empty() {
+                                state.upstream_tx.enqueue(
+                                    Direction::Upstream,
+                                    up_bytes,
+                                    Vec::new(),
+                                    dispatcher,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("microbox-xwm: X11 event error: {err}");
+                            dispatcher.request_shutdown(ShutdownReason::Quit);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn create_cloexec_socketpair() -> io::Result<(UnixStream, OwnedFd)> {
+    let mut sv = [0 as RawFd; 2];
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            sv.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let parent = unsafe { UnixStream::from_raw_fd(sv[0]) };
+    let child = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+    Ok((parent, child))
+}
+
+fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_end, write_end))
+}
+
+fn spawn_xwayland(
+    display: u32,
+    runtime_dir: &Path,
+    listen_fds: &[RawFd],
+    wm_child_fd: RawFd,
+    display_w_fd: RawFd,
+) -> io::Result<Child> {
+    let mut cmd = Command::new(XWAYLAND_BIN);
+    cmd.arg(format!(":{display}"))
+        .arg("-rootless")
+        .arg("-noreset")
+        .arg("-nolisten")
+        .arg("tcp");
+    for fd in listen_fds {
+        cmd.arg("-listenfd").arg(fd.to_string());
+    }
+    cmd.arg("-wm")
+        .arg(wm_child_fd.to_string())
+        .arg("-displayfd")
+        .arg(display_w_fd.to_string())
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", INTERNAL_WL_SOCK_NAME);
+
+    let mut inherit_fds = Vec::with_capacity(listen_fds.len() + 2);
+    inherit_fds.extend_from_slice(listen_fds);
+    inherit_fds.push(wm_child_fd);
+    inherit_fds.push(display_w_fd);
+
+    // SAFETY: `pre_exec` runs after `fork` and before `execve`, using only async-signal-safe
+    // `fcntl` calls over a preallocated slice of FDs.
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &inherit_fds {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn()
+}
+
+fn accept_xwayland_wayland(listener: &UnixListener, display_r: &OwnedFd) -> io::Result<UnixStream> {
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: display_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    loop {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let (stream, _) = listener.accept()?;
+            return Ok(stream);
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(io::Error::other("internal Wayland listener failed"));
+        }
+        if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(io::Error::other(
+                "Xwayland exited before connecting to internal Wayland socket",
+            ));
+        }
+    }
+}
+
+fn terminate_and_reap_xwayland(mut child: Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run() -> Result<(), String> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let args = parse_args_from(env::args_os())?;
+    let upstream_stream = UnixStream::connect(&args.upstream)
+        .map_err(|e| format!("connect upstream {}: {e}", args.upstream.display()))?;
+
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_DIR));
+    fs::create_dir_all(&runtime_dir)
+        .map_err(|e| format!("create runtime dir {}: {e}", runtime_dir.display()))?;
+
+    let wl_sock_path = runtime_dir.join(INTERNAL_WL_SOCK_NAME);
+    let _ = fs::remove_file(&wl_sock_path);
+    let wl_listener = UnixListener::bind(&wl_sock_path)
+        .map_err(|e| format!("bind {}: {e}", wl_sock_path.display()))?;
+    fs::set_permissions(&wl_sock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", wl_sock_path.display()))?;
+
+    let (wm_stream, wm_child) =
+        create_cloexec_socketpair().map_err(|e| format!("socketpair failed: {e}"))?;
+    let (display_r, display_w) =
+        create_cloexec_pipe().map_err(|e| format!("pipe2 failed: {e}"))?;
+
+    let xwayland_child = match spawn_xwayland(
+        args.display,
+        &runtime_dir,
+        &args.listen_fds,
+        wm_child.as_raw_fd(),
+        display_w.as_raw_fd(),
+    ) {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = fs::remove_file(&wl_sock_path);
+            return Err(format!("spawn {XWAYLAND_BIN}: {e}"));
+        }
+    };
+
+    drop(wm_child);
+    drop(display_w);
+    for fd in args.listen_fds {
+        // SAFETY: Each inherited `-listenfd` is owned by the spawned `Xwayland` child now.
+        unsafe { drop(OwnedFd::from_raw_fd(fd)) };
+    }
+
+    let downstream_stream = match accept_xwayland_wayland(&wl_listener, &display_r) {
+        Ok(stream) => stream,
+        Err(e) => {
+            drop(wl_listener);
+            let _ = fs::remove_file(&wl_sock_path);
+            terminate_and_reap_xwayland(xwayland_child);
+            return Err(format!("accept Xwayland connection: {e}"));
+        }
+    };
+    drop(wl_listener);
+    let _ = fs::remove_file(&wl_sock_path);
+
+    let ring = match IoUringState::<XwmState>::try_new() {
+        Ok(ring) => ring,
+        Err(e) => {
+            terminate_and_reap_xwayland(xwayland_child);
+            return Err(format!("init io_uring: {e}"));
+        }
+    };
+
+    let upstream_fd = upstream_stream.as_raw_fd();
+    let downstream_fd = downstream_stream.as_raw_fd();
+    let state = XwmState {
+        _upstream_stream: upstream_stream,
+        _downstream_stream: downstream_stream,
+        display_r,
+        wm_stream: Some(wm_stream),
+        wl_proxy: WlProxyState::new(),
+        x11_wm: None,
+        upstream_tx: DirectionTx::new(upstream_fd),
+        downstream_tx: DirectionTx::new(downstream_fd),
+        pending_surface_serials: Vec::new(),
+    };
+
+    let mut runner = Runner::with_state(state);
+    runner.add_model(Box::new(ring));
+    runner.add_model(Box::new(XwmModel));
+
+    let mut dispatcher = Dispatcher::default();
+    dispatcher.start::<XwmModel>();
+
+    let outcome = runner.run(dispatcher);
+    terminate_and_reap_xwayland(xwayland_child);
+
+    if outcome.code != 0 {
+        return Err(outcome.reason.to_string());
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        eprintln!("microbox-xwm: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_fd() -> OwnedFd {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe {
+            libc::close(fds[1]);
+            OwnedFd::from_raw_fd(fds[0])
+        }
+    }
+
+    #[test]
+    fn parse_args_accepts_single_and_double_dash_listenfd_and_display() {
+        let args = parse_args_from([
+            "microbox-xwm",
+            "--upstream",
+            "/run/user/1000/wayland-0",
+            "--display",
+            "0",
+            "-listenfd",
+            "4",
+            "--listenfd",
+            "5",
+            "-listenfd=6",
+            "--listenfd=7",
+        ])
+        .unwrap();
+        assert_eq!(
+            args,
+            Args {
+                upstream: PathBuf::from("/run/user/1000/wayland-0"),
+                display: 0,
+                listen_fds: vec![4, 5, 6, 7],
+            }
+        );
+
+        let colon_display = parse_args_from([
+            "microbox-xwm",
+            "--upstream=/tmp/wl.sock",
+            "--display=:2",
+            "-listenfd",
+            "4",
+            "-listenfd",
+            "4",
+        ])
+        .unwrap();
+        assert_eq!(
+            colon_display,
+            Args {
+                upstream: PathBuf::from("/tmp/wl.sock"),
+                display: 2,
+                listen_fds: vec![4],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_missing_upstream_bad_fds_and_unknown_flags() {
+        assert!(parse_args_from(["microbox-xwm", "--display", "0"]).is_err());
+        assert!(
+            parse_args_from(["microbox-xwm", "--upstream", "/tmp/wl", "-listenfd", "2"]).is_err()
+        );
+        assert!(
+            parse_args_from(["microbox-xwm", "--upstream", "/tmp/wl", "--display", "abc"]).is_err()
+        );
+        assert!(parse_args_from(["microbox-xwm", "--upstream", "/tmp/wl", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn direction_tx_serializes_sendmsg_and_holds_fds_across_empty_chunks() {
+        let mut tx = DirectionTx::new(10);
+        let mut dispatcher = Dispatcher::<XwmState>::default();
+
+        let fd1 = Rc::new(dummy_fd());
+        let fd2 = Rc::new(dummy_fd());
+
+        // Empty chunk with FDs must NOT dispatch Sendmsg; FDs wait in pending_fds.
+        tx.enqueue(
+            Direction::Upstream,
+            Vec::new(),
+            vec![Rc::clone(&fd1)],
+            &mut dispatcher,
+        );
+        assert!(!tx.send_in_flight);
+        assert!(tx.out_queue.is_empty());
+        assert_eq!(tx.pending_fds.len(), 1);
+
+        // Next non-empty chunk drains pending_fds and starts a single in-flight Sendmsg.
+        tx.enqueue(
+            Direction::Upstream,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            vec![Rc::clone(&fd2)],
+            &mut dispatcher,
+        );
+        assert!(tx.send_in_flight);
+        assert!(tx.pending_fds.is_empty());
+        assert!(tx.out_queue.is_empty());
+
+        // Subsequent non-empty chunk queues in out_queue while send_in_flight is true.
+        tx.enqueue(
+            Direction::Upstream,
+            vec![9, 10, 11, 12, 13, 14, 15, 16],
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert!(tx.send_in_flight);
+        assert_eq!(tx.out_queue.len(), 1);
+
+        // Completing the first Sendmsg pops the queued chunk and keeps send_in_flight true.
+        tx.on_sendmsg_done(Direction::Upstream, &mut dispatcher);
+        assert!(tx.send_in_flight);
+        assert!(tx.out_queue.is_empty());
+
+        // Completing the second Sendmsg clears send_in_flight.
+        tx.on_sendmsg_done(Direction::Upstream, &mut dispatcher);
+        assert!(!tx.send_in_flight);
+    }
+}
