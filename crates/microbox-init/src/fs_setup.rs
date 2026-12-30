@@ -6,7 +6,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::path::Path;
 
-use microbox_core::{GuestLaunchConfig, GuestMount, RootfsMode, SANDBOX_HOME, SANDBOX_USER};
+use microbox_core::{
+    GuestLaunchConfig, GuestMount, GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
+};
+
+use crate::net::render_resolv_conf_for_network;
 
 pub const FEDORA_CA_BUNDLE: &str = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
 
@@ -33,11 +37,6 @@ pub fn render_nsswitch() -> &'static str {
     "passwd: files\ngroup: files\nhosts: files dns\n"
 }
 
-/// Renders `/etc/resolv.conf` for offline M1 execution.
-pub fn render_resolv_conf() -> &'static str {
-    "# Offline in M1\n"
-}
-
 /// Builds the child process environment with sandbox defaults plus `cfg.env` overrides.
 pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
     let mut env = BTreeMap::new();
@@ -47,6 +46,16 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
     env.insert("PATH".to_string(), DEFAULT_PATH.to_string());
     env.insert("TERM".to_string(), DEFAULT_TERM.to_string());
     env.insert("SSL_CERT_FILE".to_string(), FEDORA_CA_BUNDLE.to_string());
+
+    if let GuestNetworkConfig::AllowlistProxy { listen_port, .. } = cfg.network {
+        let proxy_url = format!("http://127.0.0.1:{listen_port}");
+        env.insert("HTTP_PROXY".to_string(), proxy_url.clone());
+        env.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
+        env.insert("http_proxy".to_string(), proxy_url.clone());
+        env.insert("https_proxy".to_string(), proxy_url);
+        env.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
+        env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
+    }
 
     for (key, value) in &cfg.env {
         env.insert(key.clone(), value.clone());
@@ -213,7 +222,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
             )?;
             write_mode(
                 &etc.join("resolv.conf"),
-                render_resolv_conf().as_bytes(),
+                render_resolv_conf_for_network(&cfg.network).as_bytes(),
                 0o644,
             )?;
             write_mode(
@@ -247,6 +256,21 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
             let machine_id_path = newroot.join("etc/machine-id");
             if newroot.join("etc").is_dir() {
                 let _ = fs::write(machine_id_path, format!("{}\n", cfg.machine_id));
+            }
+            if matches!(cfg.network, GuestNetworkConfig::StaticIpv4 { .. }) {
+                let etc = newroot.join("etc");
+                fs::create_dir_all(&etc)?;
+                let resolv_path = etc.join("resolv.conf");
+                if let Ok(meta) = fs::symlink_metadata(&resolv_path)
+                    && meta.file_type().is_symlink()
+                {
+                    fs::remove_file(&resolv_path)?;
+                }
+                write_mode(
+                    &resolv_path,
+                    render_resolv_conf_for_network(&cfg.network).as_bytes(),
+                    0o644,
+                )?;
             }
         }
     }
@@ -377,7 +401,6 @@ mod tests {
             render_nsswitch(),
             "passwd: files\ngroup: files\nhosts: files dns\n"
         );
-        assert_eq!(render_resolv_conf(), "# Offline in M1\n");
 
         let mut env = BTreeMap::new();
         env.insert("TERM".to_string(), "alacritty".to_string());
@@ -396,6 +419,7 @@ mod tests {
             timezone_link: None,
             has_ld_so_cache: false,
             session_mode: false,
+            network: GuestNetworkConfig::None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -420,6 +444,57 @@ mod tests {
         assert_eq!(
             default_built.get("TERM").map(String::as_str),
             Some("xterm-256color")
+        );
+    }
+
+    #[test]
+    fn build_child_env_sets_proxy_vars_in_allowlist_mode() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HTTP_PROXY".to_string(), "http://custom:8080".to_string());
+
+        let cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: overrides,
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: true,
+            network: GuestNetworkConfig::AllowlistProxy {
+                listen_port: 3128,
+                vsock_port: 5001,
+            },
+        };
+
+        let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            built.get("HTTP_PROXY").map(String::as_str),
+            Some("http://custom:8080")
+        );
+        assert_eq!(
+            built.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(
+            built.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(
+            built.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(
+            built.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+        assert_eq!(
+            built.get("no_proxy").map(String::as_str),
+            Some("localhost,127.0.0.1")
         );
     }
 }
