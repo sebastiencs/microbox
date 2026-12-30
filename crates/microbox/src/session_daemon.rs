@@ -1,0 +1,598 @@
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use microbox_core::{
+    ExecParams, FrameKind, GuestControl, HostControl, SessionInfo, VmmLaunchSpec,
+    default_runtime_dir, profile_lock_path, profile_socket_path, profile_vsock_path, read_frame,
+    read_json_frame, validate_profile_name, write_frame, write_json_frame,
+};
+
+use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const VSOCK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct DaemonContext {
+    profile: String,
+    supervisor_pid: u32,
+    vmm_pid: u32,
+    vsock_path: PathBuf,
+    vmm_exited: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct ActiveHandlerGuard {
+    counter: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ActiveHandlerGuard {
+    fn acquire(counter: &Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let (lock, _) = &**counter;
+        let mut count = lock.lock().expect("active handler lock poisoned");
+        *count += 1;
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.counter;
+        let mut count = lock.lock().expect("active handler lock poisoned");
+        *count = count.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), SupervisorError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err(format!("remove `{}`", path.display()), err)),
+    }
+}
+
+fn read_spec_from_fd(spec_fd: RawFd) -> Result<VmmLaunchSpec, SupervisorError> {
+    if spec_fd < 3 {
+        return Err(SupervisorError::Protocol(format!(
+            "invalid --spec-fd `{spec_fd}`: must be >= 3"
+        )));
+    }
+    // SAFETY: `--spec-fd` is inherited from the parent `microbox run` process.
+    let file = unsafe { File::from_raw_fd(spec_fd) };
+    serde_json::from_reader(file)
+        .map_err(|e| SupervisorError::Protocol(format!("decode VmmLaunchSpec: {e}")))
+}
+
+fn probe_vsock_ready(vsock_path: &Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(vsock_path) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(VSOCK_PROBE_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(VSOCK_PROBE_TIMEOUT)).is_err()
+    {
+        return false;
+    }
+    if write_json_frame(&mut stream, &GuestControl::Status).is_err() {
+        return false;
+    }
+    matches!(
+        read_json_frame::<_, GuestControl>(&mut stream),
+        Ok(Some(GuestControl::StatusReply { .. }))
+    )
+}
+
+fn wait_for_vmm_startup(
+    profile: &str,
+    vmm_child: &mut Child,
+    vsock_path: &Path,
+) -> Result<(), SupervisorError> {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Some(status) = vmm_child
+            .try_wait()
+            .map_err(|e| io_err("poll microbox-vmm status", e))?
+        {
+            return Err(SupervisorError::Protocol(format!(
+                "microbox-vmm exited prematurely with {status}"
+            )));
+        }
+
+        if probe_vsock_ready(vsock_path) {
+            return Ok(());
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SupervisorError::SessionStartupTimeout(profile.to_string()));
+        };
+        if remaining.is_zero() {
+            return Err(SupervisorError::SessionStartupTimeout(profile.to_string()));
+        }
+        thread::sleep(remaining.min(STARTUP_POLL_INTERVAL));
+    }
+}
+
+fn wait_for_vmm_exit_flag(vmm_exited: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cvar) = vmm_exited;
+    let deadline = Instant::now() + timeout;
+    let mut exited = lock.lock().expect("vmm_exited lock poisoned");
+    while !*exited {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, timeout_res) = cvar
+            .wait_timeout(exited, remaining)
+            .expect("vmm_exited lock poisoned");
+        exited = next;
+        if timeout_res.timed_out() {
+            return *exited;
+        }
+    }
+    true
+}
+
+fn kill_vmm_if_alive(vmm_pid: u32, vmm_exited: &(Mutex<bool>, Condvar)) {
+    let (lock, _) = vmm_exited;
+    let exited = lock.lock().expect("vmm_exited lock poisoned");
+    if !*exited
+        && let Ok(pid) = libc::pid_t::try_from(vmm_pid)
+        && pid > 0
+    {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn query_guest_status(vsock_path: &Path) -> Result<Vec<microbox_core::GuestProcInfo>, String> {
+    let mut stream = UnixStream::connect(vsock_path).map_err(|e| format!("connect vsock: {e}"))?;
+    stream
+        .set_read_timeout(Some(STATUS_TIMEOUT))
+        .map_err(|e| format!("set vsock read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(STATUS_TIMEOUT))
+        .map_err(|e| format!("set vsock write timeout: {e}"))?;
+    write_json_frame(&mut stream, &GuestControl::Status)
+        .map_err(|e| format!("send guest status request: {e}"))?;
+    match read_json_frame::<_, GuestControl>(&mut stream) {
+        Ok(Some(GuestControl::StatusReply { active_procs })) => Ok(active_procs),
+        Ok(Some(GuestControl::Error { message })) => Err(message),
+        Ok(Some(other)) => Err(format!("unexpected guest status reply: {other:?}")),
+        Ok(None) => Err("guest closed vsock before status reply".to_string()),
+        Err(err) => Err(format!("read guest status reply: {err}")),
+    }
+}
+
+fn relay_exec(mut cli_stream: UnixStream, vsock_path: &Path, params: ExecParams) {
+    let mut vsock_stream = match UnixStream::connect(vsock_path) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut cli_stream,
+                &HostControl::Error {
+                    message: format!("connect guest vsock: {err}"),
+                },
+            );
+            return;
+        }
+    };
+
+    if let Err(err) = write_json_frame(&mut vsock_stream, &GuestControl::Exec(params)) {
+        let _ = write_json_frame(
+            &mut cli_stream,
+            &HostControl::Error {
+                message: format!("send exec request to guest: {err}"),
+            },
+        );
+        return;
+    }
+
+    let Ok(mut vsock_reader) = vsock_stream.try_clone() else {
+        let _ = write_json_frame(
+            &mut cli_stream,
+            &HostControl::Error {
+                message: "clone guest vsock stream failed".to_string(),
+            },
+        );
+        return;
+    };
+    let mut vsock_writer = vsock_stream;
+
+    let Ok(mut cli_reader) = cli_stream.try_clone() else {
+        let _ = write_json_frame(
+            &mut cli_stream,
+            &HostControl::Error {
+                message: "clone client socket failed".to_string(),
+            },
+        );
+        return;
+    };
+    let cli_writer = Arc::new(Mutex::new(cli_stream));
+    let cli_writer_in = Arc::clone(&cli_writer);
+
+    let input_handle = thread::spawn(move || {
+        loop {
+            match read_frame(&mut cli_reader) {
+                Ok(None) | Err(_) => break,
+                Ok(Some((FrameKind::StdinData, payload))) => {
+                    if write_frame(&mut vsock_writer, FrameKind::StdinData, &payload).is_err() {
+                        break;
+                    }
+                }
+                Ok(Some((FrameKind::ControlJson, payload))) => {
+                    let Ok(ctrl) = serde_json::from_slice::<HostControl>(&payload) else {
+                        let mut w = cli_writer_in.lock().expect("cli writer lock poisoned");
+                        let _ = write_json_frame(
+                            &mut *w,
+                            &HostControl::Error {
+                                message: "invalid control JSON from client".to_string(),
+                            },
+                        );
+                        let _ = w.shutdown(Shutdown::Both);
+                        break;
+                    };
+                    let guest_ctrl = match ctrl {
+                        HostControl::StdinEof => GuestControl::StdinEof,
+                        HostControl::Resize { cols, rows } => GuestControl::Resize { cols, rows },
+                        HostControl::Signal { sig } => GuestControl::Signal { sig },
+                        _ => {
+                            let mut w = cli_writer_in.lock().expect("cli writer lock poisoned");
+                            let _ = write_json_frame(
+                                &mut *w,
+                                &HostControl::Error {
+                                    message: "disallowed control frame during exec".to_string(),
+                                },
+                            );
+                            let _ = w.shutdown(Shutdown::Both);
+                            break;
+                        }
+                    };
+                    if write_json_frame(&mut vsock_writer, &guest_ctrl).is_err() {
+                        break;
+                    }
+                }
+                Ok(Some((FrameKind::StdoutData | FrameKind::StderrData, _))) => {
+                    let mut w = cli_writer_in.lock().expect("cli writer lock poisoned");
+                    let _ = write_json_frame(
+                        &mut *w,
+                        &HostControl::Error {
+                            message: "unexpected output frame from client".to_string(),
+                        },
+                    );
+                    let _ = w.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        }
+        let _ = vsock_writer.shutdown(Shutdown::Write);
+    });
+
+    let mut saw_terminal_reply = false;
+    loop {
+        match read_frame(&mut vsock_reader) {
+            Ok(None) | Err(_) => break,
+            Ok(Some((FrameKind::StdoutData, payload))) => {
+                let mut w = cli_writer.lock().expect("cli writer lock poisoned");
+                if write_frame(&mut *w, FrameKind::StdoutData, &payload).is_err() {
+                    break;
+                }
+            }
+            Ok(Some((FrameKind::StderrData, payload))) => {
+                let mut w = cli_writer.lock().expect("cli writer lock poisoned");
+                if write_frame(&mut *w, FrameKind::StderrData, &payload).is_err() {
+                    break;
+                }
+            }
+            Ok(Some((FrameKind::ControlJson, payload))) => {
+                let Ok(ctrl) = serde_json::from_slice::<GuestControl>(&payload) else {
+                    continue;
+                };
+                let host_ctrl = match ctrl {
+                    GuestControl::Started { id, pid } => Some(HostControl::Started { id, pid }),
+                    GuestControl::Exited { code } => {
+                        saw_terminal_reply = true;
+                        Some(HostControl::Exited { code })
+                    }
+                    GuestControl::Error { message } => {
+                        saw_terminal_reply = true;
+                        Some(HostControl::Error { message })
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = host_ctrl {
+                    let mut w = cli_writer.lock().expect("cli writer lock poisoned");
+                    let write_err = write_json_frame(&mut *w, &msg).is_err();
+                    if saw_terminal_reply || write_err {
+                        break;
+                    }
+                }
+            }
+            Ok(Some((FrameKind::StdinData, _))) => {}
+        }
+    }
+
+    if !saw_terminal_reply {
+        let mut w = cli_writer.lock().expect("cli writer lock poisoned");
+        let _ = write_json_frame(
+            &mut *w,
+            &HostControl::Error {
+                message: "guest connection closed before exit status".to_string(),
+            },
+        );
+    }
+
+    {
+        let mut w = cli_writer.lock().expect("cli writer lock poisoned");
+        let _ = std::io::Write::flush(&mut *w);
+        let _ = w.shutdown(Shutdown::Both);
+    }
+    let _ = vsock_reader.shutdown(Shutdown::Both);
+    let _ = input_handle.join();
+}
+
+fn handle_client(mut cli_stream: UnixStream, ctx: &DaemonContext) {
+    let initial = read_json_frame::<_, HostControl>(&mut cli_stream);
+    let msg = match initial {
+        Ok(Some(msg)) => msg,
+        // Clean EOF with zero bytes is a benign probe (e.g. `microbox run` checking liveness).
+        Ok(None) => return,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut cli_stream,
+                &HostControl::Error {
+                    message: format!("invalid control frame: {err}"),
+                },
+            );
+            return;
+        }
+    };
+
+    match msg {
+        HostControl::Status => match query_guest_status(&ctx.vsock_path) {
+            Ok(active_procs) => {
+                let info = SessionInfo {
+                    profile: ctx.profile.clone(),
+                    supervisor_pid: ctx.supervisor_pid,
+                    vmm_pid: ctx.vmm_pid,
+                    active_procs,
+                };
+                let _ = write_json_frame(&mut cli_stream, &HostControl::StatusReply(info));
+            }
+            Err(message) => {
+                let _ = write_json_frame(&mut cli_stream, &HostControl::Error { message });
+            }
+        },
+        HostControl::Stop { force } => {
+            if force {
+                kill_vmm_if_alive(ctx.vmm_pid, &ctx.vmm_exited);
+                let _ = wait_for_vmm_exit_flag(&ctx.vmm_exited, Duration::from_secs(2));
+            } else {
+                if let Ok(mut vsock_stream) = UnixStream::connect(&ctx.vsock_path) {
+                    let _ = vsock_stream.set_write_timeout(Some(STATUS_TIMEOUT));
+                    let _ = write_json_frame(&mut vsock_stream, &GuestControl::Shutdown);
+                }
+                if !wait_for_vmm_exit_flag(&ctx.vmm_exited, GRACEFUL_STOP_TIMEOUT) {
+                    kill_vmm_if_alive(ctx.vmm_pid, &ctx.vmm_exited);
+                    let _ = wait_for_vmm_exit_flag(&ctx.vmm_exited, Duration::from_secs(1));
+                }
+            }
+            let _ = write_json_frame(&mut cli_stream, &HostControl::Stopped);
+        }
+        HostControl::Exec(params) => {
+            relay_exec(cli_stream, &ctx.vsock_path, params);
+        }
+        _ => {
+            let _ = write_json_frame(
+                &mut cli_stream,
+                &HostControl::Error {
+                    message: "unexpected initial control message".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn drain_active_handlers(counter: &(Mutex<usize>, Condvar), timeout: Duration) {
+    let (lock, cvar) = counter;
+    let deadline = Instant::now() + timeout;
+    let mut count = lock.lock().expect("active handler lock poisoned");
+    while *count > 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (next, timeout_res) = cvar
+            .wait_timeout(count, remaining)
+            .expect("active handler lock poisoned");
+        count = next;
+        if timeout_res.timed_out() {
+            break;
+        }
+    }
+}
+
+struct CleanupGuard {
+    sock_path: PathBuf,
+    vsock_path: PathBuf,
+    // Kept alive until after `.sock` and `.vsock` are unlinked; `.lock` is never unlinked.
+    _lock_file: File,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        let _ = remove_if_exists(&self.sock_path);
+        let _ = remove_if_exists(&self.vsock_path);
+    }
+}
+
+/// Runs the per-profile Session VM supervisor daemon until `microbox-vmm` exits.
+pub fn run_supervisor(
+    profile: &str,
+    vmm_bin: &Path,
+    spec_fd: RawFd,
+) -> Result<(), SupervisorError> {
+    validate_profile_name(profile)?;
+    let spec = read_spec_from_fd(spec_fd)?;
+
+    let uid = unsafe { libc::geteuid() };
+    let runtime_dir = default_runtime_dir(uid);
+    fs::create_dir_all(&runtime_dir).map_err(|e| {
+        io_err(
+            format!("create runtime directory `{}`", runtime_dir.display()),
+            e,
+        )
+    })?;
+    fs::set_permissions(&runtime_dir, Permissions::from_mode(0o700)).map_err(|e| {
+        io_err(
+            format!(
+                "set permissions on runtime directory `{}`",
+                runtime_dir.display()
+            ),
+            e,
+        )
+    })?;
+
+    let lock_path = profile_lock_path(&runtime_dir, profile)?;
+    let sock_path = profile_socket_path(&runtime_dir, profile)?;
+    let vsock_path = match spec.vsock_exec_socket {
+        Some(ref path) => path.clone(),
+        None => profile_vsock_path(&runtime_dir, profile)?,
+    };
+
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| io_err(format!("open lock `{}`", lock_path.display()), e))?;
+
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            // Another supervisor already owns this profile; exit 0 cleanly without removing anything.
+            return Ok(());
+        }
+        return Err(io_err(format!("flock `{}`", lock_path.display()), err));
+    }
+
+    // Hold lock until all sockets are cleaned up (lock file itself is never unlinked).
+    let _cleanup_guard = CleanupGuard {
+        sock_path: sock_path.clone(),
+        vsock_path: vsock_path.clone(),
+        _lock_file: lock_file,
+    };
+
+    remove_if_exists(&sock_path)?;
+    remove_if_exists(&vsock_path)?;
+
+    let memfd = create_spec_memfd(&spec)?;
+    let mut vmm_cmd = Command::new(vmm_bin);
+    vmm_cmd
+        .arg("--spec-fd")
+        .arg(memfd.as_raw_fd().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut vmm_child = vmm_cmd
+        .spawn()
+        .map_err(|e| io_err(format!("spawn `{}`", vmm_bin.display()), e))?;
+    drop(memfd);
+
+    if let Err(err) = wait_for_vmm_startup(profile, &mut vmm_child, &vsock_path) {
+        let _ = vmm_child.kill();
+        let _ = vmm_child.wait();
+        return Err(err);
+    }
+
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = vmm_child.kill();
+            let _ = vmm_child.wait();
+            return Err(io_err(format!("bind `{}`", sock_path.display()), err));
+        }
+    };
+    if let Err(err) = fs::set_permissions(&sock_path, Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = vmm_child.kill();
+        let _ = vmm_child.wait();
+        return Err(io_err(format!("chmod `{}`", sock_path.display()), err));
+    }
+
+    let vmm_pid = vmm_child.id();
+    let supervisor_pid = std::process::id();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let vmm_exited = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let reaper_shutdown = Arc::clone(&shutdown);
+    let reaper_exited = Arc::clone(&vmm_exited);
+    let reaper_sock_path = sock_path.clone();
+    let reaper_handle = thread::spawn(move || {
+        let _ = vmm_child.wait();
+        {
+            let (lock, cvar) = &*reaper_exited;
+            let mut exited = lock.lock().expect("vmm_exited lock poisoned");
+            *exited = true;
+            cvar.notify_all();
+        }
+        reaper_shutdown.store(true, Ordering::Release);
+        // Wake blocking accept() immediately.
+        let _ = UnixStream::connect(&reaper_sock_path);
+    });
+
+    let ctx = Arc::new(DaemonContext {
+        profile: profile.to_string(),
+        supervisor_pid,
+        vmm_pid,
+        vsock_path,
+        vmm_exited: Arc::clone(&vmm_exited),
+    });
+    let active_handlers = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let guard = ActiveHandlerGuard::acquire(&active_handlers);
+                let client_ctx = Arc::clone(&ctx);
+                thread::spawn(move || {
+                    let _guard = guard;
+                    handle_client(stream, &client_ctx);
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    drop(listener);
+    drain_active_handlers(&active_handlers, HANDLER_DRAIN_TIMEOUT);
+    kill_vmm_if_alive(vmm_pid, &vmm_exited);
+    let _ = wait_for_vmm_exit_flag(&vmm_exited, Duration::from_secs(1));
+    let _ = reaper_handle.join();
+
+    Ok(())
+}
