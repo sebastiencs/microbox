@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use microbox_core::{
     ExecParams, FrameKind, GuestControl, HostControl, SessionInfo, VmmLaunchSpec,
-    default_runtime_dir, profile_lock_path, profile_socket_path, profile_vsock_path, read_frame,
-    read_json_frame, validate_profile_name, write_frame, write_json_frame,
+    default_runtime_dir, profile_lock_path, profile_socket_path, profile_vsock_path,
+    profile_wayland_path, read_frame, read_json_frame, validate_profile_name, write_frame,
+    write_json_frame,
 };
 
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
-use crate::{net_pasta, net_proxy};
+use crate::{net_pasta, net_proxy, wayland_ctx};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -453,7 +454,7 @@ pub fn run_supervisor(
     allow_hosts: Vec<String>,
 ) -> Result<(), SupervisorError> {
     validate_profile_name(profile)?;
-    let spec = read_spec_from_fd(spec_fd)?;
+    let mut spec = read_spec_from_fd(spec_fd)?;
 
     let uid = unsafe { libc::geteuid() };
     let runtime_dir = default_runtime_dir(uid);
@@ -514,6 +515,23 @@ pub fn run_supervisor(
     let _proxy_guard = match spec.vsock_proxy_socket {
         Some(ref proxy_sock) => Some(net_proxy::start_allowlist_proxy(proxy_sock, allow_hosts)?),
         None => None,
+    };
+    let _wl_guard = if spec.guest_config.wayland {
+        let host_wl_sock = wayland_ctx::resolve_host_wayland_socket()?;
+        let listener_sock = match spec.wayland_socket.clone() {
+            Some(path) => path,
+            None => profile_wayland_path(&runtime_dir, profile)?,
+        };
+        let guard = wayland_ctx::create_wayland_context(
+            &host_wl_sock,
+            &listener_sock,
+            profile,
+            &std::process::id().to_string(),
+        )?;
+        spec.wayland_socket = Some(guard.socket_path().to_path_buf());
+        Some(guard)
+    } else {
+        None
     };
 
     let memfd = create_spec_memfd(&spec)?;

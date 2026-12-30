@@ -247,6 +247,8 @@ pub fn build_launch_spec(
     console_log_path: Option<PathBuf>,
     passt_socket: Option<PathBuf>,
     vsock_proxy_socket: Option<PathBuf>,
+    wayland_socket: Option<PathBuf>,
+    wl_proxy_binary_path: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -384,6 +386,22 @@ pub fn build_launch_spec(
         }
     };
 
+    let (wayland_socket, wl_proxy_binary_path) = if profile.wayland {
+        let Some(wayland_socket) = wayland_socket else {
+            return Err(SupervisorError::Protocol(
+                "wayland_socket must be provided when wayland is enabled".to_string(),
+            ));
+        };
+        let Some(wl_proxy_binary_path) = wl_proxy_binary_path else {
+            return Err(SupervisorError::Protocol(
+                "wl_proxy_binary_path must be provided when wayland is enabled".to_string(),
+            ));
+        };
+        (Some(wayland_socket), Some(wl_proxy_binary_path))
+    } else {
+        (None, None)
+    };
+
     let guest_config = GuestLaunchConfig {
         rootfs_mode: profile.rootfs.clone(),
         hostname: profile.name.clone(),
@@ -401,7 +419,7 @@ pub fn build_launch_spec(
         has_ld_so_cache: ld_so_cache_path.is_some(),
         session_mode,
         network,
-        wayland: false,
+        wayland: profile.wayland,
     };
 
     Ok(VmmLaunchSpec {
@@ -415,8 +433,8 @@ pub fn build_launch_spec(
         console_log_path,
         net,
         vsock_proxy_socket,
-        wayland_socket: None,
-        wl_proxy_binary_path: None,
+        wayland_socket,
+        wl_proxy_binary_path,
     })
 }
 
@@ -628,6 +646,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -751,6 +771,8 @@ mod tests {
             Some(PathBuf::from("/run/user/1000/microbox/alpine.log")),
             None,
             None,
+            None,
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -814,6 +836,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -849,6 +873,8 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
+            None,
             None,
             None,
         )
@@ -906,6 +932,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -921,6 +949,8 @@ mod tests {
             Some(tmp.path().join("a.vsock")),
             None,
             Some(tmp.path().join("a.passt")),
+            None,
+            None,
             None,
         )
         .expect("internet spec");
@@ -960,6 +990,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -976,6 +1008,8 @@ mod tests {
             None,
             None,
             Some(tmp.path().join("b.proxy")),
+            None,
+            None,
         )
         .expect("allowlist spec");
         assert_eq!(
@@ -990,5 +1024,99 @@ mod tests {
             allow_spec.vsock_proxy_socket,
             Some(tmp.path().join("b.proxy"))
         );
+    }
+
+    #[test]
+    fn build_launch_spec_validates_wayland_fields() {
+        let tmp = TempDir::new("wayland-spec");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let mut profile = Profile::with_defaults("wl-box");
+        profile.command = vec!["/usr/bin/weston-terminal".to_string()];
+        profile.network = NetworkMode::None;
+        profile.wayland = true;
+
+        let wl_sock = tmp.path().join("wl-box.wayland");
+        let wl_proxy = PathBuf::from("/usr/libexec/microbox-wl-proxy");
+
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                None,
+                Some(wl_proxy.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("wl-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        let enabled_spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("wl-box.vsock")),
+            None,
+            None,
+            None,
+            Some(wl_sock.clone()),
+            Some(wl_proxy.clone()),
+        )
+        .expect("wayland enabled spec");
+        assert!(enabled_spec.guest_config.wayland);
+        assert_eq!(enabled_spec.wayland_socket, Some(wl_sock.clone()));
+        assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
+
+        profile.wayland = false;
+        let disabled_spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("wl-box.vsock")),
+            None,
+            None,
+            None,
+            Some(wl_sock),
+            Some(wl_proxy),
+        )
+        .expect("wayland disabled spec");
+        assert!(!disabled_spec.guest_config.wayland);
+        assert_eq!(disabled_spec.wayland_socket, None);
+        assert_eq!(disabled_spec.wl_proxy_binary_path, None);
     }
 }

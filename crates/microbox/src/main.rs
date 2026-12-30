@@ -3,6 +3,7 @@ mod net_proxy;
 mod session_client;
 mod session_daemon;
 mod supervisor;
+mod wayland_ctx;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,8 +21,8 @@ use microbox_core::{
     NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, default_home_dir,
     default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
     parse_profile_kdl, profile_log_path, profile_passt_path, profile_proxy_path,
-    profile_socket_path, profile_vsock_path, validate_normalized_abs_path, validate_profile,
-    validate_profile_name,
+    profile_socket_path, profile_vsock_path, profile_wayland_path, validate_normalized_abs_path,
+    validate_profile, validate_profile_name,
 };
 
 use crate::session_client::{
@@ -106,6 +107,14 @@ struct RunArgs {
     /// Allowlisted host or `*.domain` pattern for `--net allowlist` (repeatable).
     #[arg(long = "allow-host", value_name = "PATTERN")]
     allow_hosts: Vec<String>,
+
+    /// Enable sandboxed Wayland display forwarding (wp_security_context_v1 + virtio-gpu).
+    #[arg(long)]
+    wayland: bool,
+
+    /// Path to the static microbox-wl-proxy binary.
+    #[arg(long = "wl-proxy", value_name = "PATH")]
+    wl_proxy: Option<PathBuf>,
 
     /// Path to the static microbox-init binary.
     #[arg(long, value_name = "PATH")]
@@ -328,7 +337,8 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.memory.is_some()
         || !args.mounts.is_empty()
         || args.net.is_some()
-        || !args.allow_hosts.is_empty();
+        || !args.allow_hosts.is_empty()
+        || args.wayland;
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -349,6 +359,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     profile
         .allow_hosts
         .extend(args.allow_hosts.iter().map(|h| h.to_ascii_lowercase()));
+    if args.wayland {
+        profile.wayland = true;
+    }
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
@@ -367,7 +380,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland apply only on initial VM boot",
                 profile.name
             );
         }
@@ -398,6 +411,14 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let proxy_socket = (profile.network == NetworkMode::Allowlist)
         .then(|| profile_proxy_path(&runtime_dir, &profile.name))
         .transpose()?;
+    let (wayland_socket, wl_proxy_bin) = if profile.wayland {
+        wayland_ctx::resolve_host_wayland_socket()?;
+        let wl_proxy = resolve_binary("microbox-wl-proxy", args.wl_proxy, "MICROBOX_WL_PROXY")?;
+        let wl_sock = profile_wayland_path(&runtime_dir, &profile.name)?;
+        (Some(wl_sock), Some(wl_proxy))
+    } else {
+        (None, None)
+    };
 
     let spec = build_launch_spec(
         &profile,
@@ -411,6 +432,8 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         Some(log_path),
         passt_socket,
         proxy_socket,
+        wayland_socket,
+        wl_proxy_bin,
     )?;
 
     spawn_detached_supervisor(
@@ -550,6 +573,9 @@ mod tests {
             "api.anthropic.com",
             "--allow-host",
             "*.github.com",
+            "--wayland",
+            "--wl-proxy",
+            "/usr/libexec/microbox-wl-proxy",
             "--",
             "/usr/bin/sh",
             "-c",
@@ -567,6 +593,11 @@ mod tests {
         assert_eq!(args.memory, Some(4096));
         assert!(matches!(args.net, Some(CliNetworkMode::Allowlist)));
         assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
+        assert!(args.wayland);
+        assert_eq!(
+            args.wl_proxy,
+            Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"))
+        );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
     }
 
