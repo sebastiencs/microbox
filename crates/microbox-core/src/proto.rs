@@ -103,6 +103,65 @@ pub enum SettingValue {
     AccentColorRgb([u16; 3]),
 }
 
+pub const MAX_FILE_FILTERS: usize = 64;
+pub const MAX_PATTERNS_PER_FILTER: usize = 64;
+pub const MAX_FILTER_STR_LEN: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFilterPattern {
+    /// 0 = glob pattern (e.g. "*.png"), 1 = MIME type (e.g. "image/png").
+    pub kind: u32,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFilter {
+    pub name: String,
+    pub patterns: Vec<FileFilterPattern>,
+}
+
+pub fn sanitize_filter_str(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .take(MAX_FILTER_STR_LEN)
+        .collect()
+}
+
+pub fn sanitize_file_filter(filter: &FileFilter) -> Option<FileFilter> {
+    let patterns: Vec<FileFilterPattern> = filter
+        .patterns
+        .iter()
+        .take(MAX_PATTERNS_PER_FILTER)
+        .filter(|p| p.kind == 0 || p.kind == 1)
+        .filter_map(|p| {
+            let pattern = sanitize_filter_str(&p.pattern);
+            if pattern.is_empty() {
+                None
+            } else {
+                Some(FileFilterPattern {
+                    kind: p.kind,
+                    pattern,
+                })
+            }
+        })
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+    Some(FileFilter {
+        name: sanitize_filter_str(&filter.name),
+        patterns,
+    })
+}
+
+pub fn sanitize_file_filters(filters: &[FileFilter]) -> Vec<FileFilter> {
+    filters
+        .iter()
+        .take(MAX_FILE_FILTERS)
+        .filter_map(sanitize_file_filter)
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PortalRequest {
@@ -127,6 +186,12 @@ pub enum PortalRequest {
         title: String,
         #[serde(default)]
         multiple: bool,
+        #[serde(default)]
+        directory: bool,
+        #[serde(default)]
+        filters: Vec<FileFilter>,
+        #[serde(default)]
+        current_filter: Option<FileFilter>,
     },
     SaveFile {
         title: String,
@@ -136,6 +201,10 @@ pub enum PortalRequest {
     PrepareSaveFile {
         title: String,
         suggested_name: String,
+        #[serde(default)]
+        filters: Vec<FileFilter>,
+        #[serde(default)]
+        current_filter: Option<FileFilter>,
     },
     SubscribeSettings,
     OAuthResponse {
@@ -414,6 +483,29 @@ mod tests {
             PortalRequest::OpenFile {
                 title: "Select file".to_string(),
                 multiple: true,
+                directory: true,
+                filters: vec![
+                    FileFilter {
+                        name: "Images".to_string(),
+                        patterns: vec![
+                            FileFilterPattern {
+                                kind: 0,
+                                pattern: "*.png".to_string(),
+                            },
+                            FileFilterPattern {
+                                kind: 1,
+                                pattern: "image/jpeg".to_string(),
+                            },
+                        ],
+                    },
+                ],
+                current_filter: Some(FileFilter {
+                    name: "Images".to_string(),
+                    patterns: vec![FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.png".to_string(),
+                    }],
+                }),
             },
             PortalRequest::SaveFile {
                 title: "Save output".to_string(),
@@ -423,6 +515,14 @@ mod tests {
             PortalRequest::PrepareSaveFile {
                 title: "Save output".to_string(),
                 suggested_name: "report.pdf".to_string(),
+                filters: vec![FileFilter {
+                    name: "PDF".to_string(),
+                    patterns: vec![FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.pdf".to_string(),
+                    }],
+                }],
+                current_filter: None,
             },
             PortalRequest::SubscribeSettings,
             PortalRequest::OAuthResponse {
@@ -453,6 +553,34 @@ mod tests {
             PortalRequest::OpenUri {
                 uri: "https://example.com".to_string(),
                 oauth_port: None,
+            }
+        );
+
+        let open_file_defaults: PortalRequest =
+            serde_json::from_str(r#"{"type":"open-file","title":"Open"}"#)
+                .expect("deserialize OpenFile defaults");
+        assert_eq!(
+            open_file_defaults,
+            PortalRequest::OpenFile {
+                title: "Open".to_string(),
+                multiple: false,
+                directory: false,
+                filters: Vec::new(),
+                current_filter: None,
+            }
+        );
+
+        let prepare_save_defaults: PortalRequest = serde_json::from_str(
+            r#"{"type":"prepare-save-file","title":"Save","suggested_name":"a.txt"}"#,
+        )
+        .expect("deserialize PrepareSaveFile defaults");
+        assert_eq!(
+            prepare_save_defaults,
+            PortalRequest::PrepareSaveFile {
+                title: "Save".to_string(),
+                suggested_name: "a.txt".to_string(),
+                filters: Vec::new(),
+                current_filter: None,
             }
         );
 
@@ -507,5 +635,78 @@ mod tests {
             read_json_frame::<_, PortalResponse>(&mut resp_cursor).expect("EOF"),
             None
         );
+    }
+
+    #[test]
+    fn sanitize_file_filters_caps_and_strips_invalid() {
+        let long_str = "a".repeat(MAX_FILTER_STR_LEN + 20);
+        let mut many_patterns: Vec<FileFilterPattern> = (0..MAX_PATTERNS_PER_FILTER + 10)
+            .map(|i| FileFilterPattern {
+                kind: 0,
+                pattern: format!("*.ext{i}"),
+            })
+            .collect();
+        many_patterns[0] = FileFilterPattern {
+            kind: 0,
+            pattern: "*.png\0\n\x07".to_string(),
+        };
+        many_patterns[1] = FileFilterPattern {
+            kind: 2,
+            pattern: "*.ignored".to_string(),
+        };
+        many_patterns[2] = FileFilterPattern {
+            kind: 1,
+            pattern: "\0\x01".to_string(),
+        };
+
+        let mut filters = vec![
+            FileFilter {
+                name: format!("{long_str}\0\t"),
+                patterns: many_patterns,
+            },
+            FileFilter {
+                name: "OnlyInvalid".to_string(),
+                patterns: vec![
+                    FileFilterPattern {
+                        kind: 2,
+                        pattern: "*.foo".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: String::new(),
+                    },
+                ],
+            },
+        ];
+        for i in 0..MAX_FILE_FILTERS + 5 {
+            filters.push(FileFilter {
+                name: format!("Extra{i}"),
+                patterns: vec![FileFilterPattern {
+                    kind: 0,
+                    pattern: format!("*.f{i}"),
+                }],
+            });
+        }
+
+        let sanitized = sanitize_file_filters(&filters);
+        assert_eq!(sanitized.len(), MAX_FILE_FILTERS - 1);
+        assert_eq!(sanitized[0].name.chars().count(), MAX_FILTER_STR_LEN);
+        assert!(!sanitized[0].name.contains('\0'));
+        // MAX_PATTERNS_PER_FILTER took indices 0..MAX_PATTERNS_PER_FILTER; indices 1 (kind=2) and 2 (empty after strip) were dropped.
+        assert_eq!(sanitized[0].patterns.len(), MAX_PATTERNS_PER_FILTER - 2);
+        assert_eq!(sanitized[0].patterns[0].pattern, "*.png");
+        assert!(sanitized.iter().all(|f| f.name != "OnlyInvalid"));
+
+        // Verify exact cap when all MAX_FILE_FILTERS + 5 are valid.
+        let all_valid: Vec<FileFilter> = (0..MAX_FILE_FILTERS + 5)
+            .map(|i| FileFilter {
+                name: format!("Filter{i}"),
+                patterns: vec![FileFilterPattern {
+                    kind: 0,
+                    pattern: "*.txt".to_string(),
+                }],
+            })
+            .collect();
+        assert_eq!(sanitize_file_filters(&all_valid).len(), MAX_FILE_FILTERS);
     }
 }

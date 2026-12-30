@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use microbox_core::proto::{
-    PortalRequest, PortalResponse, SettingValue, read_json_frame, write_json_frame,
+    FileFilter, FileFilterPattern, MAX_FILE_FILTERS, MAX_PATTERNS_PER_FILTER, PortalRequest,
+    PortalResponse, SettingValue, read_json_frame, sanitize_file_filter, write_json_frame,
 };
 use microbox_core::spec::ThemeSnapshot;
 use microbox_portal::secrets_store::SecretStore;
@@ -953,6 +954,52 @@ fn file_chooser_response_from_portal(
     }
 }
 
+fn parse_file_filter(mut val: &Value) -> Option<FileFilter> {
+    while let Value::Variant(inner) = val {
+        val = inner.as_ref();
+    }
+    let Value::Struct(fields) = val else {
+        return None;
+    };
+    let [Value::String(name), Value::Array { items, .. }] = fields.as_slice() else {
+        return None;
+    };
+    let patterns = items
+        .iter()
+        .take(MAX_PATTERNS_PER_FILTER)
+        .filter_map(|item| {
+            let Value::Struct(pair) = item else {
+                return None;
+            };
+            let [Value::Uint32(kind), Value::String(pat)] = pair.as_slice() else {
+                return None;
+            };
+            Some(FileFilterPattern {
+                kind: *kind,
+                pattern: pat.clone(),
+            })
+        })
+        .collect();
+    sanitize_file_filter(&FileFilter {
+        name: name.clone(),
+        patterns,
+    })
+}
+
+fn parse_file_filters(mut val: &Value) -> Vec<FileFilter> {
+    while let Value::Variant(inner) = val {
+        val = inner.as_ref();
+    }
+    let Value::Array { items, .. } = val else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(MAX_FILE_FILTERS)
+        .filter_map(parse_file_filter)
+        .collect()
+}
+
 struct FileChooserHandler;
 
 impl InterfaceHandler<PortalState> for FileChooserHandler {
@@ -987,6 +1034,12 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                 }
 
                 let multiple = matches!(find_option(&items, "multiple"), Some(Value::Boolean(true)));
+                let directory =
+                    matches!(find_option(&items, "directory"), Some(Value::Boolean(true)));
+                let filters = find_option(&items, "filters")
+                    .map(parse_file_filters)
+                    .unwrap_or_default();
+                let current_filter = find_option(&items, "current_filter").and_then(parse_file_filter);
                 let seq = state.alloc_seq();
                 let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
                 let dest = ctx.sender().map(str::to_owned);
@@ -996,7 +1049,13 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
 
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(20));
-                    let req = PortalRequest::OpenFile { title, multiple };
+                    let req = PortalRequest::OpenFile {
+                        title,
+                        multiple,
+                        directory,
+                        filters,
+                        current_filter,
+                    };
                     let (response_code, results) = file_chooser_response_from_portal(
                         portal_roundtrip(&sock, &req, Duration::from_secs(300)),
                     );
@@ -1035,6 +1094,10 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                     Some(Value::String(s)) => s.clone(),
                     _ => "file".to_string(),
                 };
+                let filters = find_option(&items, "filters")
+                    .map(parse_file_filters)
+                    .unwrap_or_default();
+                let current_filter = find_option(&items, "current_filter").and_then(parse_file_filter);
                 let seq = state.alloc_seq();
                 let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
                 let dest = ctx.sender().map(str::to_owned);
@@ -1047,6 +1110,8 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
                     let req = PortalRequest::PrepareSaveFile {
                         title,
                         suggested_name,
+                        filters,
+                        current_filter,
                     };
                     let (response_code, results) = file_chooser_response_from_portal(
                         portal_roundtrip(&sock, &req, Duration::from_secs(300)),
@@ -1564,5 +1629,65 @@ mod tests {
             extract_portal_notification_fields(&missing_items),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn parse_file_filter_valid_and_invalid() {
+        let make_pattern = |kind: u32, pat: &str| {
+            Value::Struct(vec![Value::Uint32(kind), Value::String(pat.to_string())])
+        };
+        let make_filter = |name: &str, patterns: Vec<Value>| {
+            Value::Struct(vec![
+                Value::String(name.to_string()),
+                Value::Array {
+                    elem_sig: "(us)".to_string(),
+                    items: patterns,
+                },
+            ])
+        };
+
+        let valid = Value::Variant(Box::new(make_filter(
+            "Images\0\n",
+            vec![
+                make_pattern(0, "*.png\x07"),
+                make_pattern(1, "image/png"),
+                make_pattern(2, "*.badkind"),
+                make_pattern(0, "\0\n"),
+            ],
+        )));
+        assert_eq!(
+            parse_file_filter(&valid),
+            Some(FileFilter {
+                name: "Images".to_string(),
+                patterns: vec![
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.png".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 1,
+                        pattern: "image/png".to_string(),
+                    },
+                ],
+            })
+        );
+
+        let empty_after_sanitize = make_filter("Empty", vec![make_pattern(2, "*.bad")]);
+        assert_eq!(parse_file_filter(&empty_after_sanitize), None);
+
+        let many_patterns: Vec<Value> = (0..MAX_PATTERNS_PER_FILTER + 10)
+            .map(|i| make_pattern(0, &format!("*.p{i}")))
+            .collect();
+        let capped_patterns = parse_file_filter(&make_filter("Many", many_patterns)).unwrap();
+        assert_eq!(capped_patterns.patterns.len(), MAX_PATTERNS_PER_FILTER);
+
+        let many_filters: Vec<Value> = (0..MAX_FILE_FILTERS + 10)
+            .map(|i| make_filter(&format!("F{i}"), vec![make_pattern(0, "*.txt")]))
+            .collect();
+        let parsed = parse_file_filters(&Value::Array {
+            elem_sig: "(sa(us))".to_string(),
+            items: many_filters,
+        });
+        assert_eq!(parsed.len(), MAX_FILE_FILTERS);
     }
 }

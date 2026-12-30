@@ -20,8 +20,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use microbox_core::{
-    GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, SettingValue,
-    read_json_frame, write_json_frame,
+    FileFilter, GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
+    SettingValue, read_json_frame, sanitize_file_filter, sanitize_file_filters, write_json_frame,
 };
 use tema_dbus::blocking::BlockingClient;
 use tema_dbus::wire::{Message, Value};
@@ -974,12 +974,82 @@ fn dbus_close_notification(id: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn dbus_file_chooser(
+struct FilePickerOptions<'a> {
     is_save: bool,
-    title: &str,
+    title: &'a str,
     multiple: bool,
-    suggested_name: Option<&str>,
-) -> Result<FilePickerOutcome, DbusPickerError> {
+    directory: bool,
+    suggested_name: Option<&'a str>,
+    filters: &'a [FileFilter],
+    current_filter: Option<&'a FileFilter>,
+}
+
+pub fn file_filter_to_dbus_value(filter: &FileFilter) -> Value {
+    Value::Struct(vec![
+        Value::String(filter.name.clone()),
+        Value::Array {
+            elem_sig: "(us)".to_string(),
+            items: filter
+                .patterns
+                .iter()
+                .map(|p| {
+                    Value::Struct(vec![
+                        Value::Uint32(p.kind),
+                        Value::String(p.pattern.clone()),
+                    ])
+                })
+                .collect(),
+        },
+    ])
+}
+
+pub fn file_filters_to_dbus_value(filters: &[FileFilter]) -> Value {
+    Value::Array {
+        elem_sig: "(sa(us))".to_string(),
+        items: filters.iter().map(file_filter_to_dbus_value).collect(),
+    }
+}
+
+fn zenity_filter_args(filters: &[FileFilter]) -> Vec<String> {
+    let sanitized = sanitize_file_filters(filters);
+    let mut args = Vec::new();
+    for filter in sanitized {
+        let globs: Vec<String> = filter
+            .patterns
+            .iter()
+            .filter(|p| p.kind == 0)
+            .filter_map(|p| {
+                let cleaned: String = p
+                    .pattern
+                    .chars()
+                    .filter(|&c| !matches!(c, '\0' | '\r' | '\n' | '|'))
+                    .collect();
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            })
+            .collect();
+        if globs.is_empty() {
+            continue;
+        }
+        let name: String = filter
+            .name
+            .chars()
+            .filter(|&c| !matches!(c, '\0' | '\r' | '\n' | '|'))
+            .collect();
+        let name = if name.is_empty() {
+            "Files".to_string()
+        } else {
+            name
+        };
+        args.push(format!("--file-filter={name} | {}", globs.join(" ")));
+    }
+    args
+}
+
+fn dbus_file_chooser(opts: &FilePickerOptions<'_>) -> Result<FilePickerOutcome, DbusPickerError> {
     let mut client = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT)
         .map_err(|_| DbusPickerError::Fallback)?;
     client
@@ -989,20 +1059,31 @@ fn dbus_file_chooser(
         )
         .map_err(|_| DbusPickerError::Fallback)?;
 
-    let options = if is_save {
-        let mut opts = Vec::new();
-        if let Some(name) = suggested_name {
-            opts.push((
+    let filters = sanitize_file_filters(opts.filters);
+    let current_filter = opts.current_filter.and_then(sanitize_file_filter);
+
+    let mut options = Vec::new();
+    if opts.is_save {
+        if let Some(name) = opts.suggested_name {
+            options.push((
                 "current_name".to_string(),
                 Value::String(sanitize_suggested_filename(name)),
             ));
         }
-        opts
     } else {
-        vec![("multiple".to_string(), Value::Boolean(multiple))]
-    };
+        options.push(("multiple".to_string(), Value::Boolean(opts.multiple)));
+        if opts.directory {
+            options.push(("directory".to_string(), Value::Boolean(true)));
+        }
+    }
+    if !filters.is_empty() {
+        options.push(("filters".to_string(), file_filters_to_dbus_value(&filters)));
+    }
+    if let Some(ref cf) = current_filter {
+        options.push(("current_filter".to_string(), file_filter_to_dbus_value(cf)));
+    }
 
-    let method = if is_save { "SaveFile" } else { "OpenFile" };
+    let method = if opts.is_save { "SaveFile" } else { "OpenFile" };
     let msg = Message::method_call(
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
@@ -1010,7 +1091,7 @@ fn dbus_file_chooser(
         method,
     )
     .arg("")
-    .arg(sanitize_picker_title(title))
+    .arg(sanitize_picker_title(opts.title))
     .arg(Value::dict_sv(options));
 
     let reply = client
@@ -1078,25 +1159,30 @@ fn dbus_file_chooser(
 
 fn run_zenity_file_picker(
     zenity: &Path,
-    is_save: bool,
-    title: &str,
-    multiple: bool,
-    suggested_name: Option<&str>,
+    opts: &FilePickerOptions<'_>,
 ) -> Result<FilePickerOutcome, String> {
     let mut cmd = Command::new(zenity);
     cmd.arg("--file-selection");
-    if is_save {
+    if opts.is_save {
         cmd.arg("--save");
     }
     cmd.arg("--separator=\n")
-        .arg(format!("--title={}", sanitize_picker_title(title)))
+        .arg(format!("--title={}", sanitize_picker_title(opts.title)))
         .stdin(Stdio::null());
-    if is_save {
-        if let Some(name) = suggested_name {
+    if opts.is_save {
+        if let Some(name) = opts.suggested_name {
             cmd.arg(format!("--filename={}", sanitize_suggested_filename(name)));
         }
-    } else if multiple {
-        cmd.arg("--multiple");
+    } else {
+        if opts.multiple {
+            cmd.arg("--multiple");
+        }
+        if opts.directory {
+            cmd.arg("--directory");
+        }
+    }
+    for arg in zenity_filter_args(opts.filters) {
+        cmd.arg(arg);
     }
 
     let output = match cmd.output() {
@@ -1134,21 +1220,16 @@ fn run_zenity_file_picker(
 
 fn pick_host_files(
     bins: &PortalBinaries,
-    is_save: bool,
-    title: &str,
-    multiple: bool,
-    suggested_name: Option<&str>,
+    opts: &FilePickerOptions<'_>,
 ) -> Result<Vec<PathBuf>, String> {
     let outcome = if bins.prefer_dbus {
-        match dbus_file_chooser(is_save, title, multiple, suggested_name) {
+        match dbus_file_chooser(opts) {
             Ok(outcome) => outcome,
-            Err(DbusPickerError::Fallback) => {
-                run_zenity_file_picker(&bins.zenity, is_save, title, multiple, suggested_name)?
-            }
+            Err(DbusPickerError::Fallback) => run_zenity_file_picker(&bins.zenity, opts)?,
             Err(DbusPickerError::PortalError(msg)) => return Err(msg),
         }
     } else {
-        run_zenity_file_picker(&bins.zenity, is_save, title, multiple, suggested_name)?
+        run_zenity_file_picker(&bins.zenity, opts)?
     };
 
     match outcome {
@@ -1294,14 +1375,29 @@ fn handle_portal_request(
             }
             PortalResponse::Ok
         }
-        PortalRequest::OpenFile { title, multiple } => {
+        PortalRequest::OpenFile {
+            title,
+            multiple,
+            directory,
+            filters,
+            current_filter,
+        } => {
             if !cfg.file_chooser {
                 return err_resp("file-chooser bridge is disabled");
             }
             let Some(ref grants_dir) = cfg.grants_dir else {
                 return err_resp("grants directory is not configured");
             };
-            let selected = match pick_host_files(bins, false, &title, multiple, None) {
+            let opts = FilePickerOptions {
+                is_save: false,
+                title: &title,
+                multiple,
+                directory,
+                suggested_name: None,
+                filters: &filters,
+                current_filter: current_filter.as_ref(),
+            };
+            let selected = match pick_host_files(bins, &opts) {
                 Ok(paths) => paths,
                 Err(msg) => return err_resp(msg),
             };
@@ -1338,7 +1434,16 @@ fn handle_portal_request(
             if let Err(err) = validate_staged_filename(&staged_file) {
                 return err_resp(err.to_string());
             }
-            let selected = match pick_host_files(bins, true, &title, false, Some(&suggested_name)) {
+            let opts = FilePickerOptions {
+                is_save: true,
+                title: &title,
+                multiple: false,
+                directory: false,
+                suggested_name: Some(&suggested_name),
+                filters: &[],
+                current_filter: None,
+            };
+            let selected = match pick_host_files(bins, &opts) {
                 Ok(paths) => paths,
                 Err(msg) => return err_resp(msg),
             };
@@ -1353,6 +1458,8 @@ fn handle_portal_request(
         PortalRequest::PrepareSaveFile {
             title,
             suggested_name,
+            filters,
+            current_filter,
         } => {
             if !cfg.file_chooser {
                 return err_resp("file-chooser bridge is disabled");
@@ -1360,7 +1467,16 @@ fn handle_portal_request(
             let Some(ref grants_dir) = cfg.grants_dir else {
                 return err_resp("grants directory is not configured");
             };
-            let selected = match pick_host_files(bins, true, &title, false, Some(&suggested_name)) {
+            let opts = FilePickerOptions {
+                is_save: true,
+                title: &title,
+                multiple: false,
+                directory: false,
+                suggested_name: Some(&suggested_name),
+                filters: &filters,
+                current_filter: current_filter.as_ref(),
+            };
+            let selected = match pick_host_files(bins, &opts) {
                 Ok(paths) => paths,
                 Err(msg) => return err_resp(msg),
             };
@@ -1868,6 +1984,9 @@ mod tests {
             PortalRequest::OpenFile {
                 title: "Open".to_string(),
                 multiple: false,
+                directory: false,
+                filters: Vec::new(),
+                current_filter: None,
             },
             PortalRequest::SaveFile {
                 title: "Save".to_string(),
@@ -1877,6 +1996,8 @@ mod tests {
             PortalRequest::PrepareSaveFile {
                 title: "Save".to_string(),
                 suggested_name: "out.txt".to_string(),
+                filters: Vec::new(),
+                current_filter: None,
             },
         ] {
             match roundtrip_portal(&mut client, &req) {
@@ -1984,6 +2105,9 @@ mod tests {
             &PortalRequest::OpenFile {
                 title: "Open".to_string(),
                 multiple: false,
+                directory: false,
+                filters: Vec::new(),
+                current_filter: None,
             },
         );
         match open_resp {
@@ -2014,6 +2138,9 @@ mod tests {
             &PortalRequest::OpenFile {
                 title: "Open".to_string(),
                 multiple: false,
+                directory: false,
+                filters: Vec::new(),
+                current_filter: None,
             },
         );
         assert_eq!(
@@ -2556,6 +2683,9 @@ mod tests {
             PortalRequest::OpenFile {
                 title: "Open".to_string(),
                 multiple: false,
+                directory: false,
+                filters: Vec::new(),
+                current_filter: None,
             },
             &cfg,
             &bins,
@@ -2608,5 +2738,110 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         };
         assert!(drained, "timed out waiting for active_watchers to drain to 0");
+    }
+
+    #[test]
+    fn file_filters_dbus_wire_roundtrip() {
+        use microbox_core::FileFilterPattern;
+
+        let filters = vec![
+            FileFilter {
+                name: "Images".to_string(),
+                patterns: vec![
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.png".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 1,
+                        pattern: "image/jpeg".to_string(),
+                    },
+                ],
+            },
+            FileFilter {
+                name: "All".to_string(),
+                patterns: vec![FileFilterPattern {
+                    kind: 0,
+                    pattern: "*".to_string(),
+                }],
+            },
+        ];
+        let current_filter = &filters[0];
+
+        let msg = Message::method_call(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+            "OpenFile",
+        )
+        .arg("")
+        .arg("Open Folder")
+        .arg(Value::dict_sv(vec![
+            ("multiple".to_string(), Value::Boolean(false)),
+            ("directory".to_string(), Value::Boolean(true)),
+            ("filters".to_string(), file_filters_to_dbus_value(&filters)),
+            (
+                "current_filter".to_string(),
+                file_filter_to_dbus_value(current_filter),
+            ),
+        ]));
+
+        let encoded = msg.encode().expect("encode D-Bus FileChooser message");
+        let (decoded, consumed) =
+            Message::decode(&encoded).expect("decode D-Bus FileChooser message");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn zenity_filter_args_formats_globs_and_skips_mime_only() {
+        use microbox_core::FileFilterPattern;
+
+        let filters = vec![
+            FileFilter {
+                name: "Images|Bad\nName".to_string(),
+                patterns: vec![
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.png".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 1,
+                        pattern: "image/png".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: "*.jpg\n".to_string(),
+                    },
+                    FileFilterPattern {
+                        kind: 0,
+                        pattern: "|".to_string(),
+                    },
+                ],
+            },
+            FileFilter {
+                name: "MimeOnly".to_string(),
+                patterns: vec![FileFilterPattern {
+                    kind: 1,
+                    pattern: "text/plain".to_string(),
+                }],
+            },
+            FileFilter {
+                name: "|".to_string(),
+                patterns: vec![FileFilterPattern {
+                    kind: 0,
+                    pattern: "*.txt".to_string(),
+                }],
+            },
+        ];
+
+        let args = zenity_filter_args(&filters);
+        assert_eq!(
+            args,
+            vec![
+                "--file-filter=ImagesBadName | *.png *.jpg".to_string(),
+                "--file-filter=Files | *.txt".to_string(),
+            ]
+        );
     }
 }
