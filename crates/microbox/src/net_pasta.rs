@@ -107,7 +107,7 @@ pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, Super
     let gateway_ip = format_ipv4(GUEST_NET_GATEWAY);
     let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
     let script = format!(
-        "set -eu\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-ra --no-ndp -S \"\" \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {PASTA_DNS_FORWARD_IP}\n"
+        "set -eu\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-ra --no-ndp --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {PASTA_DNS_FORWARD_IP}\n"
     );
 
     let child = Command::new("pasta")
@@ -133,7 +133,7 @@ pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, Super
         .arg(passt_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .process_group(0)
         .spawn()
         .map_err(|e| io_err("spawn pasta network namespace", e))?;

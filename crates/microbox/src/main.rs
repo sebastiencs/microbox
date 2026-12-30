@@ -325,9 +325,20 @@ fn spawn_detached_supervisor(
     if allow_microphone {
         cmd.arg("--microphone");
     }
+    let sup_log_path = sock_path.with_extension("supervisor.log");
+    if let Some(parent) = sup_log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let sup_stderr = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&sup_log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(sup_stderr);
 
     // SAFETY: `setsid()` is async-signal-safe and detaches the daemon into its own session.
     unsafe {
@@ -353,9 +364,14 @@ fn spawn_detached_supervisor(
                 .map_err(|e| io_err("poll supervisor status", e))?
         {
             if !status.success() {
-                return Err(SupervisorError::Protocol(format!(
-                    "supervisor exited prematurely with {status}"
-                )));
+                let details = fs::read_to_string(&sup_log_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                return Err(SupervisorError::Protocol(match details {
+                    Some(msg) => format!("supervisor exited prematurely with {status}:\n{msg}"),
+                    None => format!("supervisor exited prematurely with {status}"),
+                }));
             }
             // Exit 0 means a concurrent `run` won the flock race; continue waiting for `.sock`.
             check_child = false;

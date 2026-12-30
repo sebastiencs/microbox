@@ -596,7 +596,7 @@ pub fn run_supervisor(
         .arg(memfd.as_raw_fd().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
 
     let mut vmm_child = vmm_cmd
         .spawn()
