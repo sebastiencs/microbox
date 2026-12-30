@@ -2,6 +2,7 @@ mod audio_bridge;
 mod net_pasta;
 mod net_proxy;
 mod portal_bridge;
+mod ring_accept;
 mod session_client;
 mod session_daemon;
 mod supervisor;

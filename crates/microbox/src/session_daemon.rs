@@ -3,10 +3,9 @@ use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,8 +16,14 @@ use microbox_core::{
     profile_wayland_path, read_frame, read_json_frame, validate_profile_name, write_frame,
     write_json_frame,
 };
+use tema_dbus::bridge::{CommandBridgeModel, command_bridge};
+use tema_runner::{
+    DefaultShutdown, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, Runner,
+    RunnerState, ShutdownReason, io_uring::model::IoUringState,
+};
 
 use crate::portal_bridge::PortalBridgeConfig;
+use crate::ring_accept::{UnixAcceptId, UnixAcceptModel, bind_unix_listener_0600};
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
 use crate::{audio_bridge, net_pasta, net_proxy, portal_bridge, wayland_ctx};
 
@@ -28,6 +33,59 @@ const VSOCK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+const ACCEPT_ID_CONTROL: UnixAcceptId<SupervisorState> = UnixAcceptId::new(1);
+
+struct SupervisorState;
+
+impl RunnerState for SupervisorState {
+    type Shutdown = DefaultShutdown;
+}
+
+enum SupervisorEvent {
+    VmmExited,
+}
+
+enum SupervisorModelAction {
+    Accepted((UnixAcceptId<SupervisorState>, UnixStream)),
+    Event(SupervisorEvent),
+}
+
+impl ModelAction for SupervisorModelAction {}
+
+struct SupervisorModel {
+    ctx: Arc<DaemonContext>,
+    active_handlers: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Model for SupervisorModel {
+    type State = SupervisorState;
+    type Action = SupervisorModelAction;
+
+    fn process(
+        &mut self,
+        _state: &mut SupervisorState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SupervisorState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            SupervisorModelAction::Accepted((_id, stream)) => {
+                let guard = ActiveHandlerGuard::acquire(&self.active_handlers);
+                let client_ctx = Arc::clone(&self.ctx);
+                thread::spawn(move || {
+                    let _guard = guard;
+                    handle_client(stream, &client_ctx);
+                });
+            }
+            SupervisorModelAction::Event(SupervisorEvent::VmmExited) => {
+                dispatcher.stop_model(ACCEPT_ID_CONTROL);
+                dispatcher.stop_singleton::<CommandBridgeModel<SupervisorState, SupervisorEvent>>();
+                dispatcher.request_shutdown(ShutdownReason::Quit);
+            }
+        }
+        Ok(())
+    }
+}
 
 struct DaemonContext {
     profile: String,
@@ -589,6 +647,13 @@ pub fn run_supervisor(
         None => None,
     };
 
+    let ring = IoUringState::<SupervisorState>::try_new()
+        .map_err(|e| io_err("create io_uring ring", e))?;
+    let (event_tx, event_bridge) = command_bridge::<SupervisorState, SupervisorEvent>(
+        Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Event),
+    )
+    .map_err(|e| io_err("create supervisor event bridge", e))?;
+
     let memfd = create_spec_memfd(&spec)?;
     let mut vmm_cmd = Command::new(vmm_bin);
     vmm_cmd
@@ -609,29 +674,20 @@ pub fn run_supervisor(
         return Err(err);
     }
 
-    let listener = match UnixListener::bind(&sock_path) {
+    let listener = match bind_unix_listener_0600(&sock_path) {
         Ok(l) => l,
         Err(err) => {
             let _ = vmm_child.kill();
             let _ = vmm_child.wait();
-            return Err(io_err(format!("bind `{}`", sock_path.display()), err));
+            return Err(err);
         }
     };
-    if let Err(err) = fs::set_permissions(&sock_path, Permissions::from_mode(0o600)) {
-        drop(listener);
-        let _ = vmm_child.kill();
-        let _ = vmm_child.wait();
-        return Err(io_err(format!("chmod `{}`", sock_path.display()), err));
-    }
 
     let vmm_pid = vmm_child.id();
     let supervisor_pid = std::process::id();
-    let shutdown = Arc::new(AtomicBool::new(false));
     let vmm_exited = Arc::new((Mutex::new(false), Condvar::new()));
 
-    let reaper_shutdown = Arc::clone(&shutdown);
     let reaper_exited = Arc::clone(&vmm_exited);
-    let reaper_sock_path = sock_path.clone();
     let reaper_handle = thread::spawn(move || {
         let _ = vmm_child.wait();
         {
@@ -640,9 +696,7 @@ pub fn run_supervisor(
             *exited = true;
             cvar.notify_all();
         }
-        reaper_shutdown.store(true, Ordering::Release);
-        // Wake blocking accept() immediately.
-        let _ = UnixStream::connect(&reaper_sock_path);
+        let _ = event_tx.send(SupervisorEvent::VmmExited);
     });
 
     let ctx = Arc::new(DaemonContext {
@@ -654,25 +708,24 @@ pub fn run_supervisor(
     });
     let active_handlers = Arc::new((Mutex::new(0usize), Condvar::new()));
 
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                let guard = ActiveHandlerGuard::acquire(&active_handlers);
-                let client_ctx = Arc::clone(&ctx);
-                thread::spawn(move || {
-                    let _guard = guard;
-                    handle_client(stream, &client_ctx);
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
+    let mut runner = Runner::with_state(SupervisorState);
+    runner.add_model(Box::new(ring));
+    runner.add_model(Box::new(SupervisorModel {
+        ctx: Arc::clone(&ctx),
+        active_handlers: Arc::clone(&active_handlers),
+    }));
 
-    drop(listener);
+    let mut dispatcher = Dispatcher::default();
+    dispatcher.start_model2(event_bridge);
+    let accept_model = UnixAcceptModel::new(
+        ACCEPT_ID_CONTROL,
+        listener,
+        Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Accepted),
+    );
+    dispatcher.start_model(ACCEPT_ID_CONTROL, accept_model);
+
+    let _outcome = runner.run(dispatcher);
+
     drain_active_handlers(&active_handlers, HANDLER_DRAIN_TIMEOUT);
     kill_vmm_if_alive(vmm_pid, &vmm_exited);
     let _ = wait_for_vmm_exit_flag(&vmm_exited, Duration::from_secs(1));

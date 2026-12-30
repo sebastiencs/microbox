@@ -9,4 +9,5 @@ libc = "0.2.192"
 microbox-core = { path = "../microbox-core" }
 serde_json = "1.0.157"
 tema-dbus = { path = "../../../tema/crates/tema-dbus" }
+tema-runner = { path = "../../../tema/crates/tema-runner" }
 thiserror = "2.0.24"

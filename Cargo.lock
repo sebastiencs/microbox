@@ -714,6 +714,7 @@ dependencies = [
  "microbox-core",
  "serde_json",
  "tema-dbus",
+ "tema-runner",
  "thiserror 2.0.27",
 ]
 
