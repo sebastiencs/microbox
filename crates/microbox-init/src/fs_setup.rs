@@ -7,6 +7,7 @@ use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::path::Path;
 
 use microbox_core::{
+    GUEST_DBUS_SOCKET, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR,
     GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, GuestMount,
     GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
 };
@@ -40,11 +41,18 @@ pub fn render_nsswitch() -> &'static str {
 
 /// Builds the child process environment with sandbox defaults plus `cfg.env` overrides.
 pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
+    let portal_enabled = cfg.open_uri || cfg.notifications || cfg.file_chooser;
+    let default_path = if cfg.open_uri {
+        format!("{GUEST_SHIM_BIN_DIR}:{DEFAULT_PATH}")
+    } else {
+        DEFAULT_PATH.to_string()
+    };
+
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), SANDBOX_HOME.to_string());
     env.insert("USER".to_string(), SANDBOX_USER.to_string());
     env.insert("LOGNAME".to_string(), SANDBOX_USER.to_string());
-    env.insert("PATH".to_string(), DEFAULT_PATH.to_string());
+    env.insert("PATH".to_string(), default_path);
     env.insert("TERM".to_string(), DEFAULT_TERM.to_string());
     env.insert("SSL_CERT_FILE".to_string(), FEDORA_CA_BUNDLE.to_string());
 
@@ -58,14 +66,35 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
     }
 
-    if cfg.wayland {
+    if cfg.wayland || cfg.audio || portal_enabled {
         env.insert(
             "XDG_RUNTIME_DIR".to_string(),
             GUEST_XDG_RUNTIME_DIR.to_string(),
         );
+    }
+
+    if cfg.wayland {
         env.insert(
             "WAYLAND_DISPLAY".to_string(),
             GUEST_WAYLAND_DISPLAY.to_string(),
+        );
+    }
+
+    if cfg.audio {
+        env.insert(
+            "PULSE_SERVER".to_string(),
+            format!("unix:{GUEST_PULSE_SOCKET}"),
+        );
+        env.insert(
+            "PULSE_CLIENTCONFIG".to_string(),
+            GUEST_PULSE_CLIENT_CONF.to_string(),
+        );
+    }
+
+    if portal_enabled {
+        env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path={GUEST_DBUS_SOCKET}"),
         );
     }
 
@@ -121,9 +150,12 @@ fn mount_fs(
     Ok(())
 }
 
-fn mount_guest_shares(mounts: &[GuestMount]) -> io::Result<()> {
+fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::Result<()> {
     let newroot = Path::new("/newroot");
     for m in mounts {
+        if m.target.starts_with("/run") != run_targets {
+            continue;
+        }
         let rel = m.target.strip_prefix("/").unwrap_or(&m.target);
         let target = newroot.join(rel);
         fs::create_dir_all(&target)?;
@@ -139,7 +171,16 @@ fn mount_guest_shares(mounts: &[GuestMount]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+fn mount_guest_shares(mounts: &[GuestMount]) -> io::Result<()> {
+    mount_guest_shares_filtered(mounts, false)
+}
+
+/// Mounts virtiofs shares targeting `/run/...` after `/newroot/run` tmpfs is mounted.
+pub fn mount_run_guest_shares(mounts: &[GuestMount]) -> io::Result<()> {
+    mount_guest_shares_filtered(mounts, true)
+}
+
+pub(crate) fn write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     fs::write(path, contents)?;
     fs::set_permissions(path, Permissions::from_mode(mode))
 }
@@ -150,6 +191,41 @@ pub fn stage_wl_proxy_binary(wl_proxy_bytes: &[u8]) -> io::Result<()> {
         Path::new("/newroot/run/microbox-wl-proxy"),
         wl_proxy_bytes,
         0o755,
+    )
+}
+
+/// Stages the multi-call `xdg-open` shim into `/newroot/run/microbox-bin/xdg-open` (`0o755`).
+pub fn stage_xdg_open_shim(init_bytes: &[u8]) -> io::Result<()> {
+    let shim_dir = Path::new("/newroot/run/microbox-bin");
+    fs::create_dir_all(shim_dir)?;
+    fs::set_permissions(shim_dir, Permissions::from_mode(0o755))?;
+    write_mode(&shim_dir.join("xdg-open"), init_bytes, 0o755)
+}
+
+/// Writes PulseAudio client config disabling shared memory (`enable-shm = no`).
+pub fn write_pulse_client_conf() -> io::Result<()> {
+    write_mode(
+        Path::new(GUEST_PULSE_CLIENT_CONF),
+        b"enable-shm = no\n",
+        0o644,
+    )
+}
+
+/// Renders a standalone D-Bus session daemon config listening on `bus_socket`.
+pub fn render_dbus_session_conf(bus_socket: &str) -> String {
+    format!(
+        "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN\"\n \
+         \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+<busconfig>\n  \
+  <type>session</type>\n  \
+  <listen>unix:path={bus_socket}</listen>\n  \
+  <auth>EXTERNAL</auth>\n  \
+  <policy context=\"default\">\n    \
+    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n    \
+    <allow eavesdrop=\"true\"/>\n    \
+    <allow own=\"*\"/>\n  \
+  </policy>\n\
+</busconfig>\n"
     )
 }
 
@@ -586,5 +662,98 @@ mod tests {
             overridden.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-custom")
         );
+    }
+
+    #[test]
+    fn build_child_env_sets_audio_and_portal_vars() {
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: true,
+            network: GuestNetworkConfig::None,
+            wayland: false,
+            gpu: false,
+            clipboard: ClipboardPolicy::FocusedPaste,
+            audio: false,
+            open_uri: false,
+            notifications: false,
+            file_chooser: false,
+        };
+
+        let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(base.get("PATH").map(String::as_str), Some(DEFAULT_PATH));
+        assert!(!base.contains_key("PULSE_SERVER"));
+        assert!(!base.contains_key("PULSE_CLIENTCONFIG"));
+        assert!(!base.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!base.contains_key("XDG_RUNTIME_DIR"));
+
+        cfg.audio = true;
+        let audio_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            audio_env.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(GUEST_XDG_RUNTIME_DIR)
+        );
+        assert_eq!(
+            audio_env.get("PULSE_SERVER").map(String::as_str),
+            Some("unix:/run/user/1000/pulse-native")
+        );
+        assert_eq!(
+            audio_env.get("PULSE_CLIENTCONFIG").map(String::as_str),
+            Some(GUEST_PULSE_CLIENT_CONF)
+        );
+        assert!(!audio_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+
+        cfg.audio = false;
+        cfg.notifications = true;
+        let notify_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            notify_env.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(GUEST_XDG_RUNTIME_DIR)
+        );
+        assert_eq!(
+            notify_env
+                .get("DBUS_SESSION_BUS_ADDRESS")
+                .map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            notify_env.get("PATH").map(String::as_str),
+            Some(DEFAULT_PATH)
+        );
+
+        cfg.notifications = false;
+        cfg.open_uri = true;
+        cfg.env
+            .insert("PULSE_SERVER".to_string(), "unix:/custom/pulse".to_string());
+        cfg.audio = true;
+        let open_uri_env: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            open_uri_env.get("PATH").map(String::as_str),
+            Some("/run/microbox-bin:/usr/local/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            open_uri_env
+                .get("DBUS_SESSION_BUS_ADDRESS")
+                .map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            open_uri_env.get("PULSE_SERVER").map(String::as_str),
+            Some("unix:/custom/pulse")
+        );
+
+        let dbus_conf = render_dbus_session_conf(GUEST_DBUS_SOCKET);
+        assert!(dbus_conf.contains("<type>session</type>"));
+        assert!(dbus_conf.contains("<listen>unix:path=/run/user/1000/bus</listen>"));
+        assert!(dbus_conf.contains("<auth>EXTERNAL</auth>"));
     }
 }

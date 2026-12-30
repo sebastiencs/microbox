@@ -113,6 +113,41 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         ));
     }
 
+    if spec.guest_config.audio != spec.vsock_audio_socket.is_some() {
+        return Err(
+            "vsock_audio_socket must be set if and only if guest_config.audio is enabled"
+                .to_string(),
+        );
+    }
+
+    let portal_enabled = spec.guest_config.open_uri
+        || spec.guest_config.notifications
+        || spec.guest_config.file_chooser;
+    if portal_enabled != spec.vsock_portal_socket.is_some() {
+        return Err(
+            "vsock_portal_socket must be set if and only if a portal bridge is enabled".to_string(),
+        );
+    }
+
+    if spec.guest_config.file_chooser != spec.grants_dir.is_some() {
+        return Err(
+            "grants_dir must be set if and only if guest_config.file_chooser is enabled"
+                .to_string(),
+        );
+    }
+
+    if spec.guest_config.file_chooser
+        && !spec
+            .fs_shares
+            .iter()
+            .any(|share| share.tag == "grants" && share.zero_cache)
+    {
+        return Err(
+            "fs_shares must include a zero_cache \"grants\" share when file_chooser is enabled"
+                .to_string(),
+        );
+    }
+
     Ok(())
 }
 
@@ -204,6 +239,10 @@ fn run(args: Args) -> Result<(), VmmError> {
             fs.set_permission_semantics(krun::PermissionSemantics::LinuxSimplifiedFixedOwner)?;
             fs.set_fixed_owner(uid, gid)?;
         }
+        if share.zero_cache {
+            fs.set_cache_policy(krun::CachePolicy::Never)?;
+            fs.set_cache_timeouts(0, 0)?;
+        }
         devices.add(fs);
     }
 
@@ -224,7 +263,11 @@ fn run(args: Args) -> Result<(), VmmError> {
     devices.add(console_builder.build()?);
     devices.add(krun::RngDevice::new()?);
 
-    if spec.vsock_exec_socket.is_some() || spec.vsock_proxy_socket.is_some() {
+    if spec.vsock_exec_socket.is_some()
+        || spec.vsock_proxy_socket.is_some()
+        || spec.vsock_audio_socket.is_some()
+        || spec.vsock_portal_socket.is_some()
+    {
         let mut vsock =
             krun::VsockDevice::new(microbox_core::VSOCK_GUEST_CID, krun::TsiFlags::empty())?;
         vsock.set_proxy_limit(microbox_core::VSOCK_PROXY_LIMIT);
@@ -234,6 +277,12 @@ fn run(args: Args) -> Result<(), VmmError> {
         }
         if let Some(ref proxy_sock) = spec.vsock_proxy_socket {
             vsock.add_unix_port(microbox_core::VSOCK_PROXY_PORT, proxy_sock, false);
+        }
+        if let Some(ref audio_sock) = spec.vsock_audio_socket {
+            vsock.add_unix_port(microbox_core::VSOCK_AUDIO_PORT, audio_sock, false);
+        }
+        if let Some(ref portal_sock) = spec.vsock_portal_socket {
+            vsock.add_unix_port(microbox_core::VSOCK_PORTAL_PORT, portal_sock, false);
         }
         devices.add(vsock);
     }
@@ -533,6 +582,87 @@ mod tests {
         gpu_and_wayland.guest_config.gpu = true;
         gpu_and_wayland.gpu_drm = true;
         assert!(validate_vmm_launch_spec(&gpu_and_wayland).is_ok());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_enforces_desktop_bridge_invariants() {
+        let audio_sock = PathBuf::from("/tmp/test.audio");
+        let portal_sock = PathBuf::from("/tmp/test.portal");
+        let grants_dir = PathBuf::from("/tmp/test.grants");
+
+        // Audio symmetry.
+        let mut audio_missing_sock = sample_spec();
+        audio_missing_sock.guest_config.audio = true;
+        assert!(validate_vmm_launch_spec(&audio_missing_sock).is_err());
+
+        let mut audio_extra_sock = sample_spec();
+        audio_extra_sock.vsock_audio_socket = Some(audio_sock.clone());
+        assert!(validate_vmm_launch_spec(&audio_extra_sock).is_err());
+
+        let mut audio_valid = sample_spec();
+        audio_valid.guest_config.audio = true;
+        audio_valid.vsock_audio_socket = Some(audio_sock.clone());
+        assert!(validate_vmm_launch_spec(&audio_valid).is_ok());
+
+        // Portal symmetry.
+        let mut portal_extra_sock = sample_spec();
+        portal_extra_sock.vsock_portal_socket = Some(portal_sock.clone());
+        assert!(validate_vmm_launch_spec(&portal_extra_sock).is_err());
+
+        let mut open_uri_missing_sock = sample_spec();
+        open_uri_missing_sock.guest_config.open_uri = true;
+        assert!(validate_vmm_launch_spec(&open_uri_missing_sock).is_err());
+
+        let mut notifications_missing_sock = sample_spec();
+        notifications_missing_sock.guest_config.notifications = true;
+        assert!(validate_vmm_launch_spec(&notifications_missing_sock).is_err());
+
+        let mut open_uri_valid = sample_spec();
+        open_uri_valid.guest_config.open_uri = true;
+        open_uri_valid.vsock_portal_socket = Some(portal_sock.clone());
+        assert!(validate_vmm_launch_spec(&open_uri_valid).is_ok());
+
+        // File chooser + zero-cache grants symmetry.
+        let mut fc_missing_all = sample_spec();
+        fc_missing_all.guest_config.file_chooser = true;
+        assert!(validate_vmm_launch_spec(&fc_missing_all).is_err());
+
+        let mut grants_without_fc = sample_spec();
+        grants_without_fc.grants_dir = Some(grants_dir.clone());
+        assert!(validate_vmm_launch_spec(&grants_without_fc).is_err());
+
+        let mut fc_missing_grants_dir = sample_spec();
+        fc_missing_grants_dir.guest_config.file_chooser = true;
+        fc_missing_grants_dir.vsock_portal_socket = Some(portal_sock.clone());
+        assert!(validate_vmm_launch_spec(&fc_missing_grants_dir).is_err());
+
+        let mut fc_missing_grants_share = sample_spec();
+        fc_missing_grants_share.guest_config.file_chooser = true;
+        fc_missing_grants_share.vsock_portal_socket = Some(portal_sock.clone());
+        fc_missing_grants_share.grants_dir = Some(grants_dir.clone());
+        assert!(validate_vmm_launch_spec(&fc_missing_grants_share).is_err());
+
+        let mut fc_cached_grants_share = fc_missing_grants_share.clone();
+        fc_cached_grants_share.fs_shares.push(VmmFsShare {
+            tag: "grants".to_string(),
+            host_path: grants_dir.clone(),
+            read_only: false,
+            fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+            zero_cache: false,
+        });
+        assert!(validate_vmm_launch_spec(&fc_cached_grants_share).is_err());
+
+        let mut fc_valid = fc_missing_grants_share;
+        fc_valid.fs_shares.push(VmmFsShare {
+            tag: "grants".to_string(),
+            host_path: grants_dir,
+            read_only: false,
+            fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+            zero_cache: true,
+        });
+        fc_valid.guest_config.audio = true;
+        fc_valid.vsock_audio_socket = Some(audio_sock);
+        assert!(validate_vmm_launch_spec(&fc_valid).is_ok());
     }
 
     #[test]
