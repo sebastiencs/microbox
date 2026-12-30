@@ -372,6 +372,31 @@ impl InterfaceHandler<PortalState> for SettingsHandler {
     fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
         BTreeMap::from([("version".to_string(), Value::Uint32(2))])
     }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(
+            "    <method name=\"ReadAll\">\n\
+                 <arg name=\"namespaces\" type=\"as\" direction=\"in\"/>\n\
+                 <arg name=\"value\" type=\"a{sa{sv}}\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"Read\">\n\
+                 <arg name=\"namespace\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"key\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"value\" type=\"v\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"ReadOne\">\n\
+                 <arg name=\"namespace\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"key\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"value\" type=\"v\" direction=\"out\"/>\n\
+               </method>\n\
+               <signal name=\"SettingChanged\">\n\
+                 <arg name=\"namespace\" type=\"s\"/>\n\
+                 <arg name=\"key\" type=\"s\"/>\n\
+                 <arg name=\"value\" type=\"v\"/>\n\
+               </signal>\n\
+               <property name=\"version\" type=\"u\" access=\"read\"/>",
+        )
+    }
 }
 
 fn find_option<'a>(options: &'a [Value], target_key: &str) -> Option<&'a Value> {
@@ -532,6 +557,34 @@ impl InterfaceHandler<PortalState> for NotificationsHandler {
             _ => CallOutcome::UnknownMethod,
         }
     }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(
+            "    <method name=\"GetCapabilities\">\n\
+                 <arg name=\"capabilities\" type=\"as\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"GetServerInformation\">\n\
+                 <arg name=\"name\" type=\"s\" direction=\"out\"/>\n\
+                 <arg name=\"vendor\" type=\"s\" direction=\"out\"/>\n\
+                 <arg name=\"version\" type=\"s\" direction=\"out\"/>\n\
+                 <arg name=\"spec_version\" type=\"s\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"Notify\">\n\
+                 <arg name=\"app_name\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"replaces_id\" type=\"u\" direction=\"in\"/>\n\
+                 <arg name=\"app_icon\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"summary\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"body\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"actions\" type=\"as\" direction=\"in\"/>\n\
+                 <arg name=\"hints\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"expire_timeout\" type=\"i\" direction=\"in\"/>\n\
+                 <arg name=\"id\" type=\"u\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"CloseNotification\">\n\
+                 <arg name=\"id\" type=\"u\" direction=\"in\"/>\n\
+               </method>",
+        )
+    }
 }
 
 struct OpenUriHandler;
@@ -616,6 +669,18 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
 
     fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
         BTreeMap::from([("version".to_string(), Value::Uint32(4))])
+    }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(
+            "    <method name=\"OpenURI\">\n\
+                 <arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"uri\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <property name=\"version\" type=\"u\" access=\"read\"/>",
+        )
     }
 }
 
@@ -739,6 +804,24 @@ impl InterfaceHandler<PortalState> for FileChooserHandler {
 
     fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
         BTreeMap::from([("version".to_string(), Value::Uint32(3))])
+    }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(
+            "    <method name=\"OpenFile\">\n\
+                 <arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"title\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"SaveFile\">\n\
+                 <arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"title\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <property name=\"version\" type=\"u\" access=\"read\"/>",
+        )
     }
 }
 
