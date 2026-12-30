@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -6,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use microbox_core::{
     GUEST_GRANTS_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
-    GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess,
-    NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, ThemeSnapshot,
-    VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    GUEST_SHIM_BIN_DIR, GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount, GuestNetworkConfig,
+    MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID,
+    ThemeSnapshot, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -271,6 +272,70 @@ pub fn ensure_machine_id(state_dir: &Path) -> Result<String, SupervisorError> {
     Ok(machine_id)
 }
 
+fn merge_colon_paths(prefixes: &[&str], existing: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for &entry in prefixes {
+        if !entry.is_empty() && !parts.contains(&entry) {
+            parts.push(entry);
+        }
+    }
+    if let Some(existing) = existing {
+        for entry in existing.split(':') {
+            if !entry.is_empty() && !parts.contains(&entry) {
+                parts.push(entry);
+            }
+        }
+    }
+    parts.join(":")
+}
+
+fn build_flatpak_env(
+    profile: &Profile,
+    fp: &crate::flatpak::ResolvedFlatpak,
+) -> BTreeMap<String, String> {
+    let mut env = fp.env.clone();
+
+    let mut path_prefixes: Vec<&str> = Vec::new();
+    if profile.open_uri {
+        path_prefixes.push(GUEST_SHIM_BIN_DIR);
+    }
+    path_prefixes.extend_from_slice(&["/app/bin", "/usr/bin", "/bin"]);
+    env.insert(
+        "PATH".to_string(),
+        merge_colon_paths(&path_prefixes, fp.env.get("PATH").map(String::as_str)),
+    );
+
+    let mut ld_prefixes: Vec<&str> = vec!["/app/lib"];
+    if fp.gl_default_files.is_some() {
+        ld_prefixes.push("/usr/lib/x86_64-linux-gnu/GL/default/lib");
+    }
+    env.insert(
+        "LD_LIBRARY_PATH".to_string(),
+        merge_colon_paths(
+            &ld_prefixes,
+            fp.env.get("LD_LIBRARY_PATH").map(String::as_str),
+        ),
+    );
+
+    let mut xdg_prefixes: Vec<&str> = Vec::new();
+    if profile.user_themes || profile.user_fonts {
+        xdg_prefixes.push(GUEST_USER_SHARE_DIR);
+    }
+    xdg_prefixes.extend_from_slice(&["/app/share", "/usr/share"]);
+    env.insert(
+        "XDG_DATA_DIRS".to_string(),
+        merge_colon_paths(
+            &xdg_prefixes,
+            fp.env.get("XDG_DATA_DIRS").map(String::as_str),
+        ),
+    );
+
+    for (key, val) in &profile.env {
+        env.insert(key.clone(), val.clone());
+    }
+    env
+}
+
 /// Builds the complete [`VmmLaunchSpec`] for `microbox-vmm` from a validated [`Profile`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_launch_spec(
@@ -293,6 +358,7 @@ pub fn build_launch_spec(
     host_theme: Option<ThemeSnapshot>,
     portal_binary_path: Option<PathBuf>,
     host_user_share: &HostUserSharePaths,
+    flatpak: Option<&crate::flatpak::ResolvedFlatpak>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -303,52 +369,111 @@ pub fn build_launch_spec(
 
     match &profile.rootfs {
         RootfsMode::HostFiltered => {
-            let usr_path = PathBuf::from("/usr");
-            require_host_dir(&usr_path)?;
-            fs_shares.push(VmmFsShare {
-                tag: "usr".to_string(),
-                host_path: usr_path.clone(),
-                read_only: true,
-                fixed_owner: Some((0, 0)),
-                zero_cache: false,
-            });
-            guest_mounts.push(GuestMount {
-                tag: "usr".to_string(),
-                target: usr_path,
-                read_only: true,
-                nosuid: true,
-            });
+            if let Some(fp) = flatpak {
+                require_host_dir(&fp.runtime_files)?;
+                require_host_dir(&fp.app_files)?;
+                if let Some(ref gl) = fp.gl_default_files {
+                    require_host_dir(gl)?;
+                }
 
-            for (tag, host_opt, guest_target) in [
-                ("pki-ca-trust", &host_etc.pki_ca_trust, "/etc/pki/ca-trust"),
-                (
-                    "pki-tls-certs",
-                    &host_etc.pki_tls_certs,
-                    "/etc/pki/tls/certs",
-                ),
-                ("etc-fonts", &host_etc.fonts, "/etc/fonts"),
-            ] {
-                if let Some(host_path) = host_opt {
+                fs_shares.push(VmmFsShare {
+                    tag: "usr".to_string(),
+                    host_path: fp.runtime_files.clone(),
+                    read_only: true,
+                    fixed_owner: Some((0, 0)),
+                    zero_cache: false,
+                });
+                guest_mounts.push(GuestMount {
+                    tag: "usr".to_string(),
+                    target: PathBuf::from("/usr"),
+                    read_only: true,
+                    nosuid: true,
+                });
+
+                fs_shares.push(VmmFsShare {
+                    tag: "flatpak_app".to_string(),
+                    host_path: fp.app_files.clone(),
+                    read_only: true,
+                    fixed_owner: Some((0, 0)),
+                    zero_cache: false,
+                });
+                guest_mounts.push(GuestMount {
+                    tag: "flatpak_app".to_string(),
+                    target: PathBuf::from("/app"),
+                    read_only: true,
+                    nosuid: true,
+                });
+
+                if let Some(ref gl) = fp.gl_default_files {
                     fs_shares.push(VmmFsShare {
-                        tag: tag.to_string(),
-                        host_path: host_path.clone(),
+                        tag: "flatpak_gl".to_string(),
+                        host_path: gl.clone(),
                         read_only: true,
                         fixed_owner: Some((0, 0)),
                         zero_cache: false,
                     });
                     guest_mounts.push(GuestMount {
-                        tag: tag.to_string(),
-                        target: PathBuf::from(guest_target),
+                        tag: "flatpak_gl".to_string(),
+                        target: PathBuf::from("/usr/lib/x86_64-linux-gnu/GL/default"),
                         read_only: true,
                         nosuid: true,
                     });
                 }
-            }
 
-            ld_so_cache_path = host_etc.ld_so_cache.clone();
-            timezone_link = host_timezone_link;
+                timezone_link = host_timezone_link;
+            } else {
+                let usr_path = PathBuf::from("/usr");
+                require_host_dir(&usr_path)?;
+                fs_shares.push(VmmFsShare {
+                    tag: "usr".to_string(),
+                    host_path: usr_path.clone(),
+                    read_only: true,
+                    fixed_owner: Some((0, 0)),
+                    zero_cache: false,
+                });
+                guest_mounts.push(GuestMount {
+                    tag: "usr".to_string(),
+                    target: usr_path,
+                    read_only: true,
+                    nosuid: true,
+                });
+
+                for (tag, host_opt, guest_target) in [
+                    ("pki-ca-trust", &host_etc.pki_ca_trust, "/etc/pki/ca-trust"),
+                    (
+                        "pki-tls-certs",
+                        &host_etc.pki_tls_certs,
+                        "/etc/pki/tls/certs",
+                    ),
+                    ("etc-fonts", &host_etc.fonts, "/etc/fonts"),
+                ] {
+                    if let Some(host_path) = host_opt {
+                        fs_shares.push(VmmFsShare {
+                            tag: tag.to_string(),
+                            host_path: host_path.clone(),
+                            read_only: true,
+                            fixed_owner: Some((0, 0)),
+                            zero_cache: false,
+                        });
+                        guest_mounts.push(GuestMount {
+                            tag: tag.to_string(),
+                            target: PathBuf::from(guest_target),
+                            read_only: true,
+                            nosuid: true,
+                        });
+                    }
+                }
+
+                ld_so_cache_path = host_etc.ld_so_cache.clone();
+                timezone_link = host_timezone_link;
+            }
         }
         RootfsMode::Custom(rootfs_path) => {
+            if flatpak.is_some() {
+                return Err(SupervisorError::Protocol(
+                    "flatpak cannot be combined with a custom rootfs".to_string(),
+                ));
+            }
             require_host_dir(rootfs_path)?;
             // `rootfs` is mounted as `/newroot` directly by guest init, so it goes only in `fs_shares`.
             fs_shares.push(VmmFsShare {
@@ -515,6 +640,11 @@ pub fn build_launch_spec(
         (None, None)
     };
 
+    let guest_env = match flatpak {
+        Some(fp) => build_flatpak_env(profile, fp),
+        None => profile.env.clone(),
+    };
+
     let guest_config = GuestLaunchConfig {
         rootfs_mode: profile.rootfs.clone(),
         hostname: profile.name.clone(),
@@ -524,7 +654,7 @@ pub fn build_launch_spec(
             .workdir
             .clone()
             .unwrap_or_else(|| PathBuf::from(SANDBOX_HOME)),
-        env: profile.env.clone(),
+        env: guest_env,
         uid: SANDBOX_UID,
         gid: SANDBOX_GID,
         mounts: guest_mounts,
@@ -737,6 +867,7 @@ mod tests {
             vcpus: 4,
             memory_mib: 4096,
             rootfs: RootfsMode::HostFiltered,
+            flatpak: None,
             home: Some(home.clone()),
             mounts: vec![
                 // Intentionally nested before parent to test sorting.
@@ -795,6 +926,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("build HostFiltered spec");
 
@@ -891,6 +1023,7 @@ mod tests {
             vcpus: 2,
             memory_mib: 1024,
             rootfs: RootfsMode::Custom(rootfs.clone()),
+            flatpak: None,
             home: Some(home.clone()),
             mounts: Vec::new(),
             env: BTreeMap::new(),
@@ -937,6 +1070,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -1008,6 +1142,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -1026,6 +1161,7 @@ mod tests {
             vcpus: 2,
             memory_mib: 512,
             rootfs: RootfsMode::HostFiltered,
+            flatpak: None,
             home: Some(home.clone()),
             mounts: Vec::new(),
             env: BTreeMap::new(),
@@ -1064,6 +1200,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .unwrap();
 
@@ -1127,6 +1264,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1151,6 +1289,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("internet spec");
         assert_eq!(
@@ -1197,6 +1336,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1221,6 +1361,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("allowlist spec");
         assert_eq!(
@@ -1274,6 +1415,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1299,6 +1441,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1324,6 +1467,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1349,6 +1493,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1373,6 +1518,7 @@ mod tests {
             None,
             Some(portal_bin.clone()),
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("wayland enabled spec");
         assert!(enabled_spec.guest_config.wayland);
@@ -1411,6 +1557,7 @@ mod tests {
             None,
             Some(portal_bin),
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
@@ -1446,6 +1593,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("wayland disabled spec");
         assert!(!disabled_spec.guest_config.wayland);
@@ -1506,6 +1654,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1530,6 +1679,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1554,6 +1704,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1578,6 +1729,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1606,6 +1758,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1630,6 +1783,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1654,6 +1808,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1678,6 +1833,7 @@ mod tests {
                 None,
                 Some(portal_bin.clone()),
                 &HostUserSharePaths::default(),
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1702,6 +1858,7 @@ mod tests {
             None,
             Some(portal_bin.clone()),
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("desktop bridges spec");
 
@@ -1777,6 +1934,7 @@ mod tests {
             Some(sample_theme.clone()),
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("headless spec drops theme");
         assert_eq!(headless_spec.guest_config.theme, None);
@@ -1804,6 +1962,7 @@ mod tests {
             Some(sample_theme.clone()),
             Some(PathBuf::from("/opt/microbox/microbox-portal")),
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("wayland spec attaches theme");
         assert_eq!(wayland_spec.guest_config.theme, Some(sample_theme));
@@ -1852,6 +2011,7 @@ mod tests {
             None,
             None,
             &host_user_share,
+            None,
         )
         .expect("user share enabled spec");
 
@@ -1907,6 +2067,7 @@ mod tests {
             None,
             None,
             &host_user_share,
+            None,
         )
         .expect("user share disabled spec");
         assert!(!disabled_spec.guest_config.user_fonts);
@@ -1948,6 +2109,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
         )
         .expect("missing host user share dirs skipped cleanly");
         assert!(
@@ -1955,6 +2117,159 @@ mod tests {
                 .fs_shares
                 .iter()
                 .any(|s| s.tag.starts_with("user-"))
+        );
+    }
+
+    #[test]
+    fn build_launch_spec_wires_flatpak_shares_and_env() {
+        let tmp = TempDir::new("flatpak-spec");
+        let home = tmp.path().join("home");
+        let app_files = tmp.path().join("app/files");
+        let runtime_files = tmp.path().join("runtime/files");
+        let gl_files = tmp.path().join("gl/files");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&app_files).unwrap();
+        fs::create_dir_all(&runtime_files).unwrap();
+        fs::create_dir_all(&gl_files).unwrap();
+
+        let mut fp_env = BTreeMap::new();
+        fp_env.insert("APP_VAR".to_string(), "from_metadata".to_string());
+        fp_env.insert("USER_OVERRIDDEN".to_string(), "from_metadata".to_string());
+        fp_env.insert("PATH".to_string(), "/app/extra/bin:/usr/bin".to_string());
+        fp_env.insert("LD_LIBRARY_PATH".to_string(), "/app/custom/lib".to_string());
+        fp_env.insert("XDG_DATA_DIRS".to_string(), "/app/extra/share".to_string());
+
+        let resolved = crate::flatpak::ResolvedFlatpak {
+            app_id: "com.spotify.Client".to_string(),
+            app_files: app_files.clone(),
+            runtime_files: runtime_files.clone(),
+            gl_default_files: Some(gl_files.clone()),
+            command: "spotify".to_string(),
+            env: fp_env,
+        };
+
+        let mut profile = Profile::with_defaults("spotify");
+        profile.flatpak = Some("com.spotify.Client".to_string());
+        profile.command = vec!["spotify".to_string()];
+        profile.network = NetworkMode::None;
+        profile.open_uri = true;
+        profile.user_themes = true;
+        profile
+            .env
+            .insert("USER_OVERRIDDEN".to_string(), "from_profile".to_string());
+
+        let host_etc = HostEtcPaths {
+            pki_ca_trust: Some(PathBuf::from("/etc/pki/ca-trust")),
+            pki_tls_certs: Some(PathBuf::from("/etc/pki/tls/certs")),
+            fonts: Some(PathBuf::from("/etc/fonts")),
+            ld_so_cache: Some(PathBuf::from("/etc/ld.so.cache")),
+        };
+
+        let spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            Some("/usr/share/zoneinfo/UTC".to_string()),
+            &host_etc,
+            true,
+            Some(tmp.path().join("spotify.vsock")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(tmp.path().join("spotify.portal")),
+            None,
+            None,
+            Some(PathBuf::from("/opt/microbox/microbox-portal")),
+            &HostUserSharePaths::default(),
+            Some(&resolved),
+        )
+        .expect("flatpak spec builds");
+
+        assert_eq!(spec.ld_so_cache_path, None);
+        assert!(!spec.guest_config.has_ld_so_cache);
+
+        for omitted_tag in ["pki-ca-trust", "pki-tls-certs", "etc-fonts"] {
+            assert!(!spec.fs_shares.iter().any(|s| s.tag == omitted_tag));
+            assert!(
+                !spec
+                    .guest_config
+                    .mounts
+                    .iter()
+                    .any(|m| m.tag == omitted_tag)
+            );
+        }
+
+        let usr_share = spec.fs_shares.iter().find(|s| s.tag == "usr").unwrap();
+        assert_eq!(usr_share.host_path, runtime_files);
+        assert!(usr_share.read_only);
+        let usr_mount = spec
+            .guest_config
+            .mounts
+            .iter()
+            .find(|m| m.tag == "usr")
+            .unwrap();
+        assert_eq!(usr_mount.target, PathBuf::from("/usr"));
+        assert!(usr_mount.read_only);
+        assert!(usr_mount.nosuid);
+
+        let app_share = spec
+            .fs_shares
+            .iter()
+            .find(|s| s.tag == "flatpak_app")
+            .unwrap();
+        assert_eq!(app_share.host_path, app_files);
+        assert!(app_share.read_only);
+        let app_mount = spec
+            .guest_config
+            .mounts
+            .iter()
+            .find(|m| m.tag == "flatpak_app")
+            .unwrap();
+        assert_eq!(app_mount.target, PathBuf::from("/app"));
+        assert!(app_mount.read_only);
+        assert!(app_mount.nosuid);
+
+        let gl_share = spec
+            .fs_shares
+            .iter()
+            .find(|s| s.tag == "flatpak_gl")
+            .unwrap();
+        assert_eq!(gl_share.host_path, gl_files);
+        assert!(gl_share.read_only);
+        let gl_mount = spec
+            .guest_config
+            .mounts
+            .iter()
+            .find(|m| m.tag == "flatpak_gl")
+            .unwrap();
+        assert_eq!(
+            gl_mount.target,
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/GL/default")
+        );
+        assert!(gl_mount.read_only);
+        assert!(gl_mount.nosuid);
+
+        let env = &spec.guest_config.env;
+        assert_eq!(env.get("APP_VAR").map(String::as_str), Some("from_metadata"));
+        assert_eq!(
+            env.get("USER_OVERRIDDEN").map(String::as_str),
+            Some("from_profile")
+        );
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/run/microbox-bin:/app/bin:/usr/bin:/bin:/app/extra/bin")
+        );
+        assert_eq!(
+            env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some("/app/lib:/usr/lib/x86_64-linux-gnu/GL/default/lib:/app/custom/lib")
+        );
+        assert_eq!(
+            env.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/run/microbox-user-share:/app/share:/usr/share:/app/extra/share")
         );
     }
 }

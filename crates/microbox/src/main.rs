@@ -1,5 +1,6 @@
 mod audio_bridge;
 mod desktop;
+mod flatpak;
 mod net_pasta;
 mod net_proxy;
 mod portal_bridge;
@@ -24,12 +25,12 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
     ClipboardPolicy, ExplicitProfileFields, GpuBackend, NetworkMode, Profile, ProfileError,
-    SANDBOX_HOME, SessionInfo, VmmLaunchSpec, apply_desktop_preset, default_home_dir,
+    RootfsMode, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, apply_desktop_preset, default_home_dir,
     default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
     parse_profile_kdl_with_explicit, profile_audio_path, profile_grants_dir, profile_log_path,
     profile_passt_path, profile_portal_path, profile_proxy_path, profile_socket_path,
-    profile_vsock_path, profile_wayland_path, validate_normalized_abs_path, validate_profile,
-    validate_profile_name,
+    profile_vsock_path, profile_wayland_path, validate_flatpak_app_id,
+    validate_normalized_abs_path, validate_profile, validate_profile_name,
 };
 
 use crate::session_client::{
@@ -123,6 +124,10 @@ impl From<CliGpuBackend> for GpuBackend {
 struct RunArgs {
     /// Profile name (loads ~/.config/microbox/profiles/<profile>.kdl if present).
     profile: String,
+
+    /// Run an installed Flatpak app (e.g. `com.spotify.Client`) inside the sandbox.
+    #[arg(long, value_name = "APP_ID")]
+    flatpak: Option<String>,
 
     /// Mount a host directory into the guest (<host>:<guest>[:ro|:rw]).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro|:rw]")]
@@ -346,7 +351,7 @@ fn load_or_synthesize_profile(
     match fs::read_to_string(&profile_path) {
         Ok(contents) => Ok(parse_profile_kdl_with_explicit(&args.profile, &contents)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if args.cmd.is_empty() || args.stage_files {
+            if (args.cmd.is_empty() || args.stage_files) && args.flatpak.is_none() {
                 return Err(SupervisorError::Io {
                     context: format!(
                         "read profile `{}` (pass `-- <cmd...>` to run without a profile file)",
@@ -597,6 +602,7 @@ fn stage_cli_files(
 
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let passed_boot_overrides = args.desktop
+        || args.flatpak.is_some()
         || args.vcpus.is_some()
         || args.memory.is_some()
         || !args.mounts.is_empty()
@@ -678,11 +684,31 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.xwayland {
         profile.xwayland = true;
     }
+    if let Some(flatpak) = args.flatpak {
+        profile.flatpak = Some(flatpak);
+    }
     let mut files_to_stage = args.grants;
     if args.stage_files {
         files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
     } else if !args.cmd.is_empty() {
         profile.command = args.cmd;
+    }
+
+    let mut resolved_flatpak = None;
+    if let Some(ref app_id) = profile.flatpak {
+        validate_flatpak_app_id(app_id)?;
+        if matches!(profile.rootfs, RootfsMode::Custom(_)) {
+            return Err(ProfileError::InvalidValue {
+                field: "flatpak",
+                reason: "flatpak cannot be combined with a custom rootfs".to_string(),
+            }
+            .into());
+        }
+        let resolved = flatpak::resolve_flatpak_app(app_id)?;
+        if profile.command.is_empty() {
+            profile.command = vec![resolved.command.clone()];
+        }
+        resolved_flatpak = Some(resolved);
     }
 
     validate_profile(&profile)?;
@@ -712,7 +738,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --desktop/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
+                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
                 profile.name
             );
         }
@@ -807,6 +833,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         host_theme,
         portal_bin,
         &host_user_share,
+        resolved_flatpak.as_ref(),
     )?;
 
     spawn_detached_supervisor(
@@ -961,6 +988,8 @@ mod tests {
             "microbox",
             "run",
             "devbox",
+            "--flatpak",
+            "com.spotify.Client",
             "--mount",
             "/tmp/a:/workspace:ro",
             "--workdir",
@@ -1004,6 +1033,7 @@ mod tests {
             panic!("expected Commands::Run");
         };
         assert_eq!(args.profile, "devbox");
+        assert_eq!(args.flatpak.as_deref(), Some("com.spotify.Client"));
         assert_eq!(args.mounts, vec!["/tmp/a:/workspace:ro"]);
         assert_eq!(args.workdir, Some(PathBuf::from("/workspace")));
         assert_eq!(args.vcpus, Some(4));

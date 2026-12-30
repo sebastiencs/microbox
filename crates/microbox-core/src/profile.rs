@@ -90,6 +90,7 @@ pub struct Profile {
     pub vcpus: u8,          // default: 2, bounds: 1..=255
     pub memory_mib: u32,    // default: 2048, bounds: 128..=u32::MAX
     pub rootfs: RootfsMode, // default: HostFiltered
+    pub flatpak: Option<String>,
     pub home: Option<PathBuf>,
     pub mounts: Vec<MountSpec>,
     pub env: BTreeMap<String, String>,
@@ -119,6 +120,7 @@ impl Profile {
             vcpus: DEFAULT_VCPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
             rootfs: RootfsMode::HostFiltered,
+            flatpak: None,
             home: None,
             mounts: Vec::new(),
             env: BTreeMap::new(),
@@ -310,6 +312,28 @@ pub fn parse_mount_arg(raw: &str) -> Result<MountSpec, ProfileError> {
     })
 }
 
+/// Validates a Flatpak application ID (non-empty, `<= 255` bytes, contains `.`, no leading/trailing `.`, no `..`, only `[A-Za-z0-9._-]`).
+pub fn validate_flatpak_app_id(app_id: &str) -> Result<(), ProfileError> {
+    if app_id.is_empty()
+        || app_id.len() > 255
+        || !app_id.contains('.')
+        || app_id.starts_with('.')
+        || app_id.ends_with('.')
+        || app_id.contains("..")
+        || !app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ProfileError::InvalidValue {
+            field: "flatpak",
+            reason: format!(
+                "invalid flatpak app id `{app_id}` (expected reverse-DNS identifier like `com.example.App`)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Validates a lowercase host or wildcard-subdomain allowlist pattern (e.g. `api.anthropic.com` or `*.github.com`).
 pub fn validate_allow_host_pattern(pattern: &str) -> Result<(), ProfileError> {
     let suffix = pattern.strip_prefix("*.").unwrap_or(pattern);
@@ -371,6 +395,16 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
 
     if let RootfsMode::Custom(ref rootfs) = profile.rootfs {
         validate_normalized_abs_path(rootfs, "rootfs")?;
+    }
+
+    if let Some(ref app_id) = profile.flatpak {
+        validate_flatpak_app_id(app_id)?;
+        if matches!(profile.rootfs, RootfsMode::Custom(_)) {
+            return Err(ProfileError::InvalidValue {
+                field: "flatpak",
+                reason: "flatpak cannot be combined with a custom rootfs".to_string(),
+            });
+        }
     }
 
     if let Some(ref home) = profile.home {
@@ -787,10 +821,10 @@ mod kdl_parser {
         for node in doc.nodes() {
             let directive = node.name().value();
             match directive {
-                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "desktop" | "wayland" | "gpu" | "gpu-backend" | "clipboard" | "audio"
-                | "microphone" | "open-uri" | "notifications" | "file-chooser" | "user-fonts"
-                | "user-themes" | "xwayland" => {
+                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "flatpak" | "home"
+                | "network" | "desktop" | "wayland" | "gpu" | "gpu-backend" | "clipboard"
+                | "audio" | "microphone" | "open-uri" | "notifications" | "file-chooser"
+                | "user-fonts" | "user-themes" | "xwayland" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -838,6 +872,11 @@ mod kdl_parser {
                                 validate_normalized_abs_path(&path, "rootfs")?;
                                 profile.rootfs = RootfsMode::Custom(path);
                             }
+                        }
+                        "flatpak" => {
+                            let val = single_string_arg(node, "flatpak")?;
+                            validate_flatpak_app_id(val)?;
+                            profile.flatpak = Some(val.to_string());
                         }
                         "home" => {
                             let path = PathBuf::from(single_string_arg(node, "home")?);
@@ -1010,6 +1049,7 @@ mod tests {
         assert_eq!(minimal.vcpus, 2);
         assert_eq!(minimal.memory_mib, 2048);
         assert_eq!(minimal.rootfs, RootfsMode::HostFiltered);
+        assert_eq!(minimal.flatpak, None);
         assert_eq!(minimal.home, None);
         assert!(minimal.mounts.is_empty());
         assert!(minimal.env.is_empty());
@@ -1580,5 +1620,76 @@ mod tests {
                 "expected InvalidValue for `{bad}`, got {err:?}"
             );
         }
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_flatpak_directive_and_validation() {
+        let mut p = parse_profile_kdl(
+            "spotify",
+            r#"
+                flatpak "com.spotify.Client"
+                desktop #true
+            "#,
+        )
+        .expect("flatpak KDL parses");
+        assert_eq!(p.flatpak.as_deref(), Some("com.spotify.Client"));
+        assert!(p.command.is_empty());
+
+        p.command = vec!["spotify".to_string()];
+        validate_profile(&p).expect("flatpak with HostFiltered validates");
+
+        let dup = parse_profile_kdl(
+            "dup",
+            "flatpak \"com.spotify.Client\"\nflatpak \"org.gimp.GIMP\"",
+        )
+        .unwrap_err();
+        assert!(matches!(dup, ProfileError::DuplicateDirective(ref d) if d == "flatpak"));
+
+        let too_long = format!("com.{}", "a".repeat(252));
+        assert_eq!(too_long.len(), 256);
+        for bad_id in [
+            "",
+            "nodot",
+            ".leading.dot",
+            "trailing.dot.",
+            "double..dot",
+            "bad/slash",
+            "bad space",
+            "com.example.App$",
+            &too_long,
+        ] {
+            assert!(
+                matches!(
+                    validate_flatpak_app_id(bad_id),
+                    Err(ProfileError::InvalidValue {
+                        field: "flatpak",
+                        ..
+                    })
+                ),
+                "expected InvalidValue for `{bad_id}`"
+            );
+            let kdl_err = parse_profile_kdl("bad", &format!("flatpak \"{bad_id}\"")).unwrap_err();
+            assert!(matches!(
+                kdl_err,
+                ProfileError::InvalidValue {
+                    field: "flatpak",
+                    ..
+                }
+            ));
+        }
+
+        let mut custom_combo = Profile::with_defaults("combo");
+        custom_combo.command = vec!["spotify".to_string()];
+        custom_combo.flatpak = Some("com.spotify.Client".to_string());
+        custom_combo.rootfs = RootfsMode::Custom(PathBuf::from("/var/lib/microbox/alpine"));
+        let err = validate_profile(&custom_combo).unwrap_err();
+        assert!(matches!(
+            err,
+            ProfileError::InvalidValue {
+                field: "flatpak",
+                ..
+            }
+        ));
     }
 }
