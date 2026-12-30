@@ -1,0 +1,828 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::spec::SANDBOX_HOME;
+
+const MIN_VCPUS: u8 = 1;
+const MAX_VCPUS: u8 = 64;
+const DEFAULT_VCPUS: u8 = 2;
+
+const MIN_MEMORY_MIB: u32 = 128;
+const MAX_MEMORY_MIB: u32 = 65_536;
+const DEFAULT_MEMORY_MIB: u32 = 2048;
+
+const RESERVED_MOUNT_PREFIXES: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev", "/tmp", "/run",
+    "/newroot", "/oldroot",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("KDL parse error: {0}")]
+    KdlParse(String),
+    #[error("unknown profile directive `{0}`")]
+    UnknownDirective(String),
+    #[error("duplicate profile directive `{0}`")]
+    DuplicateDirective(String),
+    #[error("invalid value for `{field}`: {reason}")]
+    InvalidValue { field: &'static str, reason: String },
+    #[error("invalid mount specification `{raw}`: {reason}")]
+    InvalidMount { raw: String, reason: String },
+    #[error("duplicate guest mount target `{0}`")]
+    DuplicateMountTarget(PathBuf),
+    #[error("reserved guest mount target `{0}`")]
+    ReservedMountTarget(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountAccess {
+    Ro,
+    Rw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountSpec {
+    pub host: PathBuf,
+    pub guest: PathBuf,
+    pub access: MountAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RootfsMode {
+    HostFiltered,
+    Custom(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkMode {
+    None,
+    Internet,
+    Allowlist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub command: Vec<String>,
+    pub workdir: Option<PathBuf>,
+    pub vcpus: u8,          // default: 2, bounds: 1..=64
+    pub memory_mib: u32,    // default: 2048, bounds: 128..=65536
+    pub rootfs: RootfsMode, // default: HostFiltered
+    pub home: Option<PathBuf>,
+    pub mounts: Vec<MountSpec>,
+    pub env: BTreeMap<String, String>,
+    pub network: NetworkMode, // default: None in M1
+}
+
+impl Profile {
+    /// Creates a new `Profile` with default resource limits, `HostFiltered` rootfs, and `NetworkMode::None`.
+    pub fn with_defaults(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            command: Vec::new(),
+            workdir: None,
+            vcpus: DEFAULT_VCPUS,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            rootfs: RootfsMode::HostFiltered,
+            home: None,
+            mounts: Vec::new(),
+            env: BTreeMap::new(),
+            network: NetworkMode::None,
+        }
+    }
+}
+
+/// Validates that `name` is non-empty, not `.` or `..`, and contains only `[a-zA-Z0-9._-]`.
+pub fn validate_profile_name(name: &str) -> Result<(), ProfileError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(ProfileError::InvalidValue {
+            field: "name",
+            reason: "profile name must not be empty, `.`, or `..`".to_string(),
+        });
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(ProfileError::InvalidValue {
+            field: "name",
+            reason: "profile name may only contain [a-zA-Z0-9._-]".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_normalized_abs_path(path: &Path, field: &'static str) -> Result<(), ProfileError> {
+    if !path.is_absolute() {
+        return Err(ProfileError::InvalidValue {
+            field,
+            reason: format!("path `{}` must be absolute", path.display()),
+        });
+    }
+    for component in path.components() {
+        if matches!(component, Component::CurDir | Component::ParentDir) {
+            return Err(ProfileError::InvalidValue {
+                field,
+                reason: format!("path `{}` must not contain `.` or `..`", path.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_guest_mount_target(guest: &Path) -> Result<(), ProfileError> {
+    validate_normalized_abs_path(guest, "mount.guest")?;
+    if guest == Path::new("/")
+        || guest == Path::new(SANDBOX_HOME)
+        || RESERVED_MOUNT_PREFIXES.iter().any(|p| guest.starts_with(p))
+    {
+        return Err(ProfileError::ReservedMountTarget(guest.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Parses a CLI `--mount` specification `<host>:<guest>[:ro|:rw]` (default `:rw`).
+pub fn parse_mount_arg(raw: &str) -> Result<MountSpec, ProfileError> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (host_str, guest_str, access) = match parts.as_slice() {
+        [host, guest] => (*host, *guest, MountAccess::Rw),
+        [host, guest, mode] => {
+            let access = match *mode {
+                "ro" => MountAccess::Ro,
+                "rw" => MountAccess::Rw,
+                other => {
+                    return Err(ProfileError::InvalidMount {
+                        raw: raw.to_string(),
+                        reason: format!("unknown mount access mode `{other}` (expected ro or rw)"),
+                    });
+                }
+            };
+            (*host, *guest, access)
+        }
+        _ => {
+            return Err(ProfileError::InvalidMount {
+                raw: raw.to_string(),
+                reason: "expected `<host>:<guest>[:ro|:rw]`".to_string(),
+            });
+        }
+    };
+
+    if host_str.is_empty() || guest_str.is_empty() {
+        return Err(ProfileError::InvalidMount {
+            raw: raw.to_string(),
+            reason: "host and guest paths must not be empty".to_string(),
+        });
+    }
+
+    let host_path = Path::new(host_str);
+    let host = if host_path.is_absolute() {
+        host_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| ProfileError::InvalidMount {
+                raw: raw.to_string(),
+                reason: format!("failed to resolve current directory: {e}"),
+            })?
+            .join(host_path)
+    };
+
+    let guest = PathBuf::from(guest_str);
+    validate_guest_mount_target(&guest)?;
+
+    Ok(MountSpec {
+        host,
+        guest,
+        access,
+    })
+}
+
+/// Validates a fully populated `Profile` before launching a VM.
+pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
+    validate_profile_name(&profile.name)?;
+
+    if !(MIN_VCPUS..=MAX_VCPUS).contains(&profile.vcpus) {
+        return Err(ProfileError::InvalidValue {
+            field: "vcpus",
+            reason: format!(
+                "must be in {MIN_VCPUS}..={MAX_VCPUS}, got {}",
+                profile.vcpus
+            ),
+        });
+    }
+
+    if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&profile.memory_mib) {
+        return Err(ProfileError::InvalidValue {
+            field: "memory-mib",
+            reason: format!(
+                "must be in {MIN_MEMORY_MIB}..={MAX_MEMORY_MIB}, got {}",
+                profile.memory_mib
+            ),
+        });
+    }
+
+    if profile.command.is_empty() || profile.command[0].is_empty() {
+        return Err(ProfileError::InvalidValue {
+            field: "command",
+            reason: "command must not be empty".to_string(),
+        });
+    }
+
+    if let Some(ref workdir) = profile.workdir {
+        validate_normalized_abs_path(workdir, "workdir")?;
+    }
+
+    if let RootfsMode::Custom(ref rootfs) = profile.rootfs {
+        validate_normalized_abs_path(rootfs, "rootfs")?;
+    }
+
+    if let Some(ref home) = profile.home {
+        validate_normalized_abs_path(home, "home")?;
+    }
+
+    let mut seen_targets = BTreeSet::new();
+    for mount in &profile.mounts {
+        validate_guest_mount_target(&mount.guest)?;
+        if !seen_targets.insert(mount.guest.clone()) {
+            return Err(ProfileError::DuplicateMountTarget(mount.guest.clone()));
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns the default KDL profile path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
+pub fn default_profile_path(name: &str) -> Result<PathBuf, ProfileError> {
+    validate_profile_name(name)?;
+    let config_root = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(home) => PathBuf::from(home).join(".config"),
+            None => {
+                return Err(ProfileError::InvalidValue {
+                    field: "XDG_CONFIG_HOME",
+                    reason: "neither XDG_CONFIG_HOME nor HOME is set".to_string(),
+                });
+            }
+        },
+    };
+    Ok(config_root
+        .join("microbox")
+        .join("profiles")
+        .join(format!("{name}.kdl")))
+}
+
+/// Returns the default persistent fake `$HOME` directory under `$XDG_DATA_HOME` or `$HOME/.local/share`.
+pub fn default_home_dir(name: &str) -> Result<PathBuf, ProfileError> {
+    validate_profile_name(name)?;
+    let data_root = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(home) => PathBuf::from(home).join(".local").join("share"),
+            None => {
+                return Err(ProfileError::InvalidValue {
+                    field: "XDG_DATA_HOME",
+                    reason: "neither XDG_DATA_HOME nor HOME is set".to_string(),
+                });
+            }
+        },
+    };
+    Ok(data_root.join("microbox").join("homes").join(name))
+}
+
+#[cfg(feature = "kdl")]
+mod kdl_parser {
+    use super::*;
+    use kdl::{KdlDocument, KdlEntry, KdlNode};
+
+    fn ensure_no_children(node: &KdlNode, field: &'static str) -> Result<(), ProfileError> {
+        if node.children().is_some() {
+            return Err(ProfileError::InvalidValue {
+                field,
+                reason: "unexpected child block".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn positional_entries<'a>(
+        node: &'a KdlNode,
+        field: &'static str,
+    ) -> Result<Vec<&'a KdlEntry>, ProfileError> {
+        let mut args = Vec::new();
+        for entry in node.entries() {
+            if let Some(prop) = entry.name() {
+                return Err(ProfileError::InvalidValue {
+                    field,
+                    reason: format!("unexpected property `{}`", prop.value()),
+                });
+            }
+            args.push(entry);
+        }
+        Ok(args)
+    }
+
+    fn single_string_arg<'a>(
+        node: &'a KdlNode,
+        field: &'static str,
+    ) -> Result<&'a str, ProfileError> {
+        ensure_no_children(node, field)?;
+        let args = positional_entries(node, field)?;
+        if args.len() != 1 {
+            return Err(ProfileError::InvalidValue {
+                field,
+                reason: format!("expected 1 string argument, got {}", args.len()),
+            });
+        }
+        args[0]
+            .value()
+            .as_string()
+            .ok_or_else(|| ProfileError::InvalidValue {
+                field,
+                reason: "expected a string argument".to_string(),
+            })
+    }
+
+    fn single_int_arg(node: &KdlNode, field: &'static str) -> Result<i128, ProfileError> {
+        ensure_no_children(node, field)?;
+        let args = positional_entries(node, field)?;
+        if args.len() != 1 {
+            return Err(ProfileError::InvalidValue {
+                field,
+                reason: format!("expected 1 integer argument, got {}", args.len()),
+            });
+        }
+        args[0]
+            .value()
+            .as_integer()
+            .ok_or_else(|| ProfileError::InvalidValue {
+                field,
+                reason: "expected an integer argument".to_string(),
+            })
+    }
+
+    fn parse_command_node(node: &KdlNode) -> Result<Vec<String>, ProfileError> {
+        ensure_no_children(node, "command")?;
+        let args = positional_entries(node, "command")?;
+        if args.is_empty() {
+            return Err(ProfileError::InvalidValue {
+                field: "command",
+                reason: "expected at least 1 string argument".to_string(),
+            });
+        }
+        let mut cmd = Vec::with_capacity(args.len());
+        for entry in args {
+            let s = entry
+                .value()
+                .as_string()
+                .ok_or_else(|| ProfileError::InvalidValue {
+                    field: "command",
+                    reason: "all command arguments must be strings".to_string(),
+                })?;
+            cmd.push(s.to_string());
+        }
+        if cmd[0].is_empty() {
+            return Err(ProfileError::InvalidValue {
+                field: "command",
+                reason: "command executable must not be empty".to_string(),
+            });
+        }
+        Ok(cmd)
+    }
+
+    fn parse_mount_node(node: &KdlNode) -> Result<MountSpec, ProfileError> {
+        ensure_no_children(node, "mount")?;
+        let mut positional = Vec::new();
+        let mut access = MountAccess::Rw;
+
+        for entry in node.entries() {
+            match entry.name().map(|id| id.value()) {
+                None => {
+                    let s =
+                        entry
+                            .value()
+                            .as_string()
+                            .ok_or_else(|| ProfileError::InvalidValue {
+                                field: "mount",
+                                reason: "mount paths must be strings".to_string(),
+                            })?;
+                    positional.push(s);
+                }
+                Some("access") => {
+                    let val =
+                        entry
+                            .value()
+                            .as_string()
+                            .ok_or_else(|| ProfileError::InvalidValue {
+                                field: "mount",
+                                reason: "mount `access` property must be a string".to_string(),
+                            })?;
+                    access = match val {
+                        "ro" => MountAccess::Ro,
+                        "rw" => MountAccess::Rw,
+                        other => {
+                            return Err(ProfileError::InvalidValue {
+                                field: "mount",
+                                reason: format!(
+                                    "unknown mount access `{other}` (expected ro or rw)"
+                                ),
+                            });
+                        }
+                    };
+                }
+                Some(other) => {
+                    return Err(ProfileError::InvalidValue {
+                        field: "mount",
+                        reason: format!("unexpected property `{other}`"),
+                    });
+                }
+            }
+        }
+
+        if positional.len() != 2 {
+            return Err(ProfileError::InvalidValue {
+                field: "mount",
+                reason: format!("expected 2 path arguments, got {}", positional.len()),
+            });
+        }
+        if positional[0].is_empty() || positional[1].is_empty() {
+            return Err(ProfileError::InvalidValue {
+                field: "mount",
+                reason: "host and guest paths must not be empty".to_string(),
+            });
+        }
+
+        let guest = PathBuf::from(positional[1]);
+        validate_guest_mount_target(&guest)?;
+
+        Ok(MountSpec {
+            host: PathBuf::from(positional[0]),
+            guest,
+            access,
+        })
+    }
+
+    fn parse_env_node(
+        node: &KdlNode,
+        env: &mut BTreeMap<String, String>,
+    ) -> Result<(), ProfileError> {
+        if !node.entries().is_empty() {
+            return Err(ProfileError::InvalidValue {
+                field: "env",
+                reason: "`env` directive takes a child block, not inline arguments".to_string(),
+            });
+        }
+        let children = node.children().ok_or_else(|| ProfileError::InvalidValue {
+            field: "env",
+            reason: "`env` directive requires a child block `{ ... }`".to_string(),
+        })?;
+        for child in children.nodes() {
+            let key = child.name().value();
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(ProfileError::InvalidValue {
+                    field: "env",
+                    reason: format!("invalid environment variable name `{key}`"),
+                });
+            }
+            let val = single_string_arg(child, "env")?;
+            env.insert(key.to_string(), val.to_string());
+        }
+        Ok(())
+    }
+
+    /// Parses a KDL v2 profile document into a `Profile` (allowing `command` to be omitted).
+    pub fn parse_profile_kdl(name: &str, input: &str) -> Result<Profile, ProfileError> {
+        validate_profile_name(name)?;
+        let doc =
+            KdlDocument::parse_v2(input).map_err(|e| ProfileError::KdlParse(e.to_string()))?;
+
+        let mut profile = Profile::with_defaults(name);
+        let mut seen_singletons = BTreeSet::new();
+        let mut seen_mount_targets = BTreeSet::new();
+
+        for node in doc.nodes() {
+            let directive = node.name().value();
+            match directive {
+                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network" => {
+                    if !seen_singletons.insert(directive) {
+                        return Err(ProfileError::DuplicateDirective(directive.to_string()));
+                    }
+                    match directive {
+                        "command" => {
+                            profile.command = parse_command_node(node)?;
+                        }
+                        "workdir" => {
+                            let path = PathBuf::from(single_string_arg(node, "workdir")?);
+                            validate_normalized_abs_path(&path, "workdir")?;
+                            profile.workdir = Some(path);
+                        }
+                        "vcpus" => {
+                            let raw = single_int_arg(node, "vcpus")?;
+                            if !(i128::from(MIN_VCPUS)..=i128::from(MAX_VCPUS)).contains(&raw) {
+                                return Err(ProfileError::InvalidValue {
+                                    field: "vcpus",
+                                    reason: format!(
+                                        "must be in {MIN_VCPUS}..={MAX_VCPUS}, got {raw}"
+                                    ),
+                                });
+                            }
+                            profile.vcpus = raw as u8;
+                        }
+                        "memory-mib" => {
+                            let raw = single_int_arg(node, "memory-mib")?;
+                            if !(i128::from(MIN_MEMORY_MIB)..=i128::from(MAX_MEMORY_MIB))
+                                .contains(&raw)
+                            {
+                                return Err(ProfileError::InvalidValue {
+                                    field: "memory-mib",
+                                    reason: format!(
+                                        "must be in {MIN_MEMORY_MIB}..={MAX_MEMORY_MIB}, got {raw}"
+                                    ),
+                                });
+                            }
+                            profile.memory_mib = raw as u32;
+                        }
+                        "rootfs" => {
+                            let val = single_string_arg(node, "rootfs")?;
+                            if val == "host-filtered" {
+                                profile.rootfs = RootfsMode::HostFiltered;
+                            } else {
+                                let path = PathBuf::from(val);
+                                validate_normalized_abs_path(&path, "rootfs")?;
+                                profile.rootfs = RootfsMode::Custom(path);
+                            }
+                        }
+                        "home" => {
+                            let path = PathBuf::from(single_string_arg(node, "home")?);
+                            validate_normalized_abs_path(&path, "home")?;
+                            profile.home = Some(path);
+                        }
+                        "network" => {
+                            let val = single_string_arg(node, "network")?;
+                            profile.network = match val {
+                                "none" => NetworkMode::None,
+                                "internet" => NetworkMode::Internet,
+                                "allowlist" => NetworkMode::Allowlist,
+                                other => {
+                                    return Err(ProfileError::InvalidValue {
+                                        field: "network",
+                                        reason: format!(
+                                            "unknown network mode `{other}` (expected none, internet, or allowlist)"
+                                        ),
+                                    });
+                                }
+                            };
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                "mount" => {
+                    let mount = parse_mount_node(node)?;
+                    if !seen_mount_targets.insert(mount.guest.clone()) {
+                        return Err(ProfileError::DuplicateMountTarget(mount.guest));
+                    }
+                    profile.mounts.push(mount);
+                }
+                "env" => {
+                    parse_env_node(node, &mut profile.env)?;
+                }
+                other => {
+                    return Err(ProfileError::UnknownDirective(other.to_string()));
+                }
+            }
+        }
+
+        Ok(profile)
+    }
+}
+
+#[cfg(feature = "kdl")]
+pub use kdl_parser::parse_profile_kdl;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn parse_full_profile_kdl_and_defaults() {
+        let minimal = parse_profile_kdl("minimal", "").expect("empty profile parses with defaults");
+        assert_eq!(minimal.name, "minimal");
+        assert!(minimal.command.is_empty());
+        assert_eq!(minimal.workdir, None);
+        assert_eq!(minimal.vcpus, 2);
+        assert_eq!(minimal.memory_mib, 2048);
+        assert_eq!(minimal.rootfs, RootfsMode::HostFiltered);
+        assert_eq!(minimal.home, None);
+        assert!(minimal.mounts.is_empty());
+        assert!(minimal.env.is_empty());
+        assert_eq!(minimal.network, NetworkMode::None);
+
+        let full_kdl = r#"
+            command "/usr/bin/sh" "-c" "echo hi"
+            workdir "/workspace"
+            vcpus 4
+            memory-mib 4096
+            rootfs "/var/lib/microbox/alpine"
+            home "/tmp/fake-home"
+            network "allowlist"
+            mount "/host/src" "/workspace" access="rw"
+            mount "/host/assets" "/home/sandbox/assets" access="ro"
+            mount "/host/data" "/data"
+            env {
+                RUST_LOG "info"
+                EDITOR "nvim"
+            }
+        "#;
+
+        let full = parse_profile_kdl("dev-box", full_kdl).expect("full profile parses");
+        assert_eq!(full.name, "dev-box");
+        assert_eq!(full.command, vec!["/usr/bin/sh", "-c", "echo hi"]);
+        assert_eq!(full.workdir, Some(PathBuf::from("/workspace")));
+        assert_eq!(full.vcpus, 4);
+        assert_eq!(full.memory_mib, 4096);
+        assert_eq!(
+            full.rootfs,
+            RootfsMode::Custom(PathBuf::from("/var/lib/microbox/alpine"))
+        );
+        assert_eq!(full.home, Some(PathBuf::from("/tmp/fake-home")));
+        assert_eq!(full.network, NetworkMode::Allowlist);
+        assert_eq!(
+            full.mounts,
+            vec![
+                MountSpec {
+                    host: PathBuf::from("/host/src"),
+                    guest: PathBuf::from("/workspace"),
+                    access: MountAccess::Rw,
+                },
+                MountSpec {
+                    host: PathBuf::from("/host/assets"),
+                    guest: PathBuf::from("/home/sandbox/assets"),
+                    access: MountAccess::Ro,
+                },
+                MountSpec {
+                    host: PathBuf::from("/host/data"),
+                    guest: PathBuf::from("/data"),
+                    access: MountAccess::Rw,
+                },
+            ]
+        );
+        assert_eq!(full.env.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert_eq!(full.env.get("EDITOR").map(String::as_str), Some("nvim"));
+
+        validate_profile(&full).expect("full profile is valid");
+        assert!(matches!(
+            validate_profile(&minimal),
+            Err(ProfileError::InvalidValue {
+                field: "command",
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn parse_profile_rejects_unknown_duplicate_and_invalid_bounds() {
+        let unknown = parse_profile_kdl("p", r#"bogus "value""#);
+        assert!(matches!(unknown, Err(ProfileError::UnknownDirective(ref d)) if d == "bogus"));
+
+        for directive_doc in [
+            "vcpus 2\nvcpus 4",
+            "memory-mib 512\nmemory-mib 1024",
+            "command \"/bin/sh\"\ncommand \"/bin/bash\"",
+            "workdir \"/a\"\nworkdir \"/b\"",
+            "rootfs \"host-filtered\"\nrootfs \"/tmp/r\"",
+            "home \"/tmp/h1\"\nhome \"/tmp/h2\"",
+            "network \"none\"\nnetwork \"internet\"",
+        ] {
+            let err = parse_profile_kdl("p", directive_doc).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::DuplicateDirective(_)),
+                "expected DuplicateDirective for `{directive_doc}`, got {err:?}"
+            );
+        }
+
+        for bad_bounds in [
+            "vcpus 0",
+            "vcpus 65",
+            "memory-mib 127",
+            "memory-mib 65537",
+            "network \"bridged\"",
+            "workdir \"relative/path\"",
+            "workdir \"/workspace/../escape\"",
+        ] {
+            let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::InvalidValue { .. }),
+                "expected InvalidValue for `{bad_bounds}`, got {err:?}"
+            );
+        }
+
+        let bad_syntax = parse_profile_kdl("p", "vcpus \"not-an-int");
+        assert!(matches!(bad_syntax, Err(ProfileError::KdlParse(_))));
+    }
+
+    #[test]
+    fn parse_mount_arg_and_rejects_reserved_or_duplicate_targets() {
+        let rel = parse_mount_arg("subdir:/workspace:ro").expect("relative host resolves");
+        assert!(rel.host.is_absolute());
+        assert!(rel.host.ends_with("subdir"));
+        assert_eq!(rel.guest, PathBuf::from("/workspace"));
+        assert_eq!(rel.access, MountAccess::Ro);
+
+        let abs =
+            parse_mount_arg("/tmp/proj:/home/sandbox/project").expect("subpath under home allowed");
+        assert_eq!(abs.host, PathBuf::from("/tmp/proj"));
+        assert_eq!(abs.guest, PathBuf::from("/home/sandbox/project"));
+        assert_eq!(abs.access, MountAccess::Rw);
+
+        for reserved in [
+            "/",
+            "/usr",
+            "/usr/local/bin",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/etc/ssl",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/tmp",
+            "/run",
+            "/newroot",
+            "/oldroot",
+            "/home/sandbox",
+        ] {
+            let spec = format!("/tmp/host:{reserved}");
+            let err = parse_mount_arg(&spec).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::ReservedMountTarget(_)),
+                "expected ReservedMountTarget for `{reserved}`, got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            parse_mount_arg("/tmp/host:/workspace/../etc"),
+            Err(ProfileError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse_mount_arg("/tmp/host:relative"),
+            Err(ProfileError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse_mount_arg("/tmp/host:/workspace:badmode"),
+            Err(ProfileError::InvalidMount { .. })
+        ));
+        assert!(matches!(
+            parse_mount_arg("onlyonepart"),
+            Err(ProfileError::InvalidMount { .. })
+        ));
+
+        let mut dup_profile = Profile::with_defaults("dup");
+        dup_profile.command = vec!["/usr/bin/id".to_string()];
+        dup_profile.mounts = vec![
+            parse_mount_arg("/tmp/a:/workspace").unwrap(),
+            parse_mount_arg("/tmp/b:/workspace/").unwrap(),
+        ];
+        assert!(matches!(
+            validate_profile(&dup_profile),
+            Err(ProfileError::DuplicateMountTarget(_))
+        ));
+
+        let mut reserved_profile = Profile::with_defaults("res");
+        reserved_profile.command = vec!["/usr/bin/id".to_string()];
+        reserved_profile.mounts = vec![MountSpec {
+            host: PathBuf::from("/tmp/a"),
+            guest: PathBuf::from("/etc/passwd"),
+            access: MountAccess::Ro,
+        }];
+        assert!(matches!(
+            validate_profile(&reserved_profile),
+            Err(ProfileError::ReservedMountTarget(_))
+        ));
+
+        assert!(validate_profile_name("../escape").is_err());
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name(".").is_err());
+        assert!(validate_profile_name("..").is_err());
+        assert!(validate_profile_name("foo/bar").is_err());
+        assert!(validate_profile_name("valid_name-1.0").is_ok());
+
+        assert!(default_profile_path("../escape").is_err());
+        assert!(default_home_dir("../escape").is_err());
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() || std::env::var_os("HOME").is_some() {
+            let p = default_profile_path("dev").expect("default_profile_path");
+            assert!(p.ends_with("microbox/profiles/dev.kdl"));
+        }
+        if std::env::var_os("XDG_DATA_HOME").is_some() || std::env::var_os("HOME").is_some() {
+            let h = default_home_dir("dev").expect("default_home_dir");
+            assert!(h.ends_with("microbox/homes/dev"));
+        }
+    }
+}

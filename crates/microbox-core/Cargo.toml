@@ -1,0 +1,16 @@
+[package]
+name = "microbox-core"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+default = ["kdl"]
+kdl = ["dep:kdl"]
+
+[dependencies]
+kdl = { version = "6.7.1", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.24"
+
+[dev-dependencies]
+serde_json = "1.0.157"

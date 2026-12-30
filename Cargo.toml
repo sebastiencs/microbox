@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/microbox-core"]
+exclude = ["crates/microbox-init"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
