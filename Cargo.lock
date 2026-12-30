@@ -731,6 +731,7 @@ name = "microbox-vmm"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "libkrun",
  "microbox-core",
  "serde_json",

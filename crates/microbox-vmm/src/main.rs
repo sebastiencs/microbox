@@ -186,7 +186,22 @@ fn open_console_log(path: Option<&Path>) -> std::io::Result<File> {
     OpenOptions::new().write(true).open("/dev/null")
 }
 
+fn raise_nofile_to_hard_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            lim.rlim_cur = lim.rlim_max;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 fn run(args: Args) -> Result<(), VmmError> {
+    raise_nofile_to_hard_limit();
+
     let spec = read_launch_spec(args.spec_fd)?;
     validate_vmm_launch_spec(&spec).map_err(VmmError::Validation)?;
 

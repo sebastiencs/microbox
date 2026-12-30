@@ -11,6 +11,7 @@ gpu-virgl = ["gpu-drm"]
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 krun = { package = "libkrun", git = "https://github.com/containers/libkrun.git", rev = "04d1f05277f7f14d3f2f1a9bcc8c85df5458e374", features = ["net", "gpu"] }
+libc = "0.2.192"
 microbox-core = { path = "../microbox-core", default-features = false }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
