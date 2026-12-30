@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use microbox_core::{
-    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_SOCKET, GUEST_PULSE_SOCKET,
-    GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend,
-    GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
-    SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame, write_json_frame,
+    ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_HOST_USR_DIR, GUEST_PORTAL_SOCKET,
+    GUEST_PULSE_SOCKET, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR,
+    GpuBackend, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest,
+    PortalResponse, SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
+    write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -757,14 +758,43 @@ fn spawn_guest_wayland_proxy(
     .map(Some)
 }
 
+fn resolve_host_usr_daemon_cmd(
+    native_bin: &Path,
+    host_usr: &Path,
+    rel_bin: &str,
+) -> Option<(PathBuf, Vec<String>)> {
+    if native_bin.is_file() {
+        return Some((native_bin.to_path_buf(), Vec::new()));
+    }
+    let host_bin = host_usr.join(rel_bin);
+    let ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
+    if host_bin.is_file() && ld_so.is_file() {
+        let lib64 = host_usr.join("lib64");
+        return Some((
+            ld_so,
+            vec![
+                "--library-path".into(),
+                lib64.to_string_lossy().into_owned(),
+                host_bin.to_string_lossy().into_owned(),
+            ],
+        ));
+    }
+    None
+}
+
 fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
     const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
     const XWM_BIN: &str = "/run/microbox-xwm";
     const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
     const X11_UNIX_SOCKET: &str = "/tmp/.X11-unix/X0";
 
-    let bin = Path::new(XWAYLAND_BIN);
-    if !bin.is_file() {
+    if resolve_host_usr_daemon_cmd(
+        Path::new(XWAYLAND_BIN),
+        Path::new(GUEST_HOST_USR_DIR),
+        "bin/Xwayland",
+    )
+    .is_none()
+    {
         eprintln!("microbox-init: warning: {XWAYLAND_BIN} not found; skipping rootless Xwayland");
         return Ok(());
     }
@@ -832,22 +862,28 @@ fn spawn_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<Option<PendingDaemo
     const DBUS_DAEMON_BIN: &str = "/usr/bin/dbus-daemon";
     const DBUS_CONF_PATH: &str = "/run/microbox-dbus-session.conf";
 
-    let bin = Path::new(DBUS_DAEMON_BIN);
-    if !bin.is_file() {
+    let Some((bin, mut prefix_args)) = resolve_host_usr_daemon_cmd(
+        Path::new(DBUS_DAEMON_BIN),
+        Path::new(GUEST_HOST_USR_DIR),
+        "bin/dbus-daemon",
+    ) else {
         eprintln!(
             "microbox-init: warning: {DBUS_DAEMON_BIN} not found; skipping session D-Bus daemon"
         );
         return Ok(None);
-    }
+    };
 
     let conf_body = fs_setup::render_dbus_session_conf(GUEST_DBUS_SOCKET);
     fs_setup::write_mode(Path::new(DBUS_CONF_PATH), conf_body.as_bytes(), 0o644)?;
 
     let config_flag = format!("--config-file={DBUS_CONF_PATH}");
+    prefix_args.push(config_flag);
+    prefix_args.push("--nofork".to_string());
+    let arg_refs: Vec<&str> = prefix_args.iter().map(String::as_str).collect();
     spawn_guest_daemon_with_ready_pipe(
         "dbus-daemon",
-        bin,
-        &[&config_flag, "--nofork"],
+        &bin,
+        &arg_refs,
         &[],
         ReadyFdArg::Equals("--print-address="),
         uid,
@@ -1730,6 +1766,68 @@ mod tests {
         drop(abs_client);
         drop(unix_fd);
         drop(abstract_fd);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_host_usr_daemon_cmd_prefers_native_and_falls_back_to_host_usr() {
+        let dir = std::env::temp_dir().join(format!(
+            "microbox-host-usr-daemon-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let native_bin = dir.join("native/usr/bin/dbus-daemon");
+        let host_usr = dir.join("host-usr");
+        let host_bin = host_usr.join("bin/dbus-daemon");
+        let host_ld = host_usr.join("lib64/ld-linux-x86-64.so.2");
+
+        // Neither native nor host_usr exists -> None.
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&native_bin, &host_usr, "bin/dbus-daemon"),
+            None
+        );
+
+        // Only host_bin exists without ld-linux -> None.
+        fs::create_dir_all(host_bin.parent().unwrap()).expect("create host bin dir");
+        fs::write(&host_bin, b"").expect("write host bin");
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&native_bin, &host_usr, "bin/dbus-daemon"),
+            None
+        );
+
+        // Only ld-linux exists without host_bin -> None.
+        fs::remove_file(&host_bin).expect("remove host bin");
+        fs::create_dir_all(host_ld.parent().unwrap()).expect("create host lib64 dir");
+        fs::write(&host_ld, b"").expect("write host ld");
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&native_bin, &host_usr, "bin/dbus-daemon"),
+            None
+        );
+
+        // Both host_bin and ld-linux exist, native absent -> falls back to host_usr linker.
+        fs::write(&host_bin, b"").expect("write host bin");
+        let expected_lib64 = host_usr.join("lib64").to_string_lossy().into_owned();
+        let expected_host_bin = host_bin.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&native_bin, &host_usr, "bin/dbus-daemon"),
+            Some((
+                host_ld.clone(),
+                vec![
+                    "--library-path".to_string(),
+                    expected_lib64,
+                    expected_host_bin,
+                ],
+            ))
+        );
+
+        // Native exists too -> prefers native directly with no prefix args.
+        fs::create_dir_all(native_bin.parent().unwrap()).expect("create native bin dir");
+        fs::write(&native_bin, b"").expect("write native bin");
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&native_bin, &host_usr, "bin/dbus-daemon"),
+            Some((native_bin.clone(), Vec::new()))
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

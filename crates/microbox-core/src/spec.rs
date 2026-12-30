@@ -33,6 +33,7 @@ pub const GUEST_SHIM_BIN_DIR: &str = "/run/microbox-bin";
 pub const GUEST_THEME_JSON_PATH: &str = "/run/microbox-theme.json";
 pub const GUEST_PORTAL_READY_PATH: &str = "/run/user/1000/microbox-portal.ready";
 pub const GUEST_USER_SHARE_DIR: &str = "/run/microbox-user-share";
+pub const GUEST_HOST_USR_DIR: &str = "/run/host-usr";
 pub const GUEST_FONTCONFIG_FILE: &str = "/run/microbox-fonts.conf";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -6,10 +6,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GUEST_GRANTS_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
-    GUEST_SHIM_BIN_DIR, GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount, GuestNetworkConfig,
-    MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID,
-    ThemeSnapshot, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    GUEST_GRANTS_DIR, GUEST_HOST_USR_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK,
+    GUEST_PROXY_PORT, GUEST_SHIM_BIN_DIR, GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount,
+    GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME,
+    SANDBOX_UID, ThemeSnapshot, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -419,6 +419,30 @@ pub fn build_launch_spec(
                         read_only: true,
                         nosuid: true,
                     });
+                }
+
+                let needs_host_daemons = profile.wayland
+                    || profile.open_uri
+                    || profile.notifications
+                    || profile.file_chooser
+                    || profile.xwayland;
+                if needs_host_daemons {
+                    let host_usr = PathBuf::from("/usr");
+                    if host_usr.is_dir() {
+                        fs_shares.push(VmmFsShare {
+                            tag: "host_usr".to_string(),
+                            host_path: host_usr,
+                            read_only: true,
+                            fixed_owner: Some((0, 0)),
+                            zero_cache: false,
+                        });
+                        guest_mounts.push(GuestMount {
+                            tag: "host_usr".to_string(),
+                            target: PathBuf::from(GUEST_HOST_USR_DIR),
+                            read_only: true,
+                            nosuid: true,
+                        });
+                    }
                 }
 
                 timezone_link = host_timezone_link;
@@ -2349,6 +2373,25 @@ mod tests {
         assert!(gl_mount.read_only);
         assert!(gl_mount.nosuid);
 
+        let host_usr_share = spec
+            .fs_shares
+            .iter()
+            .find(|s| s.tag == "host_usr")
+            .expect("host_usr share when open_uri is enabled");
+        assert_eq!(host_usr_share.host_path, PathBuf::from("/usr"));
+        assert!(host_usr_share.read_only);
+        assert_eq!(host_usr_share.fixed_owner, Some((0, 0)));
+        assert!(!host_usr_share.zero_cache);
+        let host_usr_mount = spec
+            .guest_config
+            .mounts
+            .iter()
+            .find(|m| m.tag == "host_usr")
+            .expect("host_usr mount when open_uri is enabled");
+        assert_eq!(host_usr_mount.target, PathBuf::from(GUEST_HOST_USR_DIR));
+        assert!(host_usr_mount.read_only);
+        assert!(host_usr_mount.nosuid);
+
         let env = &spec.guest_config.env;
         assert_eq!(env.get("APP_VAR").map(String::as_str), Some("from_metadata"));
         assert_eq!(
@@ -2366,6 +2409,50 @@ mod tests {
         assert_eq!(
             env.get("XDG_DATA_DIRS").map(String::as_str),
             Some("/run/microbox-user-share:/app/share:/usr/share:/app/extra/share")
+        );
+
+        let mut no_desktop_profile = profile.clone();
+        no_desktop_profile.wayland = false;
+        no_desktop_profile.open_uri = false;
+        no_desktop_profile.notifications = false;
+        no_desktop_profile.file_chooser = false;
+        no_desktop_profile.xwayland = false;
+        let no_desktop_spec = build_launch_spec(
+            &no_desktop_profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            Some("/usr/share/zoneinfo/UTC".to_string()),
+            &host_etc,
+            true,
+            Some(tmp.path().join("spotify.vsock")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &HostUserSharePaths::default(),
+            Some(&resolved),
+        )
+        .expect("flatpak spec without desktop flags builds");
+        assert!(
+            !no_desktop_spec
+                .fs_shares
+                .iter()
+                .any(|s| s.tag == "host_usr")
+        );
+        assert!(
+            !no_desktop_spec
+                .guest_config
+                .mounts
+                .iter()
+                .any(|m| m.tag == "host_usr")
         );
     }
 }
