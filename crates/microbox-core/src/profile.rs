@@ -67,6 +67,14 @@ pub enum NetworkMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum GpuBackend {
+    #[default]
+    Venus,
+    Drm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ClipboardPolicy {
     #[default]
     FocusedPaste,
@@ -89,6 +97,7 @@ pub struct Profile {
     pub allow_hosts: Vec<String>,
     pub wayland: bool,              // default: false
     pub gpu: bool,                  // default: false
+    pub gpu_backend: GpuBackend,    // default: Venus
     pub clipboard: ClipboardPolicy, // default: FocusedPaste
     pub audio: bool,                // default: false
     pub microphone: bool,           // default: false
@@ -114,6 +123,7 @@ impl Profile {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             microphone: false,
@@ -707,8 +717,8 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "wayland" | "gpu" | "clipboard" | "audio" | "microphone" | "open-uri"
-                | "notifications" | "file-chooser" => {
+                | "wayland" | "gpu" | "gpu-backend" | "clipboard" | "audio" | "microphone"
+                | "open-uri" | "notifications" | "file-chooser" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -783,6 +793,21 @@ mod kdl_parser {
                         }
                         "gpu" => {
                             profile.gpu = single_bool_arg(node, "gpu")?;
+                        }
+                        "gpu-backend" => {
+                            let val = single_string_arg(node, "gpu-backend")?;
+                            profile.gpu_backend = match val {
+                                "venus" => GpuBackend::Venus,
+                                "drm" => GpuBackend::Drm,
+                                other => {
+                                    return Err(ProfileError::InvalidValue {
+                                        field: "gpu-backend",
+                                        reason: format!(
+                                            "unknown gpu-backend `{other}` (expected venus or drm)"
+                                        ),
+                                    });
+                                }
+                            };
                         }
                         "clipboard" => {
                             let val = single_string_arg(node, "clipboard")?;
@@ -865,6 +890,7 @@ mod tests {
         assert!(minimal.allow_hosts.is_empty());
         assert!(!minimal.wayland);
         assert!(!minimal.gpu);
+        assert_eq!(minimal.gpu_backend, GpuBackend::Venus);
         assert_eq!(minimal.clipboard, ClipboardPolicy::FocusedPaste);
         assert!(!minimal.audio);
         assert!(!minimal.microphone);
@@ -883,6 +909,7 @@ mod tests {
             allow-hosts "api.anthropic.com" "*.github.com"
             wayland #true
             gpu #true
+            gpu-backend "drm"
             clipboard "bidirectional"
             audio #true
             microphone #true
@@ -916,6 +943,7 @@ mod tests {
         );
         assert!(full.wayland);
         assert!(full.gpu);
+        assert_eq!(full.gpu_backend, GpuBackend::Drm);
         assert_eq!(full.clipboard, ClipboardPolicy::Bidirectional);
         assert!(full.audio);
         assert!(full.microphone);
@@ -971,6 +999,7 @@ mod tests {
             "network \"none\"\nnetwork \"internet\"",
             "wayland #true\nwayland #false",
             "gpu #true\ngpu #false",
+            "gpu-backend \"venus\"\ngpu-backend \"drm\"",
             "clipboard \"focused-paste\"\nclipboard \"disabled\"",
             "audio #true\naudio #false",
             "microphone #true\nmicrophone #false",
@@ -1004,6 +1033,12 @@ mod tests {
             "gpu",
             "gpu #true #false",
             "gpu #true { child 1; }",
+            "gpu-backend \"vulkan\"",
+            "gpu-backend 1",
+            "gpu-backend #true",
+            "gpu-backend",
+            "gpu-backend \"venus\" \"drm\"",
+            "gpu-backend \"drm\" { child 1; }",
             "clipboard \"always\"",
             "clipboard 1",
             "clipboard #true",

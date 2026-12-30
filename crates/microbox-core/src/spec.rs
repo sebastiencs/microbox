@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{ClipboardPolicy, RootfsMode};
+use crate::profile::{ClipboardPolicy, GpuBackend, RootfsMode};
 
 pub const SANDBOX_UID: u32 = 1000;
 pub const SANDBOX_GID: u32 = 1000;
@@ -84,6 +84,8 @@ pub struct GuestLaunchConfig {
     #[serde(default)]
     pub gpu: bool,
     #[serde(default)]
+    pub gpu_backend: GpuBackend,
+    #[serde(default)]
     pub clipboard: ClipboardPolicy,
     #[serde(default)]
     pub audio: bool,
@@ -127,6 +129,8 @@ pub struct VmmLaunchSpec {
     pub wl_proxy_binary_path: Option<PathBuf>,
     #[serde(default)]
     pub gpu_drm: bool,
+    #[serde(default)]
+    pub gpu_backend: GpuBackend,
     #[serde(default)]
     pub vsock_audio_socket: Option<PathBuf>,
     #[serde(default)]
@@ -174,6 +178,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,
@@ -215,6 +220,7 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            gpu_backend: GpuBackend::Venus,
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
@@ -239,19 +245,30 @@ mod tests {
 
         let mut gpu_vmm_spec = wayland_vmm_spec.clone();
         gpu_vmm_spec.guest_config.gpu = true;
+        gpu_vmm_spec.guest_config.gpu_backend = GpuBackend::Drm;
         gpu_vmm_spec.guest_config.clipboard = ClipboardPolicy::Bidirectional;
         gpu_vmm_spec.gpu_drm = true;
+        gpu_vmm_spec.gpu_backend = GpuBackend::Drm;
         let gpu_vmm_json =
             serde_json::to_string(&gpu_vmm_spec).expect("serialize gpu VmmLaunchSpec");
         let gpu_vmm_decoded: VmmLaunchSpec =
             serde_json::from_str(&gpu_vmm_json).expect("deserialize gpu VmmLaunchSpec");
         assert_eq!(gpu_vmm_decoded, gpu_vmm_spec);
         assert!(gpu_vmm_decoded.guest_config.gpu);
+        assert_eq!(gpu_vmm_decoded.guest_config.gpu_backend, GpuBackend::Drm);
         assert!(gpu_vmm_decoded.gpu_drm);
+        assert_eq!(gpu_vmm_decoded.gpu_backend, GpuBackend::Drm);
         assert_eq!(
             gpu_vmm_decoded.guest_config.clipboard,
             ClipboardPolicy::Bidirectional
         );
+
+        for backend in [GpuBackend::Venus, GpuBackend::Drm] {
+            let backend_json = serde_json::to_string(&backend).expect("serialize GpuBackend");
+            let backend_decoded: GpuBackend =
+                serde_json::from_str(&backend_json).expect("deserialize GpuBackend");
+            assert_eq!(backend_decoded, backend);
+        }
 
         for policy in [
             ClipboardPolicy::FocusedPaste,
@@ -280,6 +297,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,
@@ -323,6 +341,7 @@ mod tests {
                 network: network.clone(),
                 wayland: false,
                 gpu: false,
+                gpu_backend: GpuBackend::Venus,
                 clipboard: ClipboardPolicy::FocusedPaste,
                 audio: false,
                 open_uri: false,
@@ -362,6 +381,7 @@ mod tests {
                 },
                 wayland: false,
                 gpu: false,
+                gpu_backend: GpuBackend::Venus,
                 clipboard: ClipboardPolicy::FocusedPaste,
                 audio: false,
                 open_uri: false,
@@ -379,6 +399,7 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            gpu_backend: GpuBackend::Venus,
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
@@ -413,6 +434,7 @@ mod tests {
                 },
                 wayland: false,
                 gpu: false,
+                gpu_backend: GpuBackend::Venus,
                 clipboard: ClipboardPolicy::FocusedPaste,
                 audio: false,
                 open_uri: false,
@@ -427,6 +449,7 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            gpu_backend: GpuBackend::Venus,
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,

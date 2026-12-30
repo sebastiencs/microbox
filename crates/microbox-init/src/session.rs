@@ -839,7 +839,8 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
 mod tests {
     use super::*;
     use microbox_core::{
-        ClipboardPolicy, GuestNetworkConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID,
+        ClipboardPolicy, GpuBackend, GuestNetworkConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME,
+        SANDBOX_UID,
     };
     use std::path::PathBuf;
 
@@ -878,6 +879,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,

@@ -476,7 +476,7 @@ pub fn pivot_to_newroot() -> io::Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use microbox_core::{ClipboardPolicy, SANDBOX_GID, SANDBOX_UID};
+    use microbox_core::{ClipboardPolicy, GpuBackend, SANDBOX_GID, SANDBOX_UID};
 
     use super::*;
 
@@ -519,6 +519,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,
@@ -575,6 +576,7 @@ mod tests {
             },
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,
@@ -630,6 +632,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,
@@ -682,6 +685,7 @@ mod tests {
             network: GuestNetworkConfig::None,
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             open_uri: false,

@@ -464,6 +464,7 @@ pub fn build_launch_spec(
         network,
         wayland: profile.wayland,
         gpu: profile.gpu,
+        gpu_backend: microbox_core::GpuBackend::Venus,
         clipboard: profile.clipboard,
         audio: profile.audio,
         open_uri: profile.open_uri,
@@ -485,6 +486,7 @@ pub fn build_launch_spec(
         wayland_socket,
         wl_proxy_binary_path,
         gpu_drm: profile.gpu,
+        gpu_backend: microbox_core::GpuBackend::Venus,
         vsock_audio_socket: audio_socket,
         vsock_portal_socket: portal_socket,
         grants_dir,
@@ -523,7 +525,7 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use microbox_core::{ClipboardPolicy, MountSpec, NetworkMode};
+    use microbox_core::{ClipboardPolicy, GpuBackend, MountSpec, NetworkMode};
 
     use super::*;
 
@@ -679,6 +681,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             microphone: false,
@@ -814,6 +817,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             microphone: false,
@@ -939,6 +943,7 @@ mod tests {
             allow_hosts: Vec::new(),
             wayland: false,
             gpu: false,
+            gpu_backend: GpuBackend::Venus,
             clipboard: ClipboardPolicy::FocusedPaste,
             audio: false,
             microphone: false,

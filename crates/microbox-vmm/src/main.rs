@@ -351,8 +351,8 @@ mod tests {
 
     use microbox_core::{
         ClipboardPolicy, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
-        GuestLaunchConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT,
-        VmmFsShare, VmmNetConfig,
+        GpuBackend, GuestLaunchConfig, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID,
+        VSOCK_PROXY_PORT, VmmFsShare, VmmNetConfig,
     };
 
     use super::*;
@@ -379,6 +379,7 @@ mod tests {
                 network: GuestNetworkConfig::None,
                 wayland: false,
                 gpu: false,
+                gpu_backend: GpuBackend::Venus,
                 clipboard: ClipboardPolicy::FocusedPaste,
                 audio: false,
                 open_uri: false,
@@ -399,6 +400,7 @@ mod tests {
             wayland_socket: None,
             wl_proxy_binary_path: None,
             gpu_drm: false,
+            gpu_backend: GpuBackend::Venus,
             vsock_audio_socket: None,
             vsock_portal_socket: None,
             grants_dir: None,
