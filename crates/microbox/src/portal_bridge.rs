@@ -1,6 +1,9 @@
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
@@ -11,15 +14,24 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use microbox_core::{
-    GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, read_json_frame,
-    write_json_frame,
+    GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, SettingValue,
+    read_json_frame, write_json_frame,
 };
+use tema_dbus::blocking::BlockingClient;
+use tema_dbus::wire::{Message, Value};
 
 use crate::supervisor::{SupervisorError, io_err};
+use crate::theme::{MAX_THEME_VALUE_LEN, extract_accent_color_rgb, sanitize_theme_value};
 
 const MAX_OPEN_URI_LEN: usize = 4096;
 const MAX_CONCURRENT_PORTAL_CONNS: usize = 32;
 pub const MAX_CONCURRENT_OAUTH_RELAYS: usize = 4;
+pub const MAX_CONCURRENT_SAVE_WATCHERS: usize = 8;
+const SAVE_WATCHER_TIMEOUT: Duration = Duration::from_secs(600);
+const SAVE_WATCHER_POLL_MS: libc::c_int = 100;
+const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DBUS_PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+const DBUS_FILE_CHOOSER_TIMEOUT: Duration = Duration::from_secs(300);
 const OAUTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OAUTH_RELAY_TIMEOUT: Duration = Duration::from_secs(120);
 const OAUTH_GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -264,6 +276,255 @@ pub fn copy_out_saved_file(
     Ok(())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a `file://` URI (with empty or `localhost` authority) into an absolute host `PathBuf`.
+pub fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_part = if let Some(after_host) = rest.strip_prefix("localhost") {
+        if !after_host.starts_with('/') {
+            return None;
+        }
+        after_host
+    } else {
+        if !rest.starts_with('/') {
+            return None;
+        }
+        rest
+    };
+
+    let raw = path_part.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hi = *raw.get(i + 1)?;
+            let lo = *raw.get(i + 2)?;
+            let byte = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            if raw[i] == 0 {
+                return None;
+            }
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+
+    Some(PathBuf::from(OsString::from_vec(out)))
+}
+
+/// Filters and validates a host `org.freedesktop.portal.Settings::SettingChanged` value
+/// against the M5b allowlist and bounds.
+pub fn filter_allowlisted_setting(
+    namespace: &str,
+    key: &str,
+    val: &Value,
+) -> Option<SettingValue> {
+    let mut inner = val;
+    while let Value::Variant(nested) = inner {
+        inner = nested.as_ref();
+    }
+
+    match (namespace, key) {
+        ("org.freedesktop.appearance", "color-scheme") => match inner {
+            Value::Uint32(n) if *n <= 2 => Some(SettingValue::Uint32(*n)),
+            _ => None,
+        },
+        ("org.freedesktop.appearance", "contrast") => match inner {
+            Value::Uint32(n) if *n <= 1 => Some(SettingValue::Uint32(*n)),
+            _ => None,
+        },
+        ("org.freedesktop.appearance", "accent-color") => {
+            extract_accent_color_rgb(inner).map(SettingValue::AccentColorRgb)
+        }
+        (
+            "org.gnome.desktop.interface",
+            "color-scheme" | "gtk-theme" | "icon-theme" | "cursor-theme" | "font-name",
+        ) => match inner {
+            Value::String(s) => {
+                sanitize_theme_value(s, MAX_THEME_VALUE_LEN).map(SettingValue::String)
+            }
+            _ => None,
+        },
+        ("org.gnome.desktop.interface", "cursor-size") => match inner {
+            Value::Int32(n) if (1..=256).contains(n) => Some(SettingValue::Int32(*n)),
+            Value::Uint32(n) if (1..=256).contains(n) => Some(SettingValue::Int32(*n as i32)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Creates an empty staged save file (`O_NOFOLLOW | create_new`, mode `0o600`) in `grants_dir`
+/// and returns `(staged_name, PathBuf::from(GUEST_GRANTS_DIR).join(&staged_name))`.
+pub fn create_empty_staged_save_file(
+    grants_dir: &Path,
+    suggested_name: &str,
+) -> Result<(String, PathBuf), SupervisorError> {
+    let leaf = suggested_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(suggested_name);
+    let sanitized_base = sanitize_basename(leaf);
+    let prefix = random_16_hex()?;
+    let staged_name = format!("{prefix}-{sanitized_base}");
+    let host_path = grants_dir.join(&staged_name);
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&host_path)
+        .map_err(|e| io_err(format!("create staged save file `{}`", host_path.display()), e))?;
+
+    let guest_path = PathBuf::from(GUEST_GRANTS_DIR).join(&staged_name);
+    Ok((staged_name, guest_path))
+}
+
+/// Spawns a bounded `inotify` `IN_CLOSE_WRITE` watcher on `grants_dir` that copies
+/// `staged_name` out to `dest_host_file` whenever the guest closes it after writing.
+pub fn spawn_save_file_inotify_watcher(
+    grants_dir: PathBuf,
+    staged_name: String,
+    dest_host_file: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_watchers: Arc<AtomicUsize>,
+) -> Result<(), SupervisorError> {
+    let watcher_guard = ActiveCountGuard::try_acquire(&active_watchers, MAX_CONCURRENT_SAVE_WATCHERS)
+        .ok_or_else(|| {
+            SupervisorError::Protocol(format!(
+                "maximum concurrent save watchers ({MAX_CONCURRENT_SAVE_WATCHERS}) reached"
+            ))
+        })?;
+
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if raw_fd < 0 {
+        return Err(io_err("inotify_init1", io::Error::last_os_error()));
+    }
+    let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let grants_cstr = CString::new(grants_dir.as_os_str().as_bytes()).map_err(|_| {
+        SupervisorError::Protocol(format!(
+            "grants_dir `{}` contains interior NUL byte",
+            grants_dir.display()
+        ))
+    })?;
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            inotify_fd.as_raw_fd(),
+            grants_cstr.as_ptr(),
+            libc::IN_CLOSE_WRITE,
+        )
+    };
+    if wd < 0 {
+        return Err(io_err(
+            format!("inotify_add_watch `{}`", grants_dir.display()),
+            io::Error::last_os_error(),
+        ));
+    }
+
+    thread::Builder::new()
+        .name("microbox-save-watcher".to_string())
+        .spawn(move || {
+            let _guard = watcher_guard;
+            let deadline = Instant::now() + SAVE_WATCHER_TIMEOUT;
+            let mut buf = [0u8; 4096];
+
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout_ms = remaining
+                    .as_millis()
+                    .min(SAVE_WATCHER_POLL_MS as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: inotify_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if poll_rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if poll_rc == 0 {
+                    continue;
+                }
+
+                let n = unsafe {
+                    libc::read(
+                        inotify_fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+
+                let event_size = std::mem::size_of::<libc::inotify_event>();
+                let mut offset = 0usize;
+                while let Some(header_end) = offset.checked_add(event_size) {
+                    if header_end > n {
+                        break;
+                    }
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                        )
+                    };
+                    let Some(next_offset) = header_end.checked_add(ev.len as usize) else {
+                        break;
+                    };
+                    if next_offset > n {
+                        break;
+                    }
+                    let raw_name = &buf[header_end..next_offset];
+                    let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if (ev.mask & libc::IN_CLOSE_WRITE) != 0 && name == staged_name.as_bytes() {
+                        let _ = copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file);
+                    }
+                    offset = next_offset;
+                }
+            }
+        })
+        .map_err(|e| io_err("spawn save file inotify watcher", e))?;
+
+    Ok(())
+}
+
 struct ActiveCountGuard {
     active: Arc<AtomicUsize>,
 }
@@ -453,6 +714,7 @@ struct PortalBinaries {
     xdg_open: PathBuf,
     gdbus: PathBuf,
     zenity: PathBuf,
+    prefer_dbus: bool,
 }
 
 impl Default for PortalBinaries {
@@ -461,6 +723,7 @@ impl Default for PortalBinaries {
             xdg_open: PathBuf::from("/usr/bin/xdg-open"),
             gdbus: PathBuf::from("/usr/bin/gdbus"),
             zenity: PathBuf::from("/usr/bin/zenity"),
+            prefer_dbus: true,
         }
     }
 }
@@ -555,10 +818,240 @@ fn err_resp(message: impl Into<String>) -> PortalResponse {
     }
 }
 
+enum FilePickerOutcome {
+    Selected(Vec<PathBuf>),
+    Cancelled,
+}
+
+enum DbusPickerError {
+    Fallback,
+    PortalError(String),
+}
+
+fn dbus_notify(
+    app_name: &str,
+    replaces_id: u32,
+    summary: &str,
+    body: &str,
+    expire_timeout_ms: i32,
+) -> Result<u32, String> {
+    let mut client = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|e| format!("connect session D-Bus: {e}"))?;
+    let msg = Message::method_call(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+    )
+    .arg(app_name)
+    .arg(replaces_id)
+    .arg("")
+    .arg(summary)
+    .arg(body)
+    .arg(Value::string_array(Vec::new()))
+    .arg(Value::dict_sv(Vec::new()))
+    .arg(expire_timeout_ms);
+
+    let reply = client
+        .call(msg, &[], DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|e| format!("D-Bus Notify failed: {e}"))?;
+    match reply.msg.body.as_slice() {
+        [Value::Uint32(id)] => Ok(*id),
+        other => Err(format!("unexpected D-Bus Notify reply: {other:?}")),
+    }
+}
+
+fn dbus_file_chooser(
+    is_save: bool,
+    title: &str,
+    multiple: bool,
+    suggested_name: Option<&str>,
+) -> Result<FilePickerOutcome, DbusPickerError> {
+    let mut client = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|_| DbusPickerError::Fallback)?;
+    client
+        .add_match(
+            "type='signal',interface='org.freedesktop.portal.Request',member='Response'",
+            DBUS_PORTAL_CALL_TIMEOUT,
+        )
+        .map_err(|_| DbusPickerError::Fallback)?;
+
+    let options = if is_save {
+        let mut opts = Vec::new();
+        if let Some(name) = suggested_name {
+            opts.push((
+                "current_name".to_string(),
+                Value::String(sanitize_suggested_filename(name)),
+            ));
+        }
+        opts
+    } else {
+        vec![("multiple".to_string(), Value::Boolean(multiple))]
+    };
+
+    let method = if is_save { "SaveFile" } else { "OpenFile" };
+    let msg = Message::method_call(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+        method,
+    )
+    .arg("")
+    .arg(sanitize_picker_title(title))
+    .arg(Value::dict_sv(options));
+
+    let reply = client
+        .call(msg, &[], DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|_| DbusPickerError::Fallback)?;
+    let handle_path = match reply.msg.body.as_slice() {
+        [Value::ObjectPath(path)] => path.clone(),
+        _ => return Err(DbusPickerError::Fallback),
+    };
+
+    let signal = client
+        .wait_for_signal(
+            |m| {
+                m.msg.path.as_deref() == Some(handle_path.as_str())
+                    && m.msg.interface.as_deref() == Some("org.freedesktop.portal.Request")
+                    && m.msg.member.as_deref() == Some("Response")
+            },
+            Some(DBUS_FILE_CHOOSER_TIMEOUT),
+        )
+        .map_err(|e| DbusPickerError::PortalError(format!("wait for file chooser response: {e}")))?
+        .ok_or_else(|| DbusPickerError::PortalError("file chooser timed out".to_string()))?;
+
+    match signal.msg.body.as_slice() {
+        [Value::Uint32(1), _] => Ok(FilePickerOutcome::Cancelled),
+        [Value::Uint32(0), Value::Array { items, .. }] => {
+            let mut paths = Vec::new();
+            for item in items {
+                let Value::DictEntry(k, v) = item else {
+                    continue;
+                };
+                if !matches!(k.as_ref(), Value::String(s) if s == "uris") {
+                    continue;
+                }
+                let mut inner = v.as_ref();
+                while let Value::Variant(nested) = inner {
+                    inner = nested.as_ref();
+                }
+                let Value::Array { items: uri_items, .. } = inner else {
+                    return Err(DbusPickerError::PortalError(
+                        "malformed file chooser uris field".to_string(),
+                    ));
+                };
+                for u in uri_items {
+                    if let Value::String(uri_str) = u
+                        && let Some(path) = decode_file_uri(uri_str)
+                    {
+                        paths.push(path);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                Ok(FilePickerOutcome::Cancelled)
+            } else {
+                Ok(FilePickerOutcome::Selected(paths))
+            }
+        }
+        [Value::Uint32(code), _] => Err(DbusPickerError::PortalError(format!(
+            "file chooser failed with portal response code {code}"
+        ))),
+        other => Err(DbusPickerError::PortalError(format!(
+            "unexpected file chooser Response payload: {other:?}"
+        ))),
+    }
+}
+
+fn run_zenity_file_picker(
+    zenity: &Path,
+    is_save: bool,
+    title: &str,
+    multiple: bool,
+    suggested_name: Option<&str>,
+) -> Result<FilePickerOutcome, String> {
+    let mut cmd = Command::new(zenity);
+    cmd.arg("--file-selection");
+    if is_save {
+        cmd.arg("--save");
+    }
+    cmd.arg("--separator=\n")
+        .arg(format!("--title={}", sanitize_picker_title(title)))
+        .stdin(Stdio::null());
+    if is_save {
+        if let Some(name) = suggested_name {
+            cmd.arg(format!("--filename={}", sanitize_suggested_filename(name)));
+        }
+    } else if multiple {
+        cmd.arg("--multiple");
+    }
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err("no interactive file picker binary (zenity) available on host".to_string());
+        }
+        Err(err) => {
+            return Err(format!("run `{}`: {err}", zenity.display()));
+        }
+    };
+    if output.status.code() == Some(1) {
+        return Ok(FilePickerOutcome::Cancelled);
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "file picker failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let selected: Vec<PathBuf> = stdout
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if selected.is_empty() {
+        Ok(FilePickerOutcome::Cancelled)
+    } else {
+        Ok(FilePickerOutcome::Selected(selected))
+    }
+}
+
+fn pick_host_files(
+    bins: &PortalBinaries,
+    is_save: bool,
+    title: &str,
+    multiple: bool,
+    suggested_name: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let outcome = if bins.prefer_dbus {
+        match dbus_file_chooser(is_save, title, multiple, suggested_name) {
+            Ok(outcome) => outcome,
+            Err(DbusPickerError::Fallback) => {
+                run_zenity_file_picker(&bins.zenity, is_save, title, multiple, suggested_name)?
+            }
+            Err(DbusPickerError::PortalError(msg)) => return Err(msg),
+        }
+    } else {
+        run_zenity_file_picker(&bins.zenity, is_save, title, multiple, suggested_name)?
+    };
+
+    match outcome {
+        FilePickerOutcome::Selected(paths) if !paths.is_empty() => Ok(paths),
+        FilePickerOutcome::Selected(_) | FilePickerOutcome::Cancelled => {
+            Err("file selection cancelled".to_string())
+        }
+    }
+}
+
 fn handle_portal_request(
     req: PortalRequest,
     cfg: &PortalBridgeConfig,
     bins: &PortalBinaries,
+    stop: &Arc<AtomicBool>,
+    active_watchers: &Arc<AtomicUsize>,
 ) -> PortalResponse {
     match req {
         PortalRequest::OpenUri { uri, oauth_port: _ } => {
@@ -597,6 +1090,18 @@ fn handle_portal_request(
                 return err_resp("notifications bridge is disabled");
             }
             let tagged_summary = format_notification_summary(&cfg.profile, &summary);
+            if bins.prefer_dbus {
+                return match dbus_notify(
+                    &app_name,
+                    replaces_id,
+                    &tagged_summary,
+                    &body,
+                    expire_timeout_ms,
+                ) {
+                    Ok(id) => PortalResponse::NotificationId { id },
+                    Err(msg) => err_resp(msg),
+                };
+            }
             let output = match Command::new(&bins.gdbus)
                 .arg("call")
                 .arg("--session")
@@ -644,44 +1149,13 @@ fn handle_portal_request(
             let Some(ref grants_dir) = cfg.grants_dir else {
                 return err_resp("grants directory is not configured");
             };
-            let mut cmd = Command::new(&bins.zenity);
-            cmd.arg("--file-selection")
-                .arg("--separator=\n")
-                .arg(format!("--title={}", sanitize_picker_title(&title)))
-                .stdin(Stdio::null());
-            if multiple {
-                cmd.arg("--multiple");
-            }
-            let output = match cmd.output() {
-                Ok(out) => out,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return err_resp(
-                        "no interactive file picker binary (zenity) available on host",
-                    );
-                }
-                Err(err) => {
-                    return err_resp(format!("run `{}`: {err}", bins.zenity.display()));
-                }
+            let selected = match pick_host_files(bins, false, &title, multiple, None) {
+                Ok(paths) => paths,
+                Err(msg) => return err_resp(msg),
             };
-            if output.status.code() == Some(1) {
-                return err_resp("file selection cancelled");
-            }
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return err_resp(format!(
-                    "file picker failed ({}): {}",
-                    output.status,
-                    stderr.trim()
-                ));
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let selected: Vec<&str> = stdout.split('\n').filter(|line| !line.is_empty()).collect();
-            if selected.is_empty() {
-                return err_resp("file selection cancelled");
-            }
             let mut guest_paths = Vec::with_capacity(selected.len());
             for host_path in selected {
-                match stage_granted_open_file(grants_dir, Path::new(host_path)) {
+                match stage_granted_open_file(grants_dir, &host_path) {
                     Ok(guest_path) => guest_paths.push(guest_path),
                     Err(err) => return err_resp(err.to_string()),
                 }
@@ -702,50 +1176,53 @@ fn handle_portal_request(
             if let Err(err) = validate_staged_filename(&staged_file) {
                 return err_resp(err.to_string());
             }
-            let output = match Command::new(&bins.zenity)
-                .arg("--file-selection")
-                .arg("--save")
-                .arg("--separator=\n")
-                .arg(format!("--title={}", sanitize_picker_title(&title)))
-                .arg(format!(
-                    "--filename={}",
-                    sanitize_suggested_filename(&suggested_name)
-                ))
-                .stdin(Stdio::null())
-                .output()
-            {
-                Ok(out) => out,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return err_resp(
-                        "no interactive file picker binary (zenity) available on host",
-                    );
-                }
-                Err(err) => {
-                    return err_resp(format!("run `{}`: {err}", bins.zenity.display()));
-                }
+            let selected = match pick_host_files(bins, true, &title, false, Some(&suggested_name)) {
+                Ok(paths) => paths,
+                Err(msg) => return err_resp(msg),
             };
-            if output.status.code() == Some(1) {
-                return err_resp("file selection cancelled");
-            }
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return err_resp(format!(
-                    "file picker failed ({}): {}",
-                    output.status,
-                    stderr.trim()
-                ));
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let Some(dest_path) = stdout.split('\n').find(|line| !line.is_empty()) else {
+            let Some(dest_path) = selected.into_iter().next() else {
                 return err_resp("file selection cancelled");
             };
-            match copy_out_saved_file(grants_dir, &staged_file, Path::new(dest_path)) {
+            match copy_out_saved_file(grants_dir, &staged_file, &dest_path) {
                 Ok(()) => PortalResponse::Ok,
                 Err(err) => err_resp(err.to_string()),
             }
         }
-        PortalRequest::PrepareSaveFile { .. } => {
-            err_resp("prepare-save-file not yet implemented")
+        PortalRequest::PrepareSaveFile {
+            title,
+            suggested_name,
+        } => {
+            if !cfg.file_chooser {
+                return err_resp("file-chooser bridge is disabled");
+            }
+            let Some(ref grants_dir) = cfg.grants_dir else {
+                return err_resp("grants directory is not configured");
+            };
+            let selected = match pick_host_files(bins, true, &title, false, Some(&suggested_name)) {
+                Ok(paths) => paths,
+                Err(msg) => return err_resp(msg),
+            };
+            let Some(dest_host_file) = selected.into_iter().next() else {
+                return err_resp("file selection cancelled");
+            };
+            let (staged_name, guest_path) =
+                match create_empty_staged_save_file(grants_dir, &suggested_name) {
+                    Ok(created) => created,
+                    Err(err) => return err_resp(err.to_string()),
+                };
+            if let Err(err) = spawn_save_file_inotify_watcher(
+                grants_dir.clone(),
+                staged_name.clone(),
+                dest_host_file,
+                Arc::clone(stop),
+                Arc::clone(active_watchers),
+            ) {
+                let _ = remove_if_exists(&grants_dir.join(&staged_name));
+                return err_resp(err.to_string());
+            }
+            PortalResponse::GrantedFiles {
+                guest_paths: vec![guest_path],
+            }
         }
         PortalRequest::SubscribeSettings => {
             err_resp("subscribe-settings must be handled on connection")
@@ -756,12 +1233,67 @@ fn handle_portal_request(
     }
 }
 
+fn handle_subscribe_settings(stream: &mut UnixStream, stop: &Arc<AtomicBool>) {
+    let Ok(mut client) = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT) else {
+        return;
+    };
+    if client
+        .add_match(
+            "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'",
+            DBUS_PORTAL_CALL_TIMEOUT,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    while !stop.load(Ordering::Acquire) {
+        match client.wait_for_signal(
+            |m| {
+                m.msg.interface.as_deref() == Some("org.freedesktop.portal.Settings")
+                    && m.msg.member.as_deref() == Some("SettingChanged")
+            },
+            Some(SETTINGS_POLL_INTERVAL),
+        ) {
+            Ok(None) => continue,
+            Ok(Some(received)) => {
+                let mut body = received.msg.body.into_iter();
+                let (Some(Value::String(ns)), Some(Value::String(key)), Some(val)) =
+                    (body.next(), body.next(), body.next())
+                else {
+                    continue;
+                };
+                if body.next().is_some() {
+                    continue;
+                }
+                if let Some(sv) = filter_allowlisted_setting(&ns, &key, &val) {
+                    let _ = stream.set_write_timeout(Some(DBUS_PORTAL_CALL_TIMEOUT));
+                    if write_json_frame(
+                        stream,
+                        &PortalResponse::SettingChanged {
+                            namespace: ns,
+                            key,
+                            value: sv,
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn handle_portal_connection(
     mut stream: UnixStream,
     cfg: &PortalBridgeConfig,
     bins: &PortalBinaries,
     stop: &Arc<AtomicBool>,
     active_relays: &Arc<AtomicUsize>,
+    active_watchers: &Arc<AtomicUsize>,
 ) {
     loop {
         match read_json_frame::<_, PortalRequest>(&mut stream) {
@@ -827,8 +1359,12 @@ fn handle_portal_connection(
                 drop(relay_guard);
                 break;
             }
+            Ok(Some(PortalRequest::SubscribeSettings)) => {
+                handle_subscribe_settings(&mut stream, stop);
+                break;
+            }
             Ok(Some(req)) => {
-                let resp = handle_portal_request(req, cfg, bins);
+                let resp = handle_portal_request(req, cfg, bins, stop, active_watchers);
                 if write_json_frame(&mut stream, &resp).is_err() {
                     break;
                 }
@@ -880,6 +1416,7 @@ fn start_portal_bridge_with_bins(
     let thread_stop = Arc::clone(&stop);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_relays = Arc::new(AtomicUsize::new(0));
+    let active_watchers = Arc::new(AtomicUsize::new(0));
 
     let handle = thread::Builder::new()
         .name("microbox-portal-accept".to_string())
@@ -901,6 +1438,7 @@ fn start_portal_bridge_with_bins(
                         let conn_bins = bins.clone();
                         let conn_stop = Arc::clone(&thread_stop);
                         let conn_relays = Arc::clone(&active_relays);
+                        let conn_watchers = Arc::clone(&active_watchers);
                         let _ = thread::Builder::new()
                             .name("microbox-portal-conn".to_string())
                             .spawn(move || {
@@ -911,6 +1449,7 @@ fn start_portal_bridge_with_bins(
                                     &conn_bins,
                                     &conn_stop,
                                     &conn_relays,
+                                    &conn_watchers,
                                 );
                             });
                     }
@@ -1133,6 +1672,10 @@ mod tests {
                 suggested_name: "out.txt".to_string(),
                 staged_file: "staged.txt".to_string(),
             },
+            PortalRequest::PrepareSaveFile {
+                title: "Save".to_string(),
+                suggested_name: "out.txt".to_string(),
+            },
         ] {
             match roundtrip_portal(&mut client, &req) {
                 PortalResponse::Error { .. } => {}
@@ -1196,6 +1739,7 @@ mod tests {
                 xdg_open: mock_xdg_open,
                 gdbus: mock_gdbus,
                 zenity: mock_zenity,
+                prefer_dbus: false,
             },
         )
         .expect("start enabled portal bridge");
@@ -1409,8 +1953,16 @@ mod tests {
         let bins = PortalBinaries::default();
         let server_stop = Arc::clone(&stop);
         let server_active = Arc::clone(&active);
+        let server_watchers = Arc::new(AtomicUsize::new(0));
         let server_thread = thread::spawn(move || {
-            handle_portal_connection(server, &cfg, &bins, &server_stop, &server_active);
+            handle_portal_connection(
+                server,
+                &cfg,
+                &bins,
+                &server_stop,
+                &server_active,
+                &server_watchers,
+            );
         });
 
         let resp = roundtrip_portal(
@@ -1435,5 +1987,262 @@ mod tests {
         let sanitized = sanitize_suggested_filename(&input);
         assert!(sanitized.len() <= 200);
         assert!(sanitized.starts_with("aé"));
+    }
+
+    #[test]
+    fn decode_file_uri_handles_percent_encoding_and_rejects_invalid() {
+        assert_eq!(
+            decode_file_uri("file:///home/user/doc.txt"),
+            Some(PathBuf::from("/home/user/doc.txt"))
+        );
+        assert_eq!(
+            decode_file_uri("file://localhost/tmp/My%20Report%20%281%29.pdf"),
+            Some(PathBuf::from("/tmp/My Report (1).pdf"))
+        );
+        assert_eq!(
+            decode_file_uri("file:///tmp/caf%C3%A9.txt"),
+            Some(PathBuf::from("/tmp/café.txt"))
+        );
+
+        for bad in [
+            "",
+            "http://example.com/a",
+            "/abs/path",
+            "file://example.com/a",
+            "file://localhost.localdomain/a",
+            "file://localhost",
+            "file://relative",
+            "file:///bad%00nul",
+            "file:///bad%2",
+            "file:///bad%",
+            "file:///bad%ZZ",
+            "file:///raw\0nul",
+        ] {
+            assert_eq!(
+                decode_file_uri(bad),
+                None,
+                "expected URI `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_allowlisted_setting_enforces_allowlist_and_bounds() {
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "color-scheme",
+                &Value::Variant(Box::new(Value::Uint32(1))),
+            ),
+            Some(SettingValue::Uint32(1))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "color-scheme",
+                &Value::Uint32(3),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "color-scheme",
+                &Value::String("1".to_string()),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "contrast",
+                &Value::Uint32(1),
+            ),
+            Some(SettingValue::Uint32(1))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "contrast",
+                &Value::Uint32(2),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "accent-color",
+                &Value::Variant(Box::new(Value::Struct(vec![
+                    Value::Double(0.41960784313725491),
+                    Value::Double(0.64313725490196083),
+                    Value::Double(1.0),
+                ]))),
+            ),
+            Some(SettingValue::AccentColorRgb([27499, 42148, 65535]))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "accent-color",
+                &Value::Struct(vec![
+                    Value::Double(f64::NAN),
+                    Value::Double(0.5),
+                    Value::Double(1.5),
+                ]),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.freedesktop.appearance",
+                "unknown",
+                &Value::Uint32(0),
+            ),
+            None
+        );
+
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                &Value::String("  prefer-dark ".to_string()),
+            ),
+            Some(SettingValue::String("prefer-dark".to_string()))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "gtk-theme",
+                &Value::String("Bad\x07Theme".to_string()),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "icon-theme",
+                &Value::String(String::new()),
+            ),
+            None
+        );
+        let long_font = "é".repeat(80);
+        match filter_allowlisted_setting(
+            "org.gnome.desktop.interface",
+            "font-name",
+            &Value::String(long_font),
+        ) {
+            Some(SettingValue::String(s)) => {
+                assert!(s.len() <= MAX_THEME_VALUE_LEN);
+                assert_eq!(s.chars().count(), 64);
+            }
+            other => panic!("expected truncated String, got {other:?}"),
+        }
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "cursor-size",
+                &Value::Int32(24),
+            ),
+            Some(SettingValue::Int32(24))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "cursor-size",
+                &Value::Uint32(48),
+            ),
+            Some(SettingValue::Int32(48))
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "cursor-size",
+                &Value::Int32(0),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "cursor-size",
+                &Value::Int32(257),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.gnome.desktop.interface",
+                "other-key",
+                &Value::String("ok".to_string()),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_allowlisted_setting(
+                "org.other.namespace",
+                "color-scheme",
+                &Value::Uint32(1),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prepare_save_file_inotify_watcher_copies_out_on_close_write() {
+        let dir = TempDir::new("inotify-save");
+        let grants_dir = dir.path().join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+        let dest_file = dir.path().join("dest.txt");
+
+        let (staged_name, guest_path) =
+            create_empty_staged_save_file(&grants_dir, "report.txt").expect("create staged save");
+        assert!(guest_path.starts_with(GUEST_GRANTS_DIR));
+        assert_eq!(
+            guest_path.file_name().and_then(|n| n.to_str()),
+            Some(staged_name.as_str())
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        spawn_save_file_inotify_watcher(
+            grants_dir.clone(),
+            staged_name.clone(),
+            dest_file.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&active_watchers),
+        )
+        .expect("spawn inotify watcher");
+        assert_eq!(active_watchers.load(Ordering::Acquire), 1);
+
+        {
+            let mut staged = File::create(grants_dir.join(&staged_name)).expect("open staged");
+            staged.write_all(b"saved-via-inotify").expect("write staged");
+            staged.flush().expect("flush staged");
+        }
+
+        let copy_deadline = Instant::now() + Duration::from_secs(2);
+        let copied = loop {
+            if fs::read(&dest_file).ok().as_deref() == Some(b"saved-via-inotify") {
+                break true;
+            }
+            if Instant::now() >= copy_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(copied, "timed out waiting for inotify copy-out to dest_file");
+
+        stop.store(true, Ordering::Release);
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let drained = loop {
+            if active_watchers.load(Ordering::Acquire) == 0 {
+                break true;
+            }
+            if Instant::now() >= drain_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(drained, "timed out waiting for active_watchers to drain to 0");
     }
 }

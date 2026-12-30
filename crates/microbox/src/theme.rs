@@ -2,17 +2,15 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use microbox_core::ThemeSnapshot;
+use tema_dbus::blocking::BlockingClient;
+use tema_dbus::wire::{Message, Value};
 
 const MAX_INI_BYTES: u64 = 32 * 1024;
-const MAX_GDBUS_BYTES: u64 = 32 * 1024;
-const MAX_THEME_VALUE_LEN: usize = 128;
+pub(crate) const MAX_THEME_VALUE_LEN: usize = 128;
 const PORTAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const PORTAL_PROBE_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GtkIniSettings {
@@ -24,7 +22,7 @@ pub struct GtkIniSettings {
     pub font_name: Option<String>,
 }
 
-fn sanitize_theme_value(raw: &str, max_len: usize) -> Option<String> {
+pub(crate) fn sanitize_theme_value(raw: &str, max_len: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -122,122 +120,118 @@ fn read_bounded_ini(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn extract_gvariant_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("'{key}'");
-    let mut search_from = 0;
-    while let Some(rel_idx) = stdout[search_from..].find(&needle) {
-        let after_key = &stdout[search_from + rel_idx + needle.len()..];
-        let trimmed = after_key.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let after_ws = after_colon.trim_start();
-            if let Some(inside) = after_ws.strip_prefix('<')
-                && let Some((val, _)) = inside.split_once('>')
-            {
-                return Some(val.trim());
-            }
-        }
-        search_from += rel_idx + needle.len();
-    }
-    None
-}
-
-fn parse_gvariant_uint32(val: &str) -> Option<u32> {
-    let rest = val.strip_prefix("uint32")?;
-    if !rest.starts_with(char::is_whitespace) {
+fn scale_unit_channel(val: &Value) -> Option<u16> {
+    let Value::Double(v) = val else {
         return None;
-    }
-    rest.trim().parse::<u32>().ok()
-}
-
-fn parse_unit_channel(raw: &str) -> Option<u16> {
-    let v: f64 = raw.trim().parse().ok()?;
-    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+    };
+    if !v.is_finite() || !(0.0..=1.0).contains(v) {
         return None;
     }
     Some((v * 65535.0).round() as u16)
 }
 
-/// Parses `gdbus call ... org.freedesktop.portal.Settings.ReadAll '["org.freedesktop.appearance"]'`
-/// output into `(color_scheme, contrast, accent_color_rgb)`.
-pub fn parse_portal_appearance(stdout: &str) -> (Option<u32>, Option<u32>, Option<[u16; 3]>) {
-    let color_scheme = extract_gvariant_value(stdout, "color-scheme")
-        .and_then(parse_gvariant_uint32)
-        .filter(|&n| n <= 2);
-    let contrast = extract_gvariant_value(stdout, "contrast")
-        .and_then(parse_gvariant_uint32)
-        .filter(|&n| n <= 1);
-    let accent_color_rgb = extract_gvariant_value(stdout, "accent-color").and_then(|val| {
-        let inner = val.strip_prefix('(')?.strip_suffix(')')?;
-        let mut parts = inner.split(',');
-        let r = parse_unit_channel(parts.next()?)?;
-        let g = parse_unit_channel(parts.next()?)?;
-        let b = parse_unit_channel(parts.next()?)?;
-        if parts.next().is_some() {
-            return None;
+pub(crate) fn extract_accent_color_rgb(val: &Value) -> Option<[u16; 3]> {
+    let Value::Struct(fields) = val else {
+        return None;
+    };
+    if fields.len() != 3 {
+        return None;
+    }
+    let r = scale_unit_channel(&fields[0])?;
+    let g = scale_unit_channel(&fields[1])?;
+    let b = scale_unit_channel(&fields[2])?;
+    Some([r, g, b])
+}
+
+/// Decodes a `org.freedesktop.portal.Settings.ReadAll` `a{sa{sv}}` D-Bus reply body into
+/// `(color_scheme, contrast, accent_color_rgb)`.
+pub fn extract_portal_appearance_from_value(
+    body: &[Value],
+) -> (Option<u32>, Option<u32>, Option<[u16; 3]>) {
+    let Some(Value::Array {
+        items: ns_entries, ..
+    }) = body.first()
+    else {
+        return (None, None, None);
+    };
+
+    let mut color_scheme = None;
+    let mut contrast = None;
+    let mut accent_color_rgb = None;
+
+    for ns_entry in ns_entries {
+        let Value::DictEntry(ns_key, ns_val) = ns_entry else {
+            continue;
+        };
+        let Value::String(ns) = ns_key.as_ref() else {
+            continue;
+        };
+        if ns != "org.freedesktop.appearance" {
+            continue;
         }
-        Some([r, g, b])
-    });
+        let Value::Array {
+            items: kv_entries, ..
+        } = ns_val.as_ref()
+        else {
+            continue;
+        };
+
+        for kv_entry in kv_entries {
+            let Value::DictEntry(k_val, v_val) = kv_entry else {
+                continue;
+            };
+            let Value::String(key) = k_val.as_ref() else {
+                continue;
+            };
+            let mut val = v_val.as_ref();
+            while let Value::Variant(inner) = val {
+                val = inner.as_ref();
+            }
+            match key.as_str() {
+                "color-scheme" => {
+                    if let Value::Uint32(n) = val
+                        && *n <= 2
+                    {
+                        color_scheme = Some(*n);
+                    }
+                }
+                "contrast" => {
+                    if let Value::Uint32(n) = val
+                        && *n <= 1
+                    {
+                        contrast = Some(*n);
+                    }
+                }
+                "accent-color" => {
+                    if let Some(rgb) = extract_accent_color_rgb(val) {
+                        accent_color_rgb = Some(rgb);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     (color_scheme, contrast, accent_color_rgb)
 }
 
 fn probe_portal_appearance() -> (Option<u32>, Option<u32>, Option<[u16; 3]>) {
-    let Ok(mut child) = Command::new("/usr/bin/gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.portal.Desktop",
-            "--object-path",
-            "/org/freedesktop/portal/desktop",
-            "--method",
-            "org.freedesktop.portal.Settings.ReadAll",
-            r#"["org.freedesktop.appearance"]"#,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Ok(mut client) = BlockingClient::connect_session(PORTAL_PROBE_TIMEOUT) else {
         return (None, None, None);
     };
-
-    let deadline = Instant::now() + PORTAL_PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break None;
-                };
-                if remaining.is_zero() {
-                    break None;
-                }
-                thread::sleep(remaining.min(PORTAL_PROBE_POLL));
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let msg = Message::method_call(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        "ReadAll",
+    )
+    .arg(Value::string_array(vec![
+        "org.freedesktop.appearance".into(),
+    ]));
+    let Ok(reply) = client.call(msg, &[], PORTAL_PROBE_TIMEOUT) else {
         return (None, None, None);
     };
-
-    if !status.success() {
-        return (None, None, None);
-    }
-
-    let Some(stdout) = child.stdout.take() else {
-        return (None, None, None);
-    };
-    let mut buf = Vec::new();
-    if stdout.take(MAX_GDBUS_BYTES).read_to_end(&mut buf).is_err() {
-        return (None, None, None);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    parse_portal_appearance(&text)
+    extract_portal_appearance_from_value(&reply.msg.body)
 }
 
 fn host_config_dir() -> Option<PathBuf> {
@@ -373,25 +367,86 @@ gtk-font-name=ShouldBeIgnored
     }
 
     #[test]
-    fn parse_portal_appearance_handles_gvariant_and_malformed_inputs() {
-        let sample = "({'org.freedesktop.appearance': {'contrast': <uint32 0>, 'color-scheme': <uint32 1>, 'accent-color': <(0.41960784313725491, 0.64313725490196083, 1.0)>}},)\n";
-        let (scheme, contrast, accent) = parse_portal_appearance(sample);
-        assert_eq!(scheme, Some(1));
-        assert_eq!(contrast, Some(0));
-        assert_eq!(accent, Some([27499, 42148, 65535]));
-
-        assert_eq!(parse_portal_appearance("({},)"), (None, None, None));
-        assert_eq!(parse_portal_appearance("not gvariant"), (None, None, None));
+    fn extract_portal_appearance_handles_dbus_values_and_invalid_ranges() {
+        let valid_reply = vec![Value::Array {
+            elem_sig: "{sa{sv}}".to_string(),
+            items: vec![
+                Value::DictEntry(
+                    Box::new(Value::String("org.other.ns".to_string())),
+                    Box::new(Value::dict_sv(vec![(
+                        "color-scheme".to_string(),
+                        Value::Uint32(2),
+                    )])),
+                ),
+                Value::DictEntry(
+                    Box::new(Value::String("org.freedesktop.appearance".to_string())),
+                    Box::new(Value::dict_sv(vec![
+                        ("contrast".to_string(), Value::Uint32(0)),
+                        ("color-scheme".to_string(), Value::Uint32(1)),
+                        (
+                            "accent-color".to_string(),
+                            Value::Struct(vec![
+                                Value::Double(0.41960784313725491),
+                                Value::Double(0.64313725490196083),
+                                Value::Double(1.0),
+                            ]),
+                        ),
+                    ])),
+                ),
+            ],
+        }];
         assert_eq!(
-            parse_portal_appearance(
-                "({'org.freedesktop.appearance': {'contrast': <uint32 9>, 'color-scheme': <uint32 3>, 'accent-color': <(NaN, 0.5, 1.5)>}},)"
-            ),
+            extract_portal_appearance_from_value(&valid_reply),
+            (Some(1), Some(0), Some([27499, 42148, 65535]))
+        );
+
+        assert_eq!(
+            extract_portal_appearance_from_value(&[Value::Array {
+                elem_sig: "{sa{sv}}".to_string(),
+                items: vec![],
+            }]),
             (None, None, None)
         );
+        assert_eq!(extract_portal_appearance_from_value(&[]), (None, None, None));
+
+        let invalid_ranges = vec![Value::Array {
+            elem_sig: "{sa{sv}}".to_string(),
+            items: vec![Value::DictEntry(
+                Box::new(Value::String("org.freedesktop.appearance".to_string())),
+                Box::new(Value::dict_sv(vec![
+                    ("contrast".to_string(), Value::Uint32(9)),
+                    ("color-scheme".to_string(), Value::Uint32(3)),
+                    (
+                        "accent-color".to_string(),
+                        Value::Struct(vec![
+                            Value::Double(f64::NAN),
+                            Value::Double(0.5),
+                            Value::Double(1.5),
+                        ]),
+                    ),
+                ])),
+            )],
+        }];
         assert_eq!(
-            parse_portal_appearance(
-                "({'org.freedesktop.appearance': {'color-scheme': <uint32 2>, 'accent-color': <(0.0, 0.5)>}},)"
-            ),
+            extract_portal_appearance_from_value(&invalid_ranges),
+            (None, None, None)
+        );
+
+        let partial = vec![Value::Array {
+            elem_sig: "{sa{sv}}".to_string(),
+            items: vec![Value::DictEntry(
+                Box::new(Value::String("org.freedesktop.appearance".to_string())),
+                Box::new(Value::dict_sv(vec![
+                    ("color-scheme".to_string(), Value::Uint32(2)),
+                    (
+                        "accent-color".to_string(),
+                        Value::Struct(vec![Value::Double(0.0), Value::Double(0.5)]),
+                    ),
+                ])),
+            )],
+        }];
+        assert_eq!(
+            extract_portal_appearance_from_value(&partial),
             (Some(2), None, None)
         );
     }
