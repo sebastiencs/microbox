@@ -126,7 +126,8 @@ pub struct X11Wm<C: Connection> {
 
 impl<C: Connection> X11Wm<C> {
     /// Interns required atoms, selects `SubstructureRedirect` on the root window,
-    /// publishes EWMH `_NET_SUPPORTING_WM_CHECK` and `_NET_SUPPORTED`, and flushes.
+    /// publishes EWMH `_NET_SUPPORTING_WM_CHECK` and `_NET_SUPPORTED`, claims
+    /// `WM_S<screen>` selection ownership, and flushes.
     pub fn init(conn: C, screen_num: usize) -> Result<Self, String> {
         let root = conn
             .setup()
@@ -136,6 +137,13 @@ impl<C: Connection> X11Wm<C> {
             .root;
 
         let atoms = X11Atoms::intern(&conn)?;
+        let wm_s_name = format!("WM_S{screen_num}");
+        let wm_s_atom = conn
+            .intern_atom(false, wm_s_name.as_bytes())
+            .map_err(|e| format!("X11 intern_atom send failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 intern_atom({wm_s_name}) reply failed: {e}"))?
+            .atom;
 
         let root_mask = EventMask::SUBSTRUCTURE_REDIRECT
             | EventMask::SUBSTRUCTURE_NOTIFY
@@ -215,6 +223,9 @@ impl<C: Connection> X11Wm<C> {
             ],
         )
         .map_err(|e| format!("X11 set _NET_SUPPORTED on root failed: {e}"))?;
+
+        conn.set_selection_owner(wm_check_window, wm_s_atom, x11rb::CURRENT_TIME)
+            .map_err(|e| format!("X11 set_selection_owner({wm_s_name}) failed: {e}"))?;
 
         conn.flush()
             .map_err(|e| format!("X11 flush failed during init: {e}"))?;
@@ -812,6 +823,10 @@ mod tests {
             std::mem::take(&mut self.state.borrow_mut().requests)
         }
 
+        fn atom(&self, name: &str) -> Option<Atom> {
+            self.state.borrow().atoms.get(name).copied()
+        }
+
         fn flushes(&self) -> usize {
             self.state.borrow().flushes
         }
@@ -1081,8 +1096,19 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 12 InternAtom + ChangeWindowAttributes(root) + CreateWindow(check) + 5 ChangeProperty
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 12);
+        // 13 InternAtom (12 X11Atoms + WM_S0) + ChangeWindowAttributes(root) + CreateWindow(check)
+        // + 5 ChangeProperty + SetSelectionOwner(WM_S0)
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 13);
+        let wm_s0_atom = wm
+            .conn()
+            .atom("WM_S0")
+            .expect("WM_S0 should be interned during init");
+        assert!(reqs.iter().any(|r| {
+            r.opcode == 16 && {
+                let name_len = u16::from_ne_bytes([r.bytes[4], r.bytes[5]]) as usize;
+                &r.bytes[8..8 + name_len] == b"WM_S0"
+            }
+        }));
         let root_cwa = reqs.iter().find(|r| r.opcode == 2).unwrap();
         assert_eq!(u32::from_ne_bytes(root_cwa.bytes[4..8].try_into().unwrap()), 0x100);
         let expected_mask = u32::from(
@@ -1094,13 +1120,34 @@ mod tests {
             u32::from_ne_bytes(root_cwa.bytes[12..16].try_into().unwrap()),
             expected_mask
         );
-        assert!(reqs.iter().any(|r| r.opcode == 1)); // CreateWindow
+        let create_idx = reqs
+            .iter()
+            .position(|r| r.opcode == 1)
+            .expect("CreateWindow should be sent");
         let prop_reqs: Vec<_> = reqs.iter().filter(|r| r.opcode == 18).collect();
         assert_eq!(prop_reqs.len(), 5); // ChangeProperty
         assert!(
             prop_reqs
                 .iter()
                 .any(|r| r.bytes.windows(12).any(|w| w == b"microbox-xwm"))
+        );
+        let set_sel_idx = reqs
+            .iter()
+            .position(|r| r.opcode == 22)
+            .expect("SetSelectionOwner should be sent");
+        assert!(set_sel_idx > create_idx);
+        let set_sel = &reqs[set_sel_idx];
+        assert_eq!(
+            u32::from_ne_bytes(set_sel.bytes[4..8].try_into().unwrap()),
+            wm.wm_check_window
+        );
+        assert_eq!(
+            u32::from_ne_bytes(set_sel.bytes[8..12].try_into().unwrap()),
+            wm_s0_atom
+        );
+        assert_eq!(
+            u32::from_ne_bytes(set_sel.bytes[12..16].try_into().unwrap()),
+            x11rb::CURRENT_TIME
         );
     }
 

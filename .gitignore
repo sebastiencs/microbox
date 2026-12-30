@@ -2,3 +2,4 @@
 crates/microbox-init/target
 crates/microbox-wl-proxy/target
 crates/microbox-portal/target
+crates/microbox-xwm/target
