@@ -1,17 +1,28 @@
-use std::collections::HashMap;
-use std::future::Future;
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use microbox_core::proto::{PortalRequest, PortalResponse};
 use microbox_core::spec::ThemeSnapshot;
-use zbus::names::OwnedBusName;
-use zbus::wire::OwnedObjectPath;
-use zbus::{OwnedVariant, Variant};
+use tema_dbus::address::BusAddress;
+use tema_dbus::bridge::{command_bridge, CommandSender};
+use tema_dbus::bus::{
+    self, NAME_FLAG_DO_NOT_QUEUE, REQUEST_NAME_REPLY_ALREADY_OWNER,
+    REQUEST_NAME_REPLY_PRIMARY_OWNER,
+};
+use tema_dbus::connection::{CallResult, DbusAction, DbusCallbacks, DbusConnection, DbusConnectionId};
+use tema_dbus::server::{
+    CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, ReplyHandle,
+    ERR_FAILED, ERR_INVALID_ARGS,
+};
+use tema_dbus::wire::{Message, Value};
+use tema_dbus::{DbusError, ReceivedMessage};
+use tema_runner::io_uring::model::IoUringState;
+use tema_runner::{
+    DefaultShutdown, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, Runner,
+    RunnerState, ShutdownReason,
+};
 
 mod portal_io;
 
@@ -20,18 +31,135 @@ use crate::portal_io::{
     portal_roundtrip, replay_oauth_callback_to_guest, write_ready_file,
 };
 
-fn to_owned_variant<'a, T>(val: T) -> OwnedVariant
-where
-    T: Into<Variant<'a>>,
-{
-    val.into()
-        .try_into_owned()
-        .expect("in-memory zbus Variant converts to OwnedVariant")
+struct PortalState {
+    pending_replies: BTreeMap<u64, ReplyHandle<PortalState>>,
+    next_seq: u64,
+    cmd_tx: CommandSender<PortalCommand>,
+    portal_sock: PathBuf,
+}
+
+impl RunnerState for PortalState {
+    type Shutdown = DefaultShutdown;
+}
+
+impl PortalState {
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+}
+
+enum PortalCommand {
+    NotifyDone {
+        req_id: u64,
+        result: Result<u32, String>,
+    },
+    EmitPortalResponse {
+        handle_path: String,
+        dest: Option<String>,
+        response_code: u32,
+        results: Vec<(String, Value)>,
+    },
+}
+
+enum PortalAppAction {
+    MethodCall(ReceivedMessage),
+    NameAcquired(CallResult),
+    Disconnected(DbusError),
+    WorkerCommand(PortalCommand),
+}
+
+impl ModelAction for PortalAppAction {}
+
+struct PortalAppModel {
+    conn_id: DbusConnectionId<PortalState>,
+    server: ObjectServer<PortalState>,
+    pending_names: usize,
+    ready_file: Option<PathBuf>,
+}
+
+impl Model for PortalAppModel {
+    type State = PortalState;
+    type Action = PortalAppAction;
+
+    fn process(
+        &mut self,
+        state: &mut PortalState,
+        action: PortalAppAction,
+        dispatcher: &mut Dispatcher<PortalState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            PortalAppAction::MethodCall(received) => {
+                self.server.dispatch_method_call(state, received, dispatcher);
+            }
+            PortalAppAction::NameAcquired(res) => {
+                let msg = res.map_err(|err| {
+                    ModelFailure::Shutdown(ShutdownReason::Fatal {
+                        source: "dbus",
+                        message: format!("RequestName failed: {err}"),
+                    })
+                })?;
+                let code = bus::decode_u32_reply(&msg.msg).map_err(|err| {
+                    ModelFailure::Shutdown(ShutdownReason::Fatal {
+                        source: "dbus",
+                        message: format!("invalid RequestName reply: {err}"),
+                    })
+                })?;
+                if code != REQUEST_NAME_REPLY_PRIMARY_OWNER
+                    && code != REQUEST_NAME_REPLY_ALREADY_OWNER
+                {
+                    return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
+                        source: "dbus",
+                        message: format!("RequestName returned unexpected code {code}"),
+                    }));
+                }
+
+                self.pending_names = self.pending_names.saturating_sub(1);
+                if self.pending_names == 0
+                    && let Some(ref ready_path) = self.ready_file
+                    && let Err(err) = write_ready_file(ready_path)
+                {
+                    return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
+                        source: "ready-file",
+                        message: format!("write ready file {}: {err}", ready_path.display()),
+                    }));
+                }
+            }
+            PortalAppAction::Disconnected(err) => {
+                return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
+                    source: "dbus",
+                    message: err.to_string(),
+                }));
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::NotifyDone { req_id, result }) => {
+                if let Some(handle) = state.pending_replies.remove(&req_id) {
+                    match result {
+                        Ok(id) => handle.reply(dispatcher, vec![Value::Uint32(id)]),
+                        Err(message) => handle.error(dispatcher, ERR_FAILED, message),
+                    }
+                }
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::EmitPortalResponse {
+                handle_path,
+                dest,
+                response_code,
+                results,
+            }) => {
+                let mut msg =
+                    Message::signal(handle_path, "org.freedesktop.portal.Request", "Response");
+                msg.destination = dest;
+                msg.body = vec![Value::Uint32(response_code), Value::dict_sv(results)];
+                dispatcher.dispatch_to(self.conn_id, DbusAction::Send { msg, fds: Vec::new() });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 struct SettingsStore {
-    namespaces: HashMap<String, HashMap<String, OwnedVariant>>,
+    namespaces: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl SettingsStore {
@@ -44,19 +172,21 @@ impl SettingsStore {
         };
         let contrast: u32 = theme.and_then(|t| t.contrast).unwrap_or(0);
 
-        let mut appearance = HashMap::new();
-        appearance.insert("color-scheme".to_string(), to_owned_variant(color_scheme));
-        appearance.insert("contrast".to_string(), to_owned_variant(contrast));
+        let mut appearance = BTreeMap::new();
+        appearance.insert("color-scheme".to_string(), Value::Uint32(color_scheme));
+        appearance.insert("contrast".to_string(), Value::Uint32(contrast));
         if let Some([r, g, b]) = theme.and_then(|t| t.accent_color_rgb) {
-            let accent = (
-                f64::from(r) / 65535.0,
-                f64::from(g) / 65535.0,
-                f64::from(b) / 65535.0,
+            appearance.insert(
+                "accent-color".to_string(),
+                Value::Struct(vec![
+                    Value::Double(f64::from(r) / 65535.0),
+                    Value::Double(f64::from(g) / 65535.0),
+                    Value::Double(f64::from(b) / 65535.0),
+                ]),
             );
-            appearance.insert("accent-color".to_string(), to_owned_variant(accent));
         }
 
-        let mut gnome = HashMap::new();
+        let mut gnome = BTreeMap::new();
         let gnome_color_scheme = match color_scheme {
             1 => "prefer-dark",
             2 => "prefer-light",
@@ -64,69 +194,79 @@ impl SettingsStore {
         };
         gnome.insert(
             "color-scheme".to_string(),
-            to_owned_variant(gnome_color_scheme),
+            Value::String(gnome_color_scheme.to_string()),
         );
 
         if let Some(t) = theme {
             if let Some(ref gtk_theme) = t.gtk_theme {
-                gnome.insert("gtk-theme".to_string(), to_owned_variant(gtk_theme.as_str()));
+                gnome.insert("gtk-theme".to_string(), Value::String(gtk_theme.clone()));
             }
             if let Some(ref icon_theme) = t.icon_theme {
-                gnome.insert(
-                    "icon-theme".to_string(),
-                    to_owned_variant(icon_theme.as_str()),
-                );
+                gnome.insert("icon-theme".to_string(), Value::String(icon_theme.clone()));
             }
             if let Some(ref cursor_theme) = t.cursor_theme {
                 gnome.insert(
                     "cursor-theme".to_string(),
-                    to_owned_variant(cursor_theme.as_str()),
+                    Value::String(cursor_theme.clone()),
                 );
             }
             if let Some(size) = t.cursor_size
                 && (1..=256).contains(&size)
             {
-                gnome.insert("cursor-size".to_string(), to_owned_variant(size as i32));
+                gnome.insert("cursor-size".to_string(), Value::Int32(size as i32));
             }
             if let Some(ref font_name) = t.font_name {
-                gnome.insert("font-name".to_string(), to_owned_variant(font_name.as_str()));
+                gnome.insert("font-name".to_string(), Value::String(font_name.clone()));
             }
         }
 
-        let mut namespaces = HashMap::new();
+        let mut namespaces = BTreeMap::new();
         namespaces.insert("org.freedesktop.appearance".to_string(), appearance);
         namespaces.insert("org.gnome.desktop.interface".to_string(), gnome);
         Self { namespaces }
     }
 
-    fn read_all(&self, namespaces: &[String]) -> HashMap<String, HashMap<String, OwnedVariant>> {
-        let mut out = HashMap::new();
-        for (ns, entries) in &self.namespaces {
-            let matched = namespaces.is_empty()
-                || namespaces.iter().any(|pattern| namespace_matches(pattern, ns));
-            if matched {
-                out.insert(ns.clone(), entries.clone());
-            }
+    fn read_all(&self, namespaces: &[String]) -> Value {
+        let items = self
+            .namespaces
+            .iter()
+            .filter(|(ns, _)| {
+                namespaces.is_empty()
+                    || namespaces.iter().any(|pattern| namespace_matches(pattern, ns))
+            })
+            .map(|(ns, kv)| {
+                let pairs: Vec<(String, Value)> =
+                    kv.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Value::DictEntry(
+                    Box::new(Value::String(ns.clone())),
+                    Box::new(Value::dict_sv(pairs)),
+                )
+            })
+            .collect();
+
+        Value::Array {
+            elem_sig: "{sa{sv}}".to_string(),
+            items,
         }
-        out
     }
 
-    fn get(&self, namespace: &str, key: &str) -> zbus::fdo::Result<&OwnedVariant> {
+    fn get(&self, namespace: &str, key: &str) -> Result<&Value, String> {
         self.namespaces
             .get(namespace)
             .and_then(|entries| entries.get(key))
-            .ok_or_else(|| zbus::fdo::Error::Failed(format!("setting {namespace}.{key} not found")))
+            .ok_or_else(|| format!("setting {namespace}.{key} not found"))
     }
 
-    fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
+    fn read(&self, namespace: &str, key: &str) -> Result<Value, String> {
         let inner = self.get(namespace, key)?;
-        Variant::Variant(Box::new(Variant::from(inner.clone())))
-            .try_into_owned()
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+        Ok(Value::Variant(Box::new(Value::Variant(Box::new(
+            inner.clone(),
+        )))))
     }
 
-    fn read_one(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
-        Ok(self.get(namespace, key)?.clone())
+    fn read_one(&self, namespace: &str, key: &str) -> Result<Value, String> {
+        let inner = self.get(namespace, key)?;
+        Ok(Value::Variant(Box::new(inner.clone())))
     }
 }
 
@@ -141,11 +281,11 @@ fn namespace_matches(pattern: &str, namespace: &str) -> bool {
     pattern == namespace
 }
 
-struct SettingsPortal {
+struct SettingsHandler {
     store: SettingsStore,
 }
 
-impl SettingsPortal {
+impl SettingsHandler {
     fn new(theme: Option<&ThemeSnapshot>) -> Self {
         Self {
             store: SettingsStore::from_theme(theme),
@@ -153,34 +293,106 @@ impl SettingsPortal {
     }
 }
 
-#[zbus::interface(name = "org.freedesktop.portal.Settings")]
-impl SettingsPortal {
-    #[zbus(property, name = "version")]
-    async fn version(&self) -> u32 {
-        2
+impl InterfaceHandler<PortalState> for SettingsHandler {
+    fn call(
+        &mut self,
+        _state: &mut PortalState,
+        _ctx: &mut CallContext<'_, PortalState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "ReadAll" => {
+                let [Value::Array { elem_sig, items }] = args.as_slice() else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "ReadAll expects (as namespaces)".to_string(),
+                    };
+                };
+                if elem_sig != "s" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "ReadAll expects string array (as)".to_string(),
+                    };
+                }
+                let mut namespaces = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::String(ns) = item else {
+                        return CallOutcome::Error {
+                            name: ERR_INVALID_ARGS.to_string(),
+                            message: "ReadAll expects string elements".to_string(),
+                        };
+                    };
+                    namespaces.push(ns.clone());
+                }
+                CallOutcome::Reply(vec![self.store.read_all(&namespaces)])
+            }
+            "Read" => {
+                let [Value::String(ns), Value::String(key)] = args.as_slice() else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "Read expects (string namespace, string key)".to_string(),
+                    };
+                };
+                match self.store.read(ns, key) {
+                    Ok(val) => CallOutcome::Reply(vec![val]),
+                    Err(message) => CallOutcome::Error {
+                        name: ERR_FAILED.to_string(),
+                        message,
+                    },
+                }
+            }
+            "ReadOne" => {
+                let [Value::String(ns), Value::String(key)] = args.as_slice() else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "ReadOne expects (string namespace, string key)".to_string(),
+                    };
+                };
+                match self.store.read_one(ns, key) {
+                    Ok(val) => CallOutcome::Reply(vec![val]),
+                    Err(message) => CallOutcome::Error {
+                        name: ERR_FAILED.to_string(),
+                        message,
+                    },
+                }
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
     }
 
-    async fn read_all(
-        &self,
-        namespaces: Vec<String>,
-    ) -> HashMap<String, HashMap<String, OwnedVariant>> {
-        self.store.read_all(&namespaces)
+    fn get_property(&self, _state: &PortalState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "version" => Ok(Value::Uint32(2)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
     }
 
-    async fn read(&self, namespace: String, key: String) -> zbus::fdo::Result<OwnedVariant> {
-        self.store.read(&namespace, &key)
-    }
-
-    async fn read_one(&self, namespace: String, key: String) -> zbus::fdo::Result<OwnedVariant> {
-        self.store.read_one(&namespace, &key)
+    fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(2))])
     }
 }
 
-fn build_request_handle_path(
-    sender: Option<&str>,
-    options: &HashMap<String, Variant<'_>>,
-    seq: u64,
-) -> OwnedObjectPath {
+fn find_option<'a>(options: &'a [Value], target_key: &str) -> Option<&'a Value> {
+    options.iter().find_map(|item| {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(k) = key.as_ref() else {
+            return None;
+        };
+        if k != target_key {
+            return None;
+        }
+        let Value::Variant(inner) = val.as_ref() else {
+            return None;
+        };
+        Some(inner.as_ref())
+    })
+}
+
+fn build_request_handle_path(sender: Option<&str>, options: &[Value], seq: u64) -> String {
     let sender_raw = sender.unwrap_or("");
     let sender_raw = sender_raw.strip_prefix(':').unwrap_or(sender_raw);
     let sender_clean: String = sender_raw
@@ -194,10 +406,9 @@ fn build_request_handle_path(
         sender_clean
     };
 
-    let token_clean: String = options
-        .get("handle_token")
+    let token_clean: String = find_option(options, "handle_token")
         .and_then(|v| match v {
-            Variant::Str(s) => Some(s.as_str()),
+            Value::String(s) => Some(s.as_str()),
             _ => None,
         })
         .map(|s| {
@@ -209,345 +420,428 @@ fn build_request_handle_path(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("microbox_{seq}"));
 
-    OwnedObjectPath::try_from(format!(
-        "/org/freedesktop/portal/desktop/request/{sender_clean}/{token_clean}"
-    ))
-    .expect("sanitized portal request handle path is a valid D-Bus object path")
+    format!("/org/freedesktop/portal/desktop/request/{sender_clean}/{token_clean}")
 }
 
-async fn emit_portal_response(
-    conn: &zbus::Connection,
-    handle_path: &OwnedObjectPath,
-    dest: Option<OwnedBusName>,
-    response_code: u32,
-    results: HashMap<String, OwnedVariant>,
-) -> zbus::Result<()> {
-    conn.emit_signal(
-        dest.as_ref(),
-        handle_path,
-        "org.freedesktop.portal.Request",
-        "Response",
-        &(response_code, results),
-    )
-    .await
-}
+struct NotificationsHandler;
 
-struct PortalCallFuture {
-    state: Arc<Mutex<(Option<Result<PortalResponse, String>>, Option<Waker>)>>,
-}
-
-impl Future for PortalCallFuture {
-    type Output = Result<PortalResponse, String>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(res) = guard.0.take() {
-            Poll::Ready(res)
-        } else {
-            guard.1 = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
-
-fn sender_dest(hdr: &zbus::message::Header<'_>) -> Option<OwnedBusName> {
-    hdr.sender()
-        .map(|s| OwnedBusName::from(zbus::names::BusName::from(s.to_owned())))
-}
-
-struct NotificationsService {
-    portal_sock: PathBuf,
-}
-
-impl NotificationsService {
-    fn new(portal_sock: PathBuf) -> Self {
-        Self { portal_sock }
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl NotificationsService {
-    async fn get_capabilities(&self) -> Vec<String> {
-        vec!["body".to_string()]
-    }
-
-    async fn get_server_information(&self) -> (String, String, String, String) {
-        (
-            "microbox-portal".to_string(),
-            "microbox".to_string(),
-            "0.1.0".to_string(),
-            "1.2".to_string(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn notify(
-        &self,
-        app_name: String,
-        replaces_id: u32,
-        _app_icon: String,
-        summary: String,
-        body: String,
-        _actions: Vec<String>,
-        _hints: HashMap<String, Variant<'_>>,
-        expire_timeout: i32,
-    ) -> zbus::fdo::Result<u32> {
-        let req = PortalRequest::Notify {
-            app_name,
-            summary,
-            body,
-            replaces_id,
-            expire_timeout_ms: expire_timeout,
-        };
-        let sock = self.portal_sock.clone();
-        let state: Arc<Mutex<(Option<Result<PortalResponse, String>>, Option<Waker>)>> =
-            Arc::new(Mutex::new((None, None)));
-        let state_bg = Arc::clone(&state);
-
-        std::thread::spawn(move || {
-            let res = portal_roundtrip(&sock, &req, Duration::from_secs(30)).map(|(resp, _)| resp);
-            let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
-            guard.0 = Some(res);
-            if let Some(waker) = guard.1.take() {
-                waker.wake();
+impl InterfaceHandler<PortalState> for NotificationsHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalState,
+        ctx: &mut CallContext<'_, PortalState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "GetCapabilities" => {
+                if !args.is_empty() {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "GetCapabilities expects no arguments".to_string(),
+                    };
+                }
+                CallOutcome::Reply(vec![Value::string_array(vec!["body".to_string()])])
             }
-        });
+            "GetServerInformation" => {
+                if !args.is_empty() {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "GetServerInformation expects no arguments".to_string(),
+                    };
+                }
+                CallOutcome::Reply(vec![
+                    Value::String("microbox-portal".to_string()),
+                    Value::String("microbox".to_string()),
+                    Value::String("0.1.0".to_string()),
+                    Value::String("1.2".to_string()),
+                ])
+            }
+            "CloseNotification" => {
+                let [Value::Uint32(_)] = args.as_slice() else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "CloseNotification expects (u id)".to_string(),
+                    };
+                };
+                CallOutcome::Reply(Vec::new())
+            }
+            "Notify" => {
+                let mut iter = args.into_iter();
+                let (
+                    Some(Value::String(app_name)),
+                    Some(Value::Uint32(replaces_id)),
+                    Some(Value::String(_app_icon)),
+                    Some(Value::String(summary)),
+                    Some(Value::String(body)),
+                    Some(Value::Array { .. }),
+                    Some(Value::Array { .. }),
+                    Some(Value::Int32(expire_timeout)),
+                    None,
+                ) = (
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                    iter.next(),
+                )
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "Notify expects (susssasa{sv}i)".to_string(),
+                    };
+                };
 
-        match (PortalCallFuture { state }).await {
-            Ok(PortalResponse::NotificationId { id }) => Ok(id),
-            Ok(PortalResponse::Error { message }) => Err(zbus::fdo::Error::Failed(message)),
-            Ok(other) => Err(zbus::fdo::Error::Failed(format!(
-                "unexpected portal response: {other:?}"
-            ))),
-            Err(err) => Err(zbus::fdo::Error::Failed(err)),
+                let Some(handle) = ctx.defer_reply() else {
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.to_string(),
+                        message: "reply already deferred".to_string(),
+                    };
+                };
+
+                let req_id = state.alloc_seq();
+                state.pending_replies.insert(req_id, handle);
+
+                let sock = state.portal_sock.clone();
+                let cmd_tx = state.cmd_tx.clone();
+                let req = PortalRequest::Notify {
+                    app_name,
+                    summary,
+                    body,
+                    replaces_id,
+                    expire_timeout_ms: expire_timeout,
+                };
+
+                std::thread::spawn(move || {
+                    let result = match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
+                        Ok((PortalResponse::NotificationId { id }, _)) => Ok(id),
+                        Ok((PortalResponse::Error { message }, _)) => Err(message),
+                        Ok((other, _)) => Err(format!("unexpected portal response: {other:?}")),
+                        Err(err) => Err(err),
+                    };
+                    let _ = cmd_tx.send(PortalCommand::NotifyDone { req_id, result });
+                });
+
+                CallOutcome::Deferred
+            }
+            _ => CallOutcome::UnknownMethod,
         }
     }
-
-    async fn close_notification(&self, _id: u32) -> zbus::fdo::Result<()> {
-        Ok(())
-    }
 }
 
-struct OpenUriPortal {
-    portal_sock: PathBuf,
-    seq: Arc<AtomicU64>,
-}
+struct OpenUriHandler;
 
-impl OpenUriPortal {
-    fn new(portal_sock: PathBuf, seq: Arc<AtomicU64>) -> Self {
-        Self { portal_sock, seq }
-    }
-}
+impl InterfaceHandler<PortalState> for OpenUriHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalState,
+        ctx: &mut CallContext<'_, PortalState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "OpenURI" => {
+                let mut iter = args.into_iter();
+                let (
+                    Some(Value::String(_parent_window)),
+                    Some(Value::String(uri)),
+                    Some(Value::Array { elem_sig, items }),
+                    None,
+                ) = (iter.next(), iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "OpenURI expects (ssa{sv})".to_string(),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "OpenURI options must have signature a{sv}".to_string(),
+                    };
+                }
 
-#[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
-impl OpenUriPortal {
-    #[zbus(property, name = "version")]
-    async fn version(&self) -> u32 {
-        4
-    }
+                let seq = state.alloc_seq();
+                let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
+                let dest = ctx.sender().map(str::to_owned);
+                let oauth_port = extract_oauth_redirect_port(&uri);
+                let sock = state.portal_sock.clone();
+                let cmd_tx = state.cmd_tx.clone();
+                let handle_clone = handle_path.clone();
 
-    #[zbus(name = "OpenURI")]
-    async fn open_uri(
-        &self,
-        #[zbus(header)] hdr: zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
-        _parent_window: String,
-        uri: String,
-        options: HashMap<String, Variant<'_>>,
-    ) -> zbus::fdo::Result<OwnedObjectPath> {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let handle_path =
-            build_request_handle_path(hdr.sender().map(|s| s.as_str()), &options, seq);
-        let dest = sender_dest(&hdr);
-        let oauth_port = extract_oauth_redirect_port(&uri);
-        let sock = self.portal_sock.clone();
-        let conn = conn.clone();
-        let handle_clone = handle_path.clone();
-
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            let req = PortalRequest::OpenUri { uri, oauth_port };
-            match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
-                Ok((PortalResponse::Ok, mut stream)) => {
-                    let _ = zbus::block_on(emit_portal_response(
-                        &conn,
-                        &handle_clone,
-                        dest,
-                        0,
-                        HashMap::new(),
-                    ));
-                    if let Some(port) = oauth_port {
-                        replay_oauth_callback_to_guest(&mut stream, port);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let req = PortalRequest::OpenUri { uri, oauth_port };
+                    match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
+                        Ok((PortalResponse::Ok, mut stream)) => {
+                            let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                                handle_path: handle_clone,
+                                dest,
+                                response_code: 0,
+                                results: Vec::new(),
+                            });
+                            if let Some(port) = oauth_port {
+                                replay_oauth_callback_to_guest(&mut stream, port);
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                                handle_path: handle_clone,
+                                dest,
+                                response_code: 2,
+                                results: Vec::new(),
+                            });
+                        }
                     }
-                }
-                Ok(_) | Err(_) => {
-                    let _ = zbus::block_on(emit_portal_response(
-                        &conn,
-                        &handle_clone,
-                        dest,
-                        2,
-                        HashMap::new(),
-                    ));
-                }
+                });
+
+                CallOutcome::Reply(vec![Value::ObjectPath(handle_path)])
             }
-        });
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
 
-        Ok(handle_path)
+    fn get_property(&self, _state: &PortalState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "version" => Ok(Value::Uint32(4)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
+    }
+
+    fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(4))])
     }
 }
 
-struct FileChooserPortal {
-    portal_sock: PathBuf,
-    seq: Arc<AtomicU64>,
-}
+struct FileChooserHandler;
 
-impl FileChooserPortal {
-    fn new(portal_sock: PathBuf, seq: Arc<AtomicU64>) -> Self {
-        Self { portal_sock, seq }
-    }
-}
+impl InterfaceHandler<PortalState> for FileChooserHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalState,
+        ctx: &mut CallContext<'_, PortalState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "OpenFile" => {
+                let mut iter = args.into_iter();
+                let (
+                    Some(Value::String(_parent_window)),
+                    Some(Value::String(title)),
+                    Some(Value::Array { elem_sig, items }),
+                    None,
+                ) = (iter.next(), iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "OpenFile expects (ssa{sv})".to_string(),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "OpenFile options must have signature a{sv}".to_string(),
+                    };
+                }
 
-#[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
-impl FileChooserPortal {
-    #[zbus(property, name = "version")]
-    async fn version(&self) -> u32 {
-        3
-    }
+                let multiple = matches!(find_option(&items, "multiple"), Some(Value::Boolean(true)));
+                let seq = state.alloc_seq();
+                let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
+                let dest = ctx.sender().map(str::to_owned);
+                let sock = state.portal_sock.clone();
+                let cmd_tx = state.cmd_tx.clone();
+                let handle_clone = handle_path.clone();
 
-    async fn open_file(
-        &self,
-        #[zbus(header)] hdr: zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
-        _parent_window: String,
-        title: String,
-        options: HashMap<String, Variant<'_>>,
-    ) -> zbus::fdo::Result<OwnedObjectPath> {
-        let multiple = matches!(options.get("multiple"), Some(Variant::Bool(true)));
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let handle_path =
-            build_request_handle_path(hdr.sender().map(|s| s.as_str()), &options, seq);
-        let dest = sender_dest(&hdr);
-        let sock = self.portal_sock.clone();
-        let conn = conn.clone();
-        let handle_clone = handle_path.clone();
-
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            let req = PortalRequest::OpenFile { title, multiple };
-            match portal_roundtrip(&sock, &req, Duration::from_secs(300)) {
-                Ok((PortalResponse::GrantedFiles { guest_paths }, _)) => {
-                    let uris: Vec<String> = guest_paths.iter().map(|p| encode_file_uri(p)).collect();
-                    let mut results = HashMap::new();
-                    results.insert("uris".to_string(), to_owned_variant(uris));
-                    let _ = zbus::block_on(emit_portal_response(
-                        &conn,
-                        &handle_clone,
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let req = PortalRequest::OpenFile { title, multiple };
+                    let (response_code, results) =
+                        match portal_roundtrip(&sock, &req, Duration::from_secs(300)) {
+                            Ok((PortalResponse::GrantedFiles { guest_paths }, _)) => {
+                                let uris: Vec<String> =
+                                    guest_paths.iter().map(|p| encode_file_uri(p)).collect();
+                                (0, vec![("uris".to_string(), Value::string_array(uris))])
+                            }
+                            Ok((PortalResponse::Error { message }, _))
+                                if message.to_ascii_lowercase().contains("cancelled") =>
+                            {
+                                (1, Vec::new())
+                            }
+                            Ok(_) | Err(_) => (2, Vec::new()),
+                        };
+                    let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                        handle_path: handle_clone,
                         dest,
-                        0,
+                        response_code,
                         results,
-                    ));
-                }
-                Ok((PortalResponse::Error { message }, _))
-                    if message.to_ascii_lowercase().contains("cancelled") =>
-                {
-                    let _ = zbus::block_on(emit_portal_response(
-                        &conn,
-                        &handle_clone,
-                        dest,
-                        1,
-                        HashMap::new(),
-                    ));
-                }
-                Ok(_) | Err(_) => {
-                    let _ = zbus::block_on(emit_portal_response(
-                        &conn,
-                        &handle_clone,
-                        dest,
-                        2,
-                        HashMap::new(),
-                    ));
-                }
-            }
-        });
+                    });
+                });
 
-        Ok(handle_path)
+                CallOutcome::Reply(vec![Value::ObjectPath(handle_path)])
+            }
+            "SaveFile" => {
+                let mut iter = args.into_iter();
+                let (
+                    Some(Value::String(_parent_window)),
+                    Some(Value::String(_title)),
+                    Some(Value::Array { elem_sig, items }),
+                    None,
+                ) = (iter.next(), iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "SaveFile expects (ssa{sv})".to_string(),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "SaveFile options must have signature a{sv}".to_string(),
+                    };
+                }
+
+                let seq = state.alloc_seq();
+                let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
+                let dest = ctx.sender().map(str::to_owned);
+                let cmd_tx = state.cmd_tx.clone();
+                let handle_clone = handle_path.clone();
+
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                        handle_path: handle_clone,
+                        dest,
+                        response_code: 2,
+                        results: Vec::new(),
+                    });
+                });
+
+                CallOutcome::Reply(vec![Value::ObjectPath(handle_path)])
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
     }
 
-    async fn save_file(
-        &self,
-        #[zbus(header)] hdr: zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &zbus::Connection,
-        _parent_window: String,
-        _title: String,
-        options: HashMap<String, Variant<'_>>,
-    ) -> zbus::fdo::Result<OwnedObjectPath> {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let handle_path =
-            build_request_handle_path(hdr.sender().map(|s| s.as_str()), &options, seq);
-        let dest = sender_dest(&hdr);
-        let conn = conn.clone();
-        let handle_clone = handle_path.clone();
+    fn get_property(&self, _state: &PortalState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "version" => Ok(Value::Uint32(3)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
+    }
 
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = zbus::block_on(emit_portal_response(
-                &conn,
-                &handle_clone,
-                dest,
-                2,
-                HashMap::new(),
-            ));
-        });
-
-        Ok(handle_path)
+    fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(3))])
     }
 }
 
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args_os())?;
     let theme = load_theme_best_effort(args.theme_json.as_deref());
-    let addr = format!("unix:path={}", args.bus.display());
-    let seq = Arc::new(AtomicU64::new(1));
 
-    zbus::block_on(async move {
-        let mut builder = zbus::connection::Builder::address(addr.as_str())
-            .serve_at("/org/freedesktop/portal/desktop", SettingsPortal::new(theme.as_ref()))
-            .name("org.freedesktop.portal.Desktop");
+    let conn_id = DbusConnectionId::new(1);
+    let addr = BusAddress::UnixPath(args.bus.clone());
+    let callbacks = DbusCallbacks {
+        on_signal: Redispatcher::None,
+        on_method_call: Redispatcher::to::<PortalAppModel>(PortalAppAction::MethodCall),
+        on_disconnect: Redispatcher::to::<PortalAppModel>(PortalAppAction::Disconnected),
+    };
+    let dbus_conn = DbusConnection::connect_address(
+        conn_id,
+        &addr,
+        Duration::from_secs(5),
+        callbacks,
+    )
+    .map_err(|e| format!("connect D-Bus at {}: {e}", args.bus.display()))?;
 
-        if args.open_uri {
-            builder = builder.serve_at(
-                "/org/freedesktop/portal/desktop",
-                OpenUriPortal::new(args.portal_sock.clone(), Arc::clone(&seq)),
-            );
-        }
-        if args.file_chooser {
-            builder = builder.serve_at(
-                "/org/freedesktop/portal/desktop",
-                FileChooserPortal::new(args.portal_sock.clone(), Arc::clone(&seq)),
-            );
-        }
-        if args.notifications {
-            builder = builder
-                .serve_at(
-                    "/org/freedesktop/Notifications",
-                    NotificationsService::new(args.portal_sock.clone()),
-                )
-                .name("org.freedesktop.Notifications");
-        }
+    let ring = IoUringState::try_new().map_err(|e| format!("create io_uring: {e}"))?;
+    let (cmd_tx, bridge) = command_bridge::<PortalState, PortalCommand>(Redispatcher::to::<
+        PortalAppModel,
+    >(
+        PortalAppAction::WorkerCommand,
+    ))
+    .map_err(|e| format!("create command bridge: {e}"))?;
 
-        let _conn = builder
-            .build()
-            .await
-            .map_err(|e| format!("connect D-Bus at {addr}: {e}"))?;
+    let mut server = ObjectServer::new(conn_id);
+    server.at(
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        SettingsHandler::new(theme.as_ref()),
+    );
+    if args.open_uri {
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.OpenURI",
+            OpenUriHandler,
+        );
+    }
+    if args.file_chooser {
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+            FileChooserHandler,
+        );
+    }
+    if args.notifications {
+        server.at(
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            NotificationsHandler,
+        );
+    }
 
-        if let Some(ref ready_path) = args.ready_file {
-            write_ready_file(ready_path)
-                .map_err(|e| format!("write ready file {}: {e}", ready_path.display()))?;
-        }
+    let mut names = vec!["org.freedesktop.portal.Desktop"];
+    if args.notifications {
+        names.push("org.freedesktop.Notifications");
+    }
 
-        std::future::pending::<()>().await;
-        Ok(())
-    })
+    let app_model = PortalAppModel {
+        conn_id,
+        server,
+        pending_names: names.len(),
+        ready_file: args.ready_file,
+    };
+
+    let state = PortalState {
+        pending_replies: BTreeMap::new(),
+        next_seq: 1,
+        cmd_tx,
+        portal_sock: args.portal_sock,
+    };
+
+    let mut runner = Runner::with_state(state);
+    runner.add_model(Box::new(ring));
+    runner.add_model(Box::new(app_model));
+    runner.add_instance(conn_id, dbus_conn);
+
+    let mut dispatcher = Dispatcher::default();
+    dispatcher.start_model2(bridge);
+    dispatcher.dispatch_to(conn_id, DbusAction::Start);
+
+    for name in names {
+        dispatcher.dispatch_to(
+            conn_id,
+            DbusAction::Call {
+                msg: bus::request_name(name, NAME_FLAG_DO_NOT_QUEUE),
+                fds: Vec::new(),
+                timeout: Duration::from_secs(5),
+                dispatch_to: Redispatcher::to::<PortalAppModel>(PortalAppAction::NameAcquired),
+            },
+        );
+    }
+
+    let outcome = runner.run(dispatcher);
+    if outcome.code != 0 {
+        return Err(outcome.reason.to_string());
+    }
+    Ok(())
 }
 
 fn main() {
@@ -560,6 +854,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_read_all(val: Value) -> BTreeMap<String, BTreeMap<String, Value>> {
+        let Value::Array { elem_sig, items } = val else {
+            panic!("expected Array for ReadAll, got {val:?}");
+        };
+        assert_eq!(elem_sig, "{sa{sv}}");
+
+        let mut out = BTreeMap::new();
+        for item in items {
+            let Value::DictEntry(ns_key, props_val) = item else {
+                panic!("expected DictEntry in a{{sa{{sv}}}}, got {item:?}");
+            };
+            let Value::String(ns) = *ns_key else {
+                panic!("expected String namespace key, got {ns_key:?}");
+            };
+            let Value::Array {
+                elem_sig: inner_sig,
+                items: prop_items,
+            } = *props_val
+            else {
+                panic!("expected Array a{{sv}}, got {props_val:?}");
+            };
+            assert_eq!(inner_sig, "{sv}");
+
+            let mut props = BTreeMap::new();
+            for prop_item in prop_items {
+                let Value::DictEntry(pk, pv) = prop_item else {
+                    panic!("expected DictEntry in a{{sv}}, got {prop_item:?}");
+                };
+                let Value::String(k) = *pk else {
+                    panic!("expected String property key, got {pk:?}");
+                };
+                let Value::Variant(inner) = *pv else {
+                    panic!("expected Variant property value, got {pv:?}");
+                };
+                props.insert(k, *inner);
+            }
+            out.insert(ns, props);
+        }
+        out
+    }
 
     #[test]
     fn settings_glob_matching_and_read_vs_read_one_wrapping() {
@@ -577,13 +912,13 @@ mod tests {
         let store = SettingsStore::from_theme(Some(&theme));
 
         // ReadAll with [] returns all namespaces
-        let all = store.read_all(&[]);
+        let all = decode_read_all(store.read_all(&[]));
         assert_eq!(all.len(), 2);
         assert!(all.contains_key("org.freedesktop.appearance"));
         assert!(all.contains_key("org.gnome.desktop.interface"));
 
         // ReadAll with ["org.freedesktop.*"] matches only org.freedesktop.appearance
-        let fd_only = store.read_all(&["org.freedesktop.*".to_string()]);
+        let fd_only = decode_read_all(store.read_all(&["org.freedesktop.*".to_string()]));
         assert_eq!(fd_only.len(), 1);
         assert!(fd_only.contains_key("org.freedesktop.appearance"));
         assert!(!fd_only.contains_key("org.gnome.desktop.interface"));
@@ -600,7 +935,8 @@ mod tests {
         ));
 
         // Exact namespace
-        let gnome_only = store.read_all(&["org.gnome.desktop.interface".to_string()]);
+        let gnome_only =
+            decode_read_all(store.read_all(&["org.gnome.desktop.interface".to_string()]));
         assert_eq!(gnome_only.len(), 1);
         assert!(gnome_only.contains_key("org.gnome.desktop.interface"));
 
@@ -608,14 +944,22 @@ mod tests {
         let accent_one = store
             .read_one("org.freedesktop.appearance", "accent-color")
             .expect("accent-color exists");
-        let Variant::Structure(st) = &*accent_one else {
-            panic!("expected Structure for accent-color, got {accent_one:?}");
+        let Value::Variant(accent_inner) = accent_one else {
+            panic!("expected Variant for ReadOne accent-color, got {accent_one:?}");
         };
-        let fields = st.fields();
+        let Value::Struct(fields) = *accent_inner else {
+            panic!("expected Struct for accent-color, got {accent_inner:?}");
+        };
         assert_eq!(fields.len(), 3);
-        let r = f64::try_from(&fields[0]).expect("r f64");
-        let g = f64::try_from(&fields[1]).expect("g f64");
-        let b = f64::try_from(&fields[2]).expect("b f64");
+        let Value::Double(r) = fields[0] else {
+            panic!("expected Double r, got {:?}", fields[0]);
+        };
+        let Value::Double(g) = fields[1] else {
+            panic!("expected Double g, got {:?}", fields[1]);
+        };
+        let Value::Double(b) = fields[2] else {
+            panic!("expected Double b, got {:?}", fields[2]);
+        };
         assert!((r - 1.0).abs() < 1e-9);
         assert!((g - (32768.0 / 65535.0)).abs() < 1e-9);
         assert!((b - 0.0).abs() < 1e-9);
@@ -624,17 +968,15 @@ mod tests {
         let one = store
             .read_one("org.freedesktop.appearance", "color-scheme")
             .expect("read_one color-scheme");
-        assert_eq!(u32::try_from(&one).expect("single u32"), 1);
+        assert_eq!(one, Value::Variant(Box::new(Value::Uint32(1))));
 
         let wrapped = store
             .read("org.freedesktop.appearance", "color-scheme")
             .expect("read color-scheme");
-        match &*wrapped {
-            Variant::Variant(inner) => {
-                assert_eq!(u32::try_from(&**inner).expect("inner u32"), 1);
-            }
-            other => panic!("expected double-wrapped Variant::Variant, got {other:?}"),
-        }
+        assert_eq!(
+            wrapped,
+            Value::Variant(Box::new(Value::Variant(Box::new(Value::Uint32(1)))))
+        );
 
         // Unknown key returns error
         assert!(store.read_one("org.freedesktop.appearance", "missing").is_err());
@@ -643,35 +985,38 @@ mod tests {
 
     #[test]
     fn build_request_handle_path_sanitizes_sender_and_token() {
-        let mut opts = HashMap::new();
-        opts.insert("handle_token".to_string(), Variant::from("tok!@#_123/abc"));
+        let opt = |k: &str, v: &str| {
+            vec![Value::DictEntry(
+                Box::new(Value::String(k.to_string())),
+                Box::new(Value::Variant(Box::new(Value::String(v.to_string())))),
+            )]
+        };
+
+        let opts = opt("handle_token", "tok!@#_123/abc");
         let p1 = build_request_handle_path(Some(":1.42"), &opts, 7);
         assert_eq!(
-            p1.as_str(),
+            p1,
             "/org/freedesktop/portal/desktop/request/1_42/tok_123abc"
         );
 
-        let mut long_opts = HashMap::new();
         let long_tok = "a".repeat(80);
-        long_opts.insert("handle_token".to_string(), Variant::from(long_tok.as_str()));
+        let long_opts = opt("handle_token", &long_tok);
         let p2 = build_request_handle_path(Some(":1.99"), &long_opts, 8);
         assert_eq!(
-            p2.as_str(),
+            p2,
             format!("/org/freedesktop/portal/desktop/request/1_99/{}", "a".repeat(64))
         );
 
-        let empty_opts = HashMap::new();
-        let p3 = build_request_handle_path(None, &empty_opts, 9);
+        let p3 = build_request_handle_path(None, &[], 9);
         assert_eq!(
-            p3.as_str(),
+            p3,
             "/org/freedesktop/portal/desktop/request/unknown/microbox_9"
         );
 
-        let mut bad_tok_opts = HashMap::new();
-        bad_tok_opts.insert("handle_token".to_string(), Variant::from("!!!"));
+        let bad_tok_opts = opt("handle_token", "!!!");
         let p4 = build_request_handle_path(Some(":..."), &bad_tok_opts, 10);
         assert_eq!(
-            p4.as_str(),
+            p4,
             "/org/freedesktop/portal/desktop/request/___/microbox_10"
         );
     }
