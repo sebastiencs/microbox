@@ -18,6 +18,7 @@ use microbox_core::{
 };
 
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
+use crate::{net_pasta, net_proxy};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -449,6 +450,7 @@ pub fn run_supervisor(
     profile: &str,
     vmm_bin: &Path,
     spec_fd: RawFd,
+    allow_hosts: Vec<String>,
 ) -> Result<(), SupervisorError> {
     validate_profile_name(profile)?;
     let spec = read_spec_from_fd(spec_fd)?;
@@ -504,6 +506,15 @@ pub fn run_supervisor(
 
     remove_if_exists(&sock_path)?;
     remove_if_exists(&vsock_path)?;
+
+    let _pasta_guard = match spec.net {
+        Some(ref net_cfg) => Some(net_pasta::spawn_isolated_internet(&net_cfg.passt_socket)?),
+        None => None,
+    };
+    let _proxy_guard = match spec.vsock_proxy_socket {
+        Some(ref proxy_sock) => Some(net_proxy::start_allowlist_proxy(proxy_sock, allow_hosts)?),
+        None => None,
+    };
 
     let memfd = create_spec_memfd(&spec)?;
     let mut vmm_cmd = Command::new(vmm_bin);

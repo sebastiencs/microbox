@@ -1,3 +1,5 @@
+mod net_pasta;
+mod net_proxy;
 mod session_client;
 mod session_daemon;
 mod supervisor;
@@ -8,17 +10,18 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, default_home_dir,
+    NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, default_home_dir,
     default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
-    parse_profile_kdl, profile_log_path, profile_socket_path, profile_vsock_path,
-    validate_normalized_abs_path, validate_profile, validate_profile_name,
+    parse_profile_kdl, profile_log_path, profile_passt_path, profile_proxy_path,
+    profile_socket_path, profile_vsock_path, validate_normalized_abs_path, validate_profile,
+    validate_profile_name,
 };
 
 use crate::session_client::{
@@ -100,6 +103,10 @@ struct RunArgs {
     #[arg(long, value_name = "MODE")]
     net: Option<CliNetworkMode>,
 
+    /// Allowlisted host or `*.domain` pattern for `--net allowlist` (repeatable).
+    #[arg(long = "allow-host", value_name = "PATTERN")]
+    allow_hosts: Vec<String>,
+
     /// Path to the static microbox-init binary.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
@@ -147,6 +154,9 @@ struct SupervisorArgs {
 
     #[arg(long)]
     spec_fd: RawFd,
+
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
 }
 
 fn resolve_binary(
@@ -231,9 +241,10 @@ fn map_not_running(profile: &str, err: SupervisorError) -> SupervisorError {
 
 fn spawn_detached_supervisor(
     profile_name: &str,
-    vmm_bin: &PathBuf,
-    spec: &microbox_core::VmmLaunchSpec,
-    sock_path: &PathBuf,
+    vmm_bin: &Path,
+    spec: &VmmLaunchSpec,
+    sock_path: &Path,
+    allow_hosts: &[String],
 ) -> Result<(), SupervisorError> {
     let memfd = create_spec_memfd(spec)?;
     let current_exe =
@@ -246,8 +257,11 @@ fn spawn_detached_supervisor(
         .arg("--vmm")
         .arg(vmm_bin)
         .arg("--spec-fd")
-        .arg(memfd.as_raw_fd().to_string())
-        .stdin(Stdio::null())
+        .arg(memfd.as_raw_fd().to_string());
+    for host in allow_hosts {
+        cmd.arg(format!("--allow-host={host}"));
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -310,8 +324,11 @@ fn spawn_detached_supervisor(
 }
 
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
-    let passed_boot_overrides =
-        args.vcpus.is_some() || args.memory.is_some() || !args.mounts.is_empty();
+    let passed_boot_overrides = args.vcpus.is_some()
+        || args.memory.is_some()
+        || !args.mounts.is_empty()
+        || args.net.is_some()
+        || !args.allow_hosts.is_empty();
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -329,17 +346,14 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if let Some(net) = args.net {
         profile.network = net.into();
     }
+    profile
+        .allow_hosts
+        .extend(args.allow_hosts.iter().map(|h| h.to_ascii_lowercase()));
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
 
     validate_profile(&profile)?;
-
-    if profile.network != NetworkMode::None {
-        eprintln!(
-            "note: networking is disabled in M2a (offline mode); M2b adds isolated networking"
-        );
-    }
 
     let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
     let sock_path = profile_socket_path(&runtime_dir, &profile.name)?;
@@ -353,7 +367,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host apply only on initial VM boot",
                 profile.name
             );
         }
@@ -378,6 +392,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
 
     let vsock_path = profile_vsock_path(&runtime_dir, &profile.name)?;
     let log_path = profile_log_path(&runtime_dir, &profile.name)?;
+    let passt_socket = (profile.network == NetworkMode::Internet)
+        .then(|| profile_passt_path(&runtime_dir, &profile.name))
+        .transpose()?;
+    let proxy_socket = (profile.network == NetworkMode::Allowlist)
+        .then(|| profile_proxy_path(&runtime_dir, &profile.name))
+        .transpose()?;
 
     let spec = build_launch_spec(
         &profile,
@@ -389,9 +409,17 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         true,
         Some(vsock_path),
         Some(log_path),
+        passt_socket,
+        proxy_socket,
     )?;
 
-    spawn_detached_supervisor(&profile.name, &vmm_bin, &spec, &sock_path)?;
+    spawn_detached_supervisor(
+        &profile.name,
+        &vmm_bin,
+        &spec,
+        &sock_path,
+        &profile.allow_hosts,
+    )?;
     run_exec_over_socket(&sock_path, exec_params)
 }
 
@@ -485,7 +513,7 @@ fn main() -> ExitCode {
         Commands::Ps => ps_command().map(|()| 0),
         Commands::Stop(args) => stop_command(args).map(|()| 0),
         Commands::Supervisor(args) => {
-            run_supervisor(&args.profile, &args.vmm, args.spec_fd).map(|()| 0)
+            run_supervisor(&args.profile, &args.vmm, args.spec_fd, args.allow_hosts).map(|()| 0)
         }
     };
 
@@ -517,7 +545,11 @@ mod tests {
             "--memory",
             "4096",
             "--net",
-            "internet",
+            "allowlist",
+            "--allow-host",
+            "api.anthropic.com",
+            "--allow-host",
+            "*.github.com",
             "--",
             "/usr/bin/sh",
             "-c",
@@ -533,7 +565,8 @@ mod tests {
         assert_eq!(args.workdir, Some(PathBuf::from("/workspace")));
         assert_eq!(args.vcpus, Some(4));
         assert_eq!(args.memory, Some(4096));
-        assert!(matches!(args.net, Some(CliNetworkMode::Internet)));
+        assert!(matches!(args.net, Some(CliNetworkMode::Allowlist)));
+        assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
     }
 
@@ -584,6 +617,8 @@ mod tests {
             "/usr/bin/microbox-vmm",
             "--spec-fd",
             "5",
+            "--allow-host=api.anthropic.com",
+            "--allow-host=*.github.com",
         ])
         .expect("parse __supervisor");
         let Commands::Supervisor(sup_args) = sup_cli.command else {
@@ -592,5 +627,9 @@ mod tests {
         assert_eq!(sup_args.profile, "devbox");
         assert_eq!(sup_args.vmm, PathBuf::from("/usr/bin/microbox-vmm"));
         assert_eq!(sup_args.spec_fd, 5);
+        assert_eq!(
+            sup_args.allow_hosts,
+            vec!["api.anthropic.com", "*.github.com"]
+        );
     }
 }

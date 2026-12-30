@@ -5,8 +5,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GuestLaunchConfig, GuestMount, MountAccess, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME,
-    SANDBOX_UID, VmmFsShare, VmmLaunchSpec,
+    GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
+    GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID,
+    SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +98,27 @@ pub fn normalize_timezone_link(raw_target: &Path) -> Option<String> {
 
 fn is_valid_machine_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn derive_mac_from_machine_id(machine_id: &str) -> Result<[u8; 6], SupervisorError> {
+    if !is_valid_machine_id(machine_id) {
+        return Err(SupervisorError::Protocol(format!(
+            "invalid machine_id `{machine_id}`: expected 32 lowercase hex chars"
+        )));
+    }
+    let bytes = machine_id.as_bytes();
+    let mut mac = [0u8; 6];
+    for (idx, slot) in mac.iter_mut().enumerate() {
+        let hex_pair = std::str::from_utf8(&bytes[idx * 2..idx * 2 + 2]).map_err(|_| {
+            SupervisorError::Protocol("machine_id contains non-UTF-8 bytes".to_string())
+        })?;
+        *slot = u8::from_str_radix(hex_pair, 16).map_err(|_| {
+            SupervisorError::Protocol(format!("invalid hex in machine_id `{machine_id}`"))
+        })?;
+    }
+    // Locally administered unicast MAC: bit 1 (0x02) = 1, bit 0 (0x01) = 0.
+    mac[0] = (mac[0] & 0xfe) | 0x02;
+    Ok(mac)
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
@@ -223,6 +245,8 @@ pub fn build_launch_spec(
     session_mode: bool,
     vsock_exec_socket: Option<PathBuf>,
     console_log_path: Option<PathBuf>,
+    passt_socket: Option<PathBuf>,
+    vsock_proxy_socket: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -322,6 +346,44 @@ pub fn build_launch_spec(
         });
     }
 
+    let (network, net, vsock_proxy_socket) = match profile.network {
+        NetworkMode::None => (GuestNetworkConfig::None, None, None),
+        NetworkMode::Internet => {
+            let Some(passt_socket) = passt_socket else {
+                return Err(SupervisorError::Protocol(
+                    "passt_socket must be provided for network mode \"internet\"".to_string(),
+                ));
+            };
+            let mac = derive_mac_from_machine_id(machine_id)?;
+            (
+                GuestNetworkConfig::StaticIpv4 {
+                    ip: GUEST_NET_IP,
+                    netmask: GUEST_NET_MASK,
+                    gateway: GUEST_NET_GATEWAY,
+                    dns: GUEST_NET_GATEWAY,
+                },
+                Some(VmmNetConfig { passt_socket, mac }),
+                None,
+            )
+        }
+        NetworkMode::Allowlist => {
+            let Some(proxy_socket) = vsock_proxy_socket else {
+                return Err(SupervisorError::Protocol(
+                    "vsock_proxy_socket must be provided for network mode \"allowlist\""
+                        .to_string(),
+                ));
+            };
+            (
+                GuestNetworkConfig::AllowlistProxy {
+                    listen_port: GUEST_PROXY_PORT,
+                    vsock_port: VSOCK_PROXY_PORT,
+                },
+                None,
+                Some(proxy_socket),
+            )
+        }
+    };
+
     let guest_config = GuestLaunchConfig {
         rootfs_mode: profile.rootfs.clone(),
         hostname: profile.name.clone(),
@@ -338,6 +400,7 @@ pub fn build_launch_spec(
         timezone_link,
         has_ld_so_cache: ld_so_cache_path.is_some(),
         session_mode,
+        network,
     };
 
     Ok(VmmLaunchSpec {
@@ -349,6 +412,8 @@ pub fn build_launch_spec(
         fs_shares,
         vsock_exec_socket,
         console_log_path,
+        net,
+        vsock_proxy_socket,
     })
 }
 
@@ -537,6 +602,7 @@ mod tests {
             ],
             env,
             network: NetworkMode::None,
+            allow_hosts: Vec::new(),
         };
 
         let host_etc = HostEtcPaths {
@@ -554,6 +620,8 @@ mod tests {
             Some("/usr/share/zoneinfo/Europe/Paris".to_string()),
             &host_etc,
             false,
+            None,
+            None,
             None,
             None,
         )
@@ -656,6 +724,7 @@ mod tests {
             mounts: Vec::new(),
             env: BTreeMap::new(),
             network: NetworkMode::None,
+            allow_hosts: Vec::new(),
         };
 
         let host_etc = HostEtcPaths {
@@ -675,6 +744,8 @@ mod tests {
             true,
             Some(PathBuf::from("/run/user/1000/microbox/alpine.vsock")),
             Some(PathBuf::from("/run/user/1000/microbox/alpine.log")),
+            None,
+            None,
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -736,6 +807,8 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -758,6 +831,7 @@ mod tests {
             mounts: Vec::new(),
             env: BTreeMap::new(),
             network: NetworkMode::None,
+            allow_hosts: Vec::new(),
         };
         let spec = build_launch_spec(
             &profile,
@@ -769,6 +843,8 @@ mod tests {
             true,
             Some(tmp.path().join("vmm-test.vsock")),
             Some(tmp.path().join("vmm-test.log")),
+            None,
+            None,
         )
         .unwrap();
 
@@ -784,5 +860,129 @@ mod tests {
         let file = File::from(memfd);
         let decoded: VmmLaunchSpec = serde_json::from_reader(file).expect("decode memfd spec");
         assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    fn derive_mac_and_network_modes_validate_inputs() {
+        let mac = derive_mac_from_machine_id("0123456789abcdef0123456789abcdef")
+            .expect("valid machine_id derives MAC");
+        assert_eq!(mac, [0x02, 0x23, 0x45, 0x67, 0x89, 0xab]);
+        assert_eq!(mac[0] & 0x03, 0x02);
+
+        for bad in ["short", "0123456789abcdef0123456789abcdez", ""] {
+            assert!(
+                matches!(
+                    derive_mac_from_machine_id(bad),
+                    Err(SupervisorError::Protocol(_))
+                ),
+                "expected Protocol error for `{bad}`"
+            );
+        }
+
+        let tmp = TempDir::new("net-modes");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let mut internet_profile = Profile::with_defaults("net-inet");
+        internet_profile.command = vec!["/usr/bin/id".to_string()];
+        internet_profile.network = NetworkMode::Internet;
+
+        assert!(matches!(
+            build_launch_spec(
+                &internet_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("a.vsock")),
+                None,
+                None,
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        let inet_spec = build_launch_spec(
+            &internet_profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("a.vsock")),
+            None,
+            Some(tmp.path().join("a.passt")),
+            None,
+        )
+        .expect("internet spec");
+        assert_eq!(
+            inet_spec.guest_config.network,
+            GuestNetworkConfig::StaticIpv4 {
+                ip: GUEST_NET_IP,
+                netmask: GUEST_NET_MASK,
+                gateway: GUEST_NET_GATEWAY,
+                dns: GUEST_NET_GATEWAY,
+            }
+        );
+        assert_eq!(
+            inet_spec.net,
+            Some(VmmNetConfig {
+                passt_socket: tmp.path().join("a.passt"),
+                mac: [0x02, 0x23, 0x45, 0x67, 0x89, 0xab],
+            })
+        );
+        assert_eq!(inet_spec.vsock_proxy_socket, None);
+
+        let mut allowlist_profile = Profile::with_defaults("net-allow");
+        allowlist_profile.command = vec!["/usr/bin/id".to_string()];
+        allowlist_profile.network = NetworkMode::Allowlist;
+        allowlist_profile.allow_hosts = vec!["api.anthropic.com".to_string()];
+
+        assert!(matches!(
+            build_launch_spec(
+                &allowlist_profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("b.vsock")),
+                None,
+                None,
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        let allow_spec = build_launch_spec(
+            &allowlist_profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("b.vsock")),
+            None,
+            None,
+            Some(tmp.path().join("b.proxy")),
+        )
+        .expect("allowlist spec");
+        assert_eq!(
+            allow_spec.guest_config.network,
+            GuestNetworkConfig::AllowlistProxy {
+                listen_port: GUEST_PROXY_PORT,
+                vsock_port: VSOCK_PROXY_PORT,
+            }
+        );
+        assert_eq!(allow_spec.net, None);
+        assert_eq!(
+            allow_spec.vsock_proxy_socket,
+            Some(tmp.path().join("b.proxy"))
+        );
     }
 }
