@@ -58,9 +58,20 @@ pub const XDG_TOPLEVEL_REQ_MOVE: u16 = 5;
 pub const XDG_TOPLEVEL_REQ_RESIZE: u16 = 6;
 pub const XDG_TOPLEVEL_REQ_SET_MAX_SIZE: u16 = 7;
 pub const XDG_TOPLEVEL_REQ_SET_MIN_SIZE: u16 = 8;
+pub const XDG_TOPLEVEL_REQ_SET_FULLSCREEN: u16 = 11;
+pub const XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN: u16 = 12;
 pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0;
 pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1;
+pub const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
 pub const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+
+pub const XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN: u16 = 1;
+pub const XDG_ACTIVATION_V1_REQ_ACTIVATE: u16 = 2;
+pub const XDG_ACTIVATION_TOKEN_V1_REQ_SET_SERIAL: u16 = 0;
+pub const XDG_ACTIVATION_TOKEN_V1_REQ_SET_SURFACE: u16 = 2;
+pub const XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT: u16 = 3;
+pub const XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY: u16 = 4;
+pub const XDG_ACTIVATION_TOKEN_V1_EVT_DONE: u16 = 0;
 
 pub const ZXDG_DECORATION_MANAGER_REQ_DESTROY: u16 = 0;
 pub const ZXDG_DECORATION_MANAGER_REQ_GET_TOPLEVEL_DECORATION: u16 = 1;
@@ -126,6 +137,7 @@ pub enum WlProxyEvent {
         width: i32,
         height: i32,
         activated: bool,
+        fullscreen: bool,
     },
     ToplevelClose { wl_surface_id: u32 },
     PopupConfigure {
@@ -174,6 +186,7 @@ struct ToplevelState {
     pending_width: i32,
     pending_height: i32,
     pending_activated: bool,
+    pending_fullscreen: bool,
 }
 
 /// Transparent Wayland wire pass-through proxy between Xwayland and upstream
@@ -192,6 +205,8 @@ pub struct WlProxyState {
     unconfigured_surfaces: HashMap<u32, Vec<u8>>,
     xdg_wm_base_id: Option<u32>,
     decoration_manager_id: Option<u32>,
+    activation_id: Option<u32>,
+    pending_activation_tokens: HashMap<u32, u32>,
     toplevels_by_surface: HashMap<u32, ToplevelState>,
     popups_by_surface: HashMap<u32, PopupState>,
     xdg_surface_to_surface: HashMap<u32, u32>,
@@ -241,6 +256,8 @@ impl WlProxyState {
             unconfigured_surfaces: HashMap::new(),
             xdg_wm_base_id: None,
             decoration_manager_id: None,
+            activation_id: None,
+            pending_activation_tokens: HashMap::new(),
             toplevels_by_surface: HashMap::new(),
             popups_by_surface: HashMap::new(),
             xdg_surface_to_surface: HashMap::new(),
@@ -565,6 +582,15 @@ impl WlProxyState {
                         version.min(1),
                     );
                     self.decoration_manager_id = Some(id);
+                } else if interface == "xdg_activation_v1" && self.activation_id.is_none() {
+                    let id = self.bind_global(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        name,
+                        "xdg_activation_v1",
+                        version.min(1),
+                    );
+                    self.activation_id = Some(id);
                 } else if interface == "wl_seat" && self.seat_id.is_none() {
                     let id = self.bind_global(
                         &mut synthetic_to_upstream,
@@ -854,6 +880,7 @@ impl WlProxyState {
                             width: t.pending_width,
                             height: t.pending_height,
                             activated: t.pending_activated,
+                            fullscreen: t.pending_fullscreen,
                         });
                     } else if let Some(p) = self.popups_by_surface.get_mut(&wl_surface_id)
                         && p.has_pending_configure
@@ -901,20 +928,54 @@ impl WlProxyState {
                         let width = read_i32(&msg.payload, 0)?;
                         let height = read_i32(&msg.payload, 4)?;
                         let (states, _) = read_array(&msg.payload, 8)?;
-                        let activated = states.chunks_exact(4).any(|chunk| {
-                            u32::from_ne_bytes(chunk.try_into().unwrap())
-                                == XDG_TOPLEVEL_STATE_ACTIVATED
-                        });
+                        let mut activated = false;
+                        let mut fullscreen = false;
+                        for chunk in states.chunks_exact(4) {
+                            match u32::from_ne_bytes(chunk.try_into().unwrap()) {
+                                XDG_TOPLEVEL_STATE_ACTIVATED => activated = true,
+                                XDG_TOPLEVEL_STATE_FULLSCREEN => fullscreen = true,
+                                _ => {}
+                            }
+                        }
                         if let Some(t) = self.toplevels_by_surface.get_mut(&wl_surface_id) {
                             t.pending_width = width;
                             t.pending_height = height;
                             t.pending_activated = activated;
+                            t.pending_fullscreen = fullscreen;
                         }
                     }
                     XDG_TOPLEVEL_EVT_CLOSE => {
                         events.push(WlProxyEvent::ToplevelClose { wl_surface_id });
                     }
                     _ => {}
+                }
+                continue;
+            }
+
+            if self.pending_activation_tokens.contains_key(&msg.obj_id) {
+                if msg.opcode == XDG_ACTIVATION_TOKEN_V1_EVT_DONE
+                    && let Some(target_sid) = self.pending_activation_tokens.remove(&msg.obj_id)
+                {
+                    let token = read_string(&msg.payload, 0)?.0;
+                    if let Some(act_id) = self.activation_id
+                        && self.toplevels_by_surface.contains_key(&target_sid)
+                    {
+                        let mut payload = Vec::new();
+                        put_string(&mut payload, token);
+                        put_u32(&mut payload, target_sid);
+                        encode_wl_message(
+                            &mut synthetic_to_upstream,
+                            act_id,
+                            XDG_ACTIVATION_V1_REQ_ACTIVATE,
+                            &payload,
+                        );
+                    }
+                    encode_wl_message(
+                        &mut synthetic_to_upstream,
+                        msg.obj_id,
+                        XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY,
+                        &[],
+                    );
                 }
                 continue;
             }
@@ -1145,6 +1206,7 @@ impl WlProxyState {
                 pending_width: 0,
                 pending_height: 0,
                 pending_activated: false,
+                pending_fullscreen: false,
             },
         );
         self.xdg_surface_to_surface
@@ -1281,6 +1343,86 @@ impl WlProxyState {
             XDG_TOPLEVEL_REQ_RESIZE,
             &payload,
         );
+        out
+    }
+
+    pub fn set_toplevel_fullscreen(&self, wl_surface_id: u32, fullscreen: bool) -> Vec<u8> {
+        let Some(state) = self.toplevels_by_surface.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if fullscreen {
+            let mut payload = Vec::with_capacity(4);
+            put_u32(&mut payload, 0);
+            encode_wl_message(
+                &mut out,
+                state.xdg_toplevel_id,
+                XDG_TOPLEVEL_REQ_SET_FULLSCREEN,
+                &payload,
+            );
+        } else {
+            encode_wl_message(
+                &mut out,
+                state.xdg_toplevel_id,
+                XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN,
+                &[],
+            );
+        }
+        out
+    }
+
+    pub fn activate_surface(
+        &mut self,
+        target_wl_surface_id: u32,
+        requester_wl_surface_id: Option<u32>,
+    ) -> Vec<u8> {
+        if !self.toplevels_by_surface.contains_key(&target_wl_surface_id) {
+            return Vec::new();
+        }
+        let Some(act_id) = self.activation_id else {
+            return Vec::new();
+        };
+
+        let token_id = self.alloc_id();
+        let mut out = Vec::new();
+        let mut payload = Vec::with_capacity(8);
+
+        put_u32(&mut payload, token_id);
+        encode_wl_message(
+            &mut out,
+            act_id,
+            XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN,
+            &payload,
+        );
+
+        if let (Some(serial), Some(seat_id)) = (self.last_input_serial, self.seat_id) {
+            payload.clear();
+            put_u32(&mut payload, serial);
+            put_u32(&mut payload, seat_id);
+            encode_wl_message(
+                &mut out,
+                token_id,
+                XDG_ACTIVATION_TOKEN_V1_REQ_SET_SERIAL,
+                &payload,
+            );
+        }
+
+        if let Some(req_sid) = requester_wl_surface_id
+            && self.toplevels_by_surface.contains_key(&req_sid)
+        {
+            payload.clear();
+            put_u32(&mut payload, req_sid);
+            encode_wl_message(
+                &mut out,
+                token_id,
+                XDG_ACTIVATION_TOKEN_V1_REQ_SET_SURFACE,
+                &payload,
+            );
+        }
+
+        encode_wl_message(&mut out, token_id, XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT, &[]);
+        self.pending_activation_tokens
+            .insert(token_id, target_wl_surface_id);
         out
     }
 
@@ -1856,6 +1998,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 activated: true,
+                fullscreen: false,
             }
         ));
         assert!(matches!(
@@ -1995,6 +2138,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 activated: false,
+                fullscreen: false,
             }
         ));
 
@@ -3283,5 +3427,173 @@ mod tests {
         assert_eq!(read_u32(&resize_msgs[0].payload, 8).unwrap(), 10);
         assert!(proxy.start_toplevel_move(999).is_empty());
         assert!(proxy.start_toplevel_resize(999, 10).is_empty());
+    }
+
+    #[test]
+    fn fullscreen_and_xdg_activation_token_roundtrip() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 1, "xdg_wm_base", 5);
+        encode_global(&mut up, 2, 2, "wl_seat", 7);
+        encode_global(&mut up, 2, 3, "xdg_activation_v1", 1);
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_up_msgs = parse_all(&syn_up);
+        assert_eq!(syn_up_msgs.len(), 3);
+        let seat_id = read_u32(
+            &syn_up_msgs[1].payload,
+            read_string(&syn_up_msgs[1].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+        let activation_id = read_u32(
+            &syn_up_msgs[2].payload,
+            read_string(&syn_up_msgs[2].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+
+        // Downstream binds wl_seat and gets keyboard so we can record last_input_serial
+        let mut ds = Vec::new();
+        encode_bind(&mut ds, 2, 2, "wl_seat", 7, 50);
+        p.clear();
+        put_u32(&mut p, 51);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_KEYBOARD, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        let mut kbd_ev = Vec::new();
+        p.clear();
+        put_u32(&mut p, 901); // serial
+        put_u32(&mut p, 20); // surface
+        put_u32(&mut p, 0); // keys array len 0
+        encode_wl_message(&mut kbd_ev, 51, WL_KEYBOARD_EVT_ENTER, &p);
+        proxy.process_upstream(&kbd_ev, Vec::new()).unwrap();
+
+        // Create two toplevels: requester 20 and target 21
+        let create20 = parse_all(&proxy.create_toplevel(
+            20,
+            &ToplevelParams {
+                title: "Req",
+                app_id: "req",
+                ..Default::default()
+            },
+        ));
+        let xdg_surface_20 = read_u32(&create20[2].payload, 0).unwrap();
+        let xdg_toplevel_20 = read_u32(&create20[3].payload, 0).unwrap();
+        assert!(!proxy
+            .create_toplevel(
+                21,
+                &ToplevelParams {
+                    title: "Target",
+                    app_id: "target",
+                    ..Default::default()
+                },
+            )
+            .is_empty());
+
+        // Fullscreen set/unset requests
+        let fs_on = parse_all(&proxy.set_toplevel_fullscreen(20, true));
+        assert_eq!(fs_on.len(), 1);
+        assert_eq!(fs_on[0].obj_id, xdg_toplevel_20);
+        assert_eq!(fs_on[0].opcode, XDG_TOPLEVEL_REQ_SET_FULLSCREEN);
+        assert_eq!(read_u32(&fs_on[0].payload, 0).unwrap(), 0);
+
+        let fs_off = parse_all(&proxy.set_toplevel_fullscreen(20, false));
+        assert_eq!(fs_off.len(), 1);
+        assert_eq!(fs_off[0].obj_id, xdg_toplevel_20);
+        assert_eq!(fs_off[0].opcode, XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN);
+        assert!(fs_off[0].payload.is_empty());
+        assert!(proxy.set_toplevel_fullscreen(999, true).is_empty());
+
+        // Upstream configure with XDG_TOPLEVEL_STATE_FULLSCREEN (2)
+        let mut cfg = Vec::new();
+        p.clear();
+        put_i32(&mut p, 1920);
+        put_i32(&mut p, 1080);
+        put_u32(&mut p, 8);
+        put_u32(&mut p, XDG_TOPLEVEL_STATE_FULLSCREEN);
+        put_u32(&mut p, XDG_TOPLEVEL_STATE_ACTIVATED);
+        encode_wl_message(&mut cfg, xdg_toplevel_20, XDG_TOPLEVEL_EVT_CONFIGURE, &p);
+        p.clear();
+        put_u32(&mut p, 12);
+        encode_wl_message(&mut cfg, xdg_surface_20, XDG_SURFACE_EVT_CONFIGURE, &p);
+        let (_, _, _, events) = proxy.process_upstream(&cfg, Vec::new()).unwrap();
+        assert!(matches!(
+            events[0],
+            WlProxyEvent::ToplevelConfigure {
+                wl_surface_id: 20,
+                width: 1920,
+                height: 1080,
+                activated: true,
+                fullscreen: true,
+            }
+        ));
+
+        // activate_surface returns empty for unknown target; ignores unknown requester
+        assert!(proxy.activate_surface(999, Some(20)).is_empty());
+        let act_msgs = parse_all(&proxy.activate_surface(21, Some(20)));
+        assert_eq!(act_msgs.len(), 4);
+        assert_eq!(act_msgs[0].obj_id, activation_id);
+        assert_eq!(act_msgs[0].opcode, XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN);
+        let token_id = read_u32(&act_msgs[0].payload, 0).unwrap();
+        assert_eq!(act_msgs[1].obj_id, token_id);
+        assert_eq!(act_msgs[1].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_SET_SERIAL);
+        assert_eq!(read_u32(&act_msgs[1].payload, 0).unwrap(), 901);
+        assert_eq!(read_u32(&act_msgs[1].payload, 4).unwrap(), seat_id);
+        assert_eq!(act_msgs[2].obj_id, token_id);
+        assert_eq!(act_msgs[2].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_SET_SURFACE);
+        assert_eq!(read_u32(&act_msgs[2].payload, 0).unwrap(), 20);
+        assert_eq!(act_msgs[3].obj_id, token_id);
+        assert_eq!(act_msgs[3].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT);
+
+        // Non-toplevel requester omits set_surface
+        let act_no_req = parse_all(&proxy.activate_surface(21, Some(888)));
+        assert_eq!(act_no_req.len(), 3);
+        let token_id_no_req = read_u32(&act_no_req[0].payload, 0).unwrap();
+
+        // Non-DONE event on pending token does not remove token
+        let mut non_done = Vec::new();
+        encode_wl_message(&mut non_done, token_id_no_req, 9, &[]);
+        let (to_down, syn_up_nd, _, _) = proxy.process_upstream(&non_done, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        assert!(syn_up_nd.is_empty());
+
+        // DONE on token_id emits activate(token, 21) + destroy(token_id) and never forwards downstream
+        let mut done_ev = Vec::new();
+        p.clear();
+        put_string(&mut p, "tok-abc");
+        encode_wl_message(&mut done_ev, token_id, XDG_ACTIVATION_TOKEN_V1_EVT_DONE, &p);
+        let (to_down, syn_up, _, _) = proxy.process_upstream(&done_ev, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        let syn_msgs = parse_all(&syn_up);
+        assert_eq!(syn_msgs.len(), 2);
+        assert_eq!(syn_msgs[0].obj_id, activation_id);
+        assert_eq!(syn_msgs[0].opcode, XDG_ACTIVATION_V1_REQ_ACTIVATE);
+        let (tok, off) = read_string(&syn_msgs[0].payload, 0).unwrap();
+        assert_eq!(tok, "tok-abc");
+        assert_eq!(read_u32(&syn_msgs[0].payload, off).unwrap(), 21);
+        assert_eq!(syn_msgs[1].obj_id, token_id);
+        assert_eq!(syn_msgs[1].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY);
+
+        // If target surface is destroyed before DONE arrives, only destroy(token) is emitted
+        assert!(!proxy.destroy_toplevel(21).is_empty());
+        let mut done_destroyed = Vec::new();
+        p.clear();
+        put_string(&mut p, "tok-stale");
+        encode_wl_message(
+            &mut done_destroyed,
+            token_id_no_req,
+            XDG_ACTIVATION_TOKEN_V1_EVT_DONE,
+            &p,
+        );
+        let (to_down, syn_up2, _, _) = proxy.process_upstream(&done_destroyed, Vec::new()).unwrap();
+        assert!(to_down.is_empty());
+        let syn_msgs2 = parse_all(&syn_up2);
+        assert_eq!(syn_msgs2.len(), 1);
+        assert_eq!(syn_msgs2[0].obj_id, token_id_no_req);
+        assert_eq!(syn_msgs2[0].opcode, XDG_ACTIVATION_TOKEN_V1_REQ_DESTROY);
     }
 }

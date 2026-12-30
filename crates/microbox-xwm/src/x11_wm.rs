@@ -47,6 +47,8 @@ pub struct X11Atoms {
     pub net_supporting_wm_check: Atom,
     pub net_active_window: Atom,
     pub net_wm_moveresize: Atom,
+    pub net_wm_state: Atom,
+    pub net_wm_state_fullscreen: Atom,
     pub clipboard: Atom,
     pub targets: Atom,
     pub string: Atom,
@@ -103,6 +105,10 @@ impl X11Atoms {
             .map_err(map_send)?;
         let net_active_window = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map_err(map_send)?;
         let net_wm_moveresize = conn.intern_atom(false, b"_NET_WM_MOVERESIZE").map_err(map_send)?;
+        let net_wm_state = conn.intern_atom(false, b"_NET_WM_STATE").map_err(map_send)?;
+        let net_wm_state_fullscreen = conn
+            .intern_atom(false, b"_NET_WM_STATE_FULLSCREEN")
+            .map_err(map_send)?;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(map_send)?;
         let targets = conn.intern_atom(false, b"TARGETS").map_err(map_send)?;
         let string = conn.intern_atom(false, b"STRING").map_err(map_send)?;
@@ -211,6 +217,14 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("_NET_WM_MOVERESIZE", e))?
                 .atom,
+            net_wm_state: net_wm_state
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_STATE", e))?
+                .atom,
+            net_wm_state_fullscreen: net_wm_state_fullscreen
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_STATE_FULLSCREEN", e))?
+                .atom,
             clipboard: clipboard
                 .reply()
                 .map_err(|e| map_reply("CLIPBOARD", e))?
@@ -247,6 +261,8 @@ struct X11WindowState {
     supports_delete_window: bool,
     supports_take_focus: bool,
     no_input: bool,
+    window_group: Option<Window>,
+    fullscreen: bool,
     window_type_is_popup: bool,
     is_splash: bool,
     client_side_decorations: bool,
@@ -429,6 +445,8 @@ impl<C: Connection> X11Wm<C> {
                 atoms.net_wm_name,
                 atoms.net_active_window,
                 atoms.net_wm_moveresize,
+                atoms.net_wm_state,
+                atoms.net_wm_state_fullscreen,
             ],
         )
         .map_err(|e| format!("X11 set _NET_SUPPORTED on root failed: {e}"))?;
@@ -583,14 +601,15 @@ impl<C: Connection> X11Wm<C> {
         }
     }
 
-    /// Forwards an upstream `xdg_toplevel.configure` size and activation state
-    /// to the paired X11 window.
+    /// Forwards an upstream `xdg_toplevel.configure` size, fullscreen, and
+    /// activation state to the paired X11 window.
     pub fn on_toplevel_configure(
         &mut self,
         wl_surface_id: u32,
         width: i32,
         height: i32,
         activated: bool,
+        fullscreen: bool,
     ) {
         let Some(&win) = self.surface_to_window.get(&wl_surface_id) else {
             return;
@@ -601,6 +620,14 @@ impl<C: Connection> X11Wm<C> {
                 .width(width as u32)
                 .height(height as u32);
             let _ = self.conn.configure_window(win, &aux);
+            sent_x11_request = true;
+        }
+
+        if let Some(state) = self.windows.get_mut(&win)
+            && state.fullscreen != fullscreen
+        {
+            state.fullscreen = fullscreen;
+            self.write_net_wm_state(win, fullscreen);
             sent_x11_request = true;
         }
 
@@ -817,7 +844,8 @@ impl<C: Connection> X11Wm<C> {
                     let transient_for = self.read_transient_for(e.window)?;
                     let (supports_delete_window, supports_take_focus) =
                         self.read_wm_protocols(e.window)?;
-                    let no_input = self.read_wm_hints_no_input(e.window)?;
+                    let (no_input, window_group) = self.read_wm_hints(e.window)?;
+                    let fullscreen = self.read_net_wm_state_fullscreen(e.window)?;
                     let client_side_decorations = self.read_motif_csd(e.window)?;
                     let (min_size, max_size) = self.read_normal_hints_min_max(e.window)?;
                     let (window_type_is_popup, is_splash) = self.read_window_type(e.window)?;
@@ -831,6 +859,8 @@ impl<C: Connection> X11Wm<C> {
                     state.supports_delete_window = supports_delete_window;
                     state.supports_take_focus = supports_take_focus;
                     state.no_input = no_input;
+                    state.window_group = window_group;
+                    state.fullscreen = fullscreen;
                     state.client_side_decorations = client_side_decorations;
                     state.min_size = min_size;
                     state.max_size = max_size;
@@ -963,6 +993,41 @@ impl<C: Connection> X11Wm<C> {
                             }
                             _ => {}
                         }
+                    } else if e.type_ == self.atoms.net_wm_state
+                        && (data32[1] == self.atoms.net_wm_state_fullscreen
+                            || data32[2] == self.atoms.net_wm_state_fullscreen)
+                        && let Some(state) = self.windows.get_mut(&e.window)
+                    {
+                        let cur = state.fullscreen;
+                        let new_fs = match data32[0] {
+                            0 => false,
+                            1 => true,
+                            2 => !cur,
+                            _ => cur,
+                        };
+                        state.fullscreen = new_fs;
+                        let toplevel_surface = if state.toplevel_created {
+                            state.wl_surface_id
+                        } else {
+                            None
+                        };
+                        self.write_net_wm_state(e.window, new_fs);
+                        sent_x11_request = true;
+                        if let Some(wl_surface_id) = toplevel_surface {
+                            out.extend_from_slice(
+                                &wl_proxy.set_toplevel_fullscreen(wl_surface_id, new_fs),
+                            );
+                        }
+                    } else if e.type_ == self.atoms.net_active_window
+                        && let Some(state) = self.windows.get(&e.window)
+                        && state.toplevel_created
+                        && let Some(target_sid) = state.wl_surface_id
+                    {
+                        let requester_sid = self
+                            .active_window
+                            .and_then(|aw| self.windows.get(&aw))
+                            .and_then(|w| w.wl_surface_id);
+                        out.extend_from_slice(&wl_proxy.activate_surface(target_sid, requester_sid));
                     }
                 }
                 Event::PropertyNotify(e) => {
@@ -1009,9 +1074,10 @@ impl<C: Connection> X11Wm<C> {
                             state.transient_for = transient_for;
                         }
                     } else if e.atom == self.atoms.wm_hints {
-                        let no_input = self.read_wm_hints_no_input(e.window)?;
+                        let (no_input, window_group) = self.read_wm_hints(e.window)?;
                         if let Some(state) = self.windows.get_mut(&e.window) {
                             state.no_input = no_input;
+                            state.window_group = window_group;
                         }
                     } else if e.atom == self.atoms.motif_wm_hints {
                         let csd = self.read_motif_csd(e.window)?;
@@ -1468,9 +1534,19 @@ impl<C: Connection> X11Wm<C> {
         let parent_surface_id = state
             .transient_for
             .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
-        let title = state.title.clone();
-        let app_id = state.app_id.clone();
+        let group_state = state.window_group.and_then(|gw| self.windows.get(&gw));
+        let title = if state.title.is_empty() {
+            group_state.map(|g| g.title.clone()).unwrap_or_default()
+        } else {
+            state.title.clone()
+        };
+        let app_id = if state.app_id.is_empty() {
+            group_state.map(|g| g.app_id.clone()).unwrap_or_default()
+        } else {
+            state.app_id.clone()
+        };
         let client_side_decorations = state.client_side_decorations;
+        let fullscreen = state.fullscreen;
         let (min_size, max_size) = Self::effective_size_hints(state);
 
         let params = ToplevelParams {
@@ -1481,11 +1557,14 @@ impl<C: Connection> X11Wm<C> {
             min_size,
             max_size,
         };
-        let bytes = wl_proxy.create_toplevel(wl_surface_id, &params);
+        let mut bytes = wl_proxy.create_toplevel(wl_surface_id, &params);
         if !bytes.is_empty()
             && let Some(state) = self.windows.get_mut(&win)
         {
             state.toplevel_created = true;
+            if fullscreen {
+                bytes.extend_from_slice(&wl_proxy.set_toplevel_fullscreen(wl_surface_id, true));
+            }
         }
         bytes
     }
@@ -1706,7 +1785,7 @@ impl<C: Connection> X11Wm<C> {
         Ok((supports_delete, supports_take_focus))
     }
 
-    fn read_wm_hints_no_input(&self, window: Window) -> Result<bool, String> {
+    fn read_wm_hints(&self, window: Window) -> Result<(bool, Option<Window>), String> {
         let Some(reply) = self.get_property_best_effort(
             window,
             self.atoms.wm_hints,
@@ -1714,21 +1793,59 @@ impl<C: Connection> X11Wm<C> {
             9,
         )?
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if reply.format != 32 || reply.value.len() < 8 {
-            return Ok(false);
+            return Ok((false, None));
         }
+        let Some(iter) = reply.value32() else {
+            return Ok((false, None));
+        };
+        let vals: Vec<u32> = iter.take(9).collect();
+        if vals.len() < 2 {
+            return Ok((false, None));
+        }
+        let flags = vals[0];
+        let no_input = (flags & 1 != 0) && vals[1] == 0;
+        let window_group =
+            if reply.value.len() >= 36 && vals.len() >= 9 && (flags & (1 << 6) != 0) && vals[8] != 0
+            {
+                Some(vals[8])
+            } else {
+                None
+            };
+        Ok((no_input, window_group))
+    }
+
+    fn read_net_wm_state_fullscreen(&self, window: Window) -> Result<bool, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM.into(),
+            64,
+        )?
+        else {
+            return Ok(false);
+        };
         let Some(mut iter) = reply.value32() else {
             return Ok(false);
         };
-        let Some(flags) = iter.next() else {
-            return Ok(false);
+        Ok(iter.any(|atom| atom == self.atoms.net_wm_state_fullscreen))
+    }
+
+    fn write_net_wm_state(&self, window: Window, fullscreen: bool) {
+        let atoms: &[Atom] = if fullscreen {
+            std::slice::from_ref(&self.atoms.net_wm_state_fullscreen)
+        } else {
+            &[]
         };
-        let Some(input) = iter.next() else {
-            return Ok(false);
-        };
-        Ok((flags & 1 != 0) && input == 0)
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            atoms,
+        );
     }
 
     fn read_motif_csd(&self, window: Window) -> Result<bool, String> {
@@ -1887,8 +2004,10 @@ mod tests {
         XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE, XDG_SURFACE_REQ_DESTROY,
         XDG_SURFACE_REQ_GET_POPUP, XDG_SURFACE_REQ_GET_TOPLEVEL, XDG_TOPLEVEL_REQ_DESTROY,
         XDG_TOPLEVEL_REQ_MOVE, XDG_TOPLEVEL_REQ_RESIZE, XDG_TOPLEVEL_REQ_SET_APP_ID,
-        XDG_TOPLEVEL_REQ_SET_MAX_SIZE, XDG_TOPLEVEL_REQ_SET_MIN_SIZE, XDG_TOPLEVEL_REQ_SET_PARENT,
-        XDG_TOPLEVEL_REQ_SET_TITLE, XDG_WM_BASE_REQ_CREATE_POSITIONER,
+        XDG_TOPLEVEL_REQ_SET_FULLSCREEN, XDG_TOPLEVEL_REQ_SET_MAX_SIZE,
+        XDG_TOPLEVEL_REQ_SET_MIN_SIZE, XDG_TOPLEVEL_REQ_SET_PARENT, XDG_TOPLEVEL_REQ_SET_TITLE,
+        XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN, XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT,
+        XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN, XDG_WM_BASE_REQ_CREATE_POSITIONER,
         XDG_WM_BASE_REQ_GET_XDG_SURFACE, ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE,
         ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE,
     };
@@ -2428,10 +2547,10 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 33 InternAtom (31 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // 35 InternAtom (33 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
         // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
         // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 33);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 35);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -2819,9 +2938,9 @@ mod tests {
 
         // on_toplevel_configure ignores 0x0 and forwards 800x600
         let flushes_before = wm.conn().flushes();
-        wm.on_toplevel_configure(40, 0, 0, false);
+        wm.on_toplevel_configure(40, 0, 0, false, false);
         assert_eq!(wm.conn().flushes(), flushes_before);
-        wm.on_toplevel_configure(40, 800, 600, false);
+        wm.on_toplevel_configure(40, 800, 600, false, false);
         assert_eq!(wm.conn().flushes(), flushes_before + 1);
         let cfg_reqs = wm.conn().take_requests();
         let toplevel_cfg = cfg_reqs.iter().find(|r| r.opcode == 12).unwrap();
@@ -3011,7 +3130,7 @@ mod tests {
         // Activating sends SetInputFocus(POINTER_ROOT, 0x450), _NET_ACTIVE_WINDOW = [0x450],
         // and WM_TAKE_FOCUS ClientMessage.
         let flushes_before = wm.conn().flushes();
-        wm.on_toplevel_configure(45, 0, 0, true);
+        wm.on_toplevel_configure(45, 0, 0, true, false);
         assert_eq!(wm.active_window, Some(0x450));
         assert_eq!(wm.conn().flushes(), flushes_before + 1);
         let act_reqs = wm.conn().take_requests();
@@ -3035,12 +3154,12 @@ mod tests {
         );
 
         // Redundant activation of already-active window is a no-op.
-        wm.on_toplevel_configure(45, 0, 0, true);
+        wm.on_toplevel_configure(45, 0, 0, true, false);
         assert_eq!(wm.conn().flushes(), flushes_before + 1);
         assert!(wm.conn().take_requests().is_empty());
 
         // Deactivating sends SetInputFocus(NONE, NONE) and _NET_ACTIVE_WINDOW = [0].
-        wm.on_toplevel_configure(45, 0, 0, false);
+        wm.on_toplevel_configure(45, 0, 0, false, false);
         assert_eq!(wm.active_window, None);
         assert_eq!(wm.conn().flushes(), flushes_before + 2);
         let deact_reqs = wm.conn().take_requests();
@@ -3061,7 +3180,7 @@ mod tests {
         );
 
         // Re-activate, then UnmapNotify on active window clears _NET_ACTIVE_WINDOW and flushes.
-        wm.on_toplevel_configure(45, 0, 0, true);
+        wm.on_toplevel_configure(45, 0, 0, true, false);
         wm.conn().take_requests();
         let flushes_before_unmap = wm.conn().flushes();
 
@@ -3134,7 +3253,7 @@ mod tests {
         );
         let parent_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
         let parent_xdg_surface_id = read_u32(&parent_msgs[2].payload, 0).unwrap();
-        wm.on_toplevel_configure(70, 800, 600, true);
+        wm.on_toplevel_configure(70, 800, 600, true, false);
         wm.conn().take_requests();
 
         // Map override-redirect popup 0x701 without WM_TRANSIENT_FOR -> falls back to active_window 0x700
@@ -3742,7 +3861,7 @@ mod tests {
         );
 
         // Activate 0x810 -> focus_history = [0x810], SetInputFocus sent
-        wm.on_toplevel_configure(81, 0, 0, true);
+        wm.on_toplevel_configure(81, 0, 0, true, false);
         assert_eq!(wm.active_window, Some(0x810));
         assert_eq!(wm.focus_history, vec![0x810]);
         let act1_reqs = wm.conn().take_requests();
@@ -3785,7 +3904,7 @@ mod tests {
         wm.conn().take_requests();
 
         // Activate 0x820 -> must NOT send SetInputFocus, MUST update _NET_ACTIVE_WINDOW and send WM_TAKE_FOCUS
-        wm.on_toplevel_configure(82, 0, 0, true);
+        wm.on_toplevel_configure(82, 0, 0, true, false);
         assert_eq!(wm.active_window, Some(0x820));
         assert_eq!(wm.focus_history, vec![0x810, 0x820]);
         let act2_reqs = wm.conn().take_requests();
@@ -3910,7 +4029,7 @@ mod tests {
             .into(),
         );
         wm.drain_events(&mut wl_proxy).unwrap();
-        wm.on_toplevel_configure(90, 0, 0, true);
+        wm.on_toplevel_configure(90, 0, 0, true, false);
         wm.conn().take_requests();
 
         // Pointer enter raises window 0x900 with StackMode::ABOVE and records hovered_window
@@ -4031,7 +4150,7 @@ mod tests {
         assert_eq!(st_710.popup_parent, None);
 
         // Activate 0x710 as the active parent toplevel
-        wm.on_toplevel_configure(100, 400, 300, true);
+        wm.on_toplevel_configure(100, 400, 300, true, false);
         wm.conn().take_requests();
 
         // 2. Non-OR window 0x711 with _NET_WM_WINDOW_TYPE_POPUP_MENU maps as a popup
@@ -4634,5 +4753,218 @@ mod tests {
             .unwrap();
         assert_eq!(read_i32(&splash_max.payload, 0).unwrap(), 480);
         assert_eq!(read_i32(&splash_max.payload, 4).unwrap(), 320);
+    }
+
+    #[test]
+    fn fullscreen_sync_net_active_window_and_window_group_fallback() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let atoms = *wm.atoms();
+        let init_reqs = wm.conn().take_requests();
+
+        // _NET_SUPPORTED includes _NET_WM_STATE and _NET_WM_STATE_FULLSCREEN
+        let net_supported_req = init_reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x100
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.net_supported
+            })
+            .expect("_NET_SUPPORTED should be set on root");
+        let num_atoms =
+            u32::from_ne_bytes(net_supported_req.bytes[20..24].try_into().unwrap()) as usize;
+        let supported: Vec<Atom> = net_supported_req.bytes[24..24 + num_atoms * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!(supported.contains(&atoms.net_wm_state));
+        assert!(supported.contains(&atoms.net_wm_state_fullscreen));
+
+        // Setup wl_proxy with xdg_wm_base, wl_seat, xdg_activation_v1, and input serial
+        let mut wl_proxy = WlProxyState::new();
+        let mut req = Vec::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "xdg_wm_base", 5),
+            (2, "wl_seat", 7),
+            (3, "xdg_activation_v1", 1),
+        ] {
+            let mut g = Vec::new();
+            put_u32(&mut g, name);
+            put_string(&mut g, iface);
+            put_u32(&mut g, ver);
+            encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        }
+        wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+
+        // 1. Group leader 0x600 mapped initially fullscreen (_NET_WM_STATE = [_NET_WM_STATE_FULLSCREEN])
+        wm.conn()
+            .set_prop_bytes(0x600, atoms.net_wm_name, atoms.utf8_string, b"Leader App");
+        wm.conn()
+            .set_prop_bytes(0x600, atoms.wm_class, atoms.wm_class, b"leader\0Leader\0");
+        wm.conn().set_prop_u32(
+            0x600,
+            atoms.net_wm_state,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.net_wm_state_fullscreen],
+        );
+        wm.on_wl_surface_serial(70, 700, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x600,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x600,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([700, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let create_600 = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let toplevel_600 = read_u32(&create_600[3].payload, 0).unwrap();
+        assert!(
+            create_600
+                .iter()
+                .any(|m| m.obj_id == toplevel_600 && m.opcode == XDG_TOPLEVEL_REQ_SET_FULLSCREEN),
+            "initial _NET_WM_STATE_FULLSCREEN should send xdg_toplevel.set_fullscreen"
+        );
+        assert!(wm.windows.get(&0x600).unwrap().fullscreen);
+        wm.conn().take_requests();
+
+        // Toggle fullscreen off (action 0) via _NET_WM_STATE ClientMessage, then toggle on (action 2)
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x600,
+                atoms.net_wm_state,
+                ClientMessageData::from([0, atoms.net_wm_state_fullscreen, 0, 1, 0]),
+            )
+            .into(),
+        );
+        let fs_off_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(fs_off_msgs.len(), 1);
+        assert_eq!(fs_off_msgs[0].obj_id, toplevel_600);
+        assert_eq!(fs_off_msgs[0].opcode, XDG_TOPLEVEL_REQ_UNSET_FULLSCREEN);
+        assert!(!wm.windows.get(&0x600).unwrap().fullscreen);
+        let fs_off_x11 = wm.conn().take_requests();
+        let prop_off = fs_off_x11
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x600
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.net_wm_state
+            })
+            .unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(prop_off.bytes[20..24].try_into().unwrap()),
+            0
+        );
+
+        // Compositor configures fullscreen = true -> writes _NET_WM_STATE = [_NET_WM_STATE_FULLSCREEN] and activates 0x600
+        wm.on_toplevel_configure(70, 1920, 1080, true, true);
+        assert!(wm.windows.get(&0x600).unwrap().fullscreen);
+        assert_eq!(wm.active_window, Some(0x600));
+        let cfg_x11 = wm.conn().take_requests();
+        let prop_on = cfg_x11
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x600
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.net_wm_state
+            })
+            .unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(prop_on.bytes[20..24].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_ne_bytes(prop_on.bytes[24..28].try_into().unwrap()),
+            atoms.net_wm_state_fullscreen
+        );
+
+        // 2. Dialog 0x601 without WM_NAME/WM_CLASS inherits from WM_HINTS.window_group = 0x600
+        wm.conn().set_prop_u32(
+            0x601,
+            atoms.wm_hints,
+            atoms.wm_hints,
+            &[1 | (1 << 6), 1, 1, 0, 0, 0, 0, 0, 0x600],
+        );
+        wm.on_wl_surface_serial(71, 701, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x601,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x601,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([701, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let create_601 = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let toplevel_601 = read_u32(&create_601[3].payload, 0).unwrap();
+        let title_msg = create_601
+            .iter()
+            .find(|m| m.obj_id == toplevel_601 && m.opcode == XDG_TOPLEVEL_REQ_SET_TITLE)
+            .unwrap();
+        assert_eq!(read_string(&title_msg.payload, 0).unwrap().0, "Leader App");
+        let app_msg = create_601
+            .iter()
+            .find(|m| m.obj_id == toplevel_601 && m.opcode == XDG_TOPLEVEL_REQ_SET_APP_ID)
+            .unwrap();
+        assert_eq!(read_string(&app_msg.payload, 0).unwrap().0, "Leader");
+
+        // 3. _NET_ACTIVE_WINDOW ClientMessage on 0x601 issues xdg_activation_v1.get_activation_token + commit
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x601,
+                atoms.net_active_window,
+                ClientMessageData::from([1, 0, 0x600, 0, 0]),
+            )
+            .into(),
+        );
+        let act_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert!(
+            act_wl
+                .iter()
+                .any(|m| m.opcode == XDG_ACTIVATION_V1_REQ_GET_ACTIVATION_TOKEN)
+        );
+        assert!(
+            act_wl
+                .iter()
+                .any(|m| m.opcode == XDG_ACTIVATION_TOKEN_V1_REQ_COMMIT)
+        );
+
+        // _NET_ACTIVE_WINDOW on unknown window is a no-op
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x9999,
+                atoms.net_active_window,
+                ClientMessageData::from([1, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
     }
 }
