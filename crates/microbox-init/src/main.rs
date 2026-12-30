@@ -4,17 +4,19 @@ mod session;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use microbox_core::{
     ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_PORTAL_SOCKET, GUEST_PULSE_SOCKET,
     GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
-    PortalRequest, PortalResponse, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
-    write_json_frame,
+    MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT,
+    read_json_frame, write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -703,6 +705,147 @@ where
     Ok(uri)
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts a loopback OAuth callback port (`>= 1024`) from a URL's `redirect_uri` query parameter.
+pub(crate) fn extract_oauth_redirect_port(uri: &str) -> Option<u16> {
+    let before_frag = uri.split('#').next()?;
+    let (_, query) = before_frag.split_once('?')?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "redirect_uri" {
+            continue;
+        }
+        let decoded = percent_decode(value);
+        let rest = decoded.strip_prefix("http://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (host, port_str) = authority.split_once(':')?;
+        if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        return (port >= 1024).then_some(port);
+    }
+    None
+}
+
+fn read_bounded_http_response(stream: &mut TcpStream, max_bytes: usize) -> Vec<u8> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut headers_parsed = false;
+    let mut target_len: Option<usize> = None;
+
+    while buf.len() < max_bytes {
+        let remaining = max_bytes - buf.len();
+        let to_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if !headers_parsed {
+                    if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        headers_parsed = true;
+                        let header_end = idx + 4;
+                        let headers_str = String::from_utf8_lossy(&buf[..idx]);
+                        let content_len = headers_str
+                            .split("\r\n")
+                            .skip(1)
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    val.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(len) = content_len {
+                            target_len = Some(header_end.saturating_add(len).min(max_bytes));
+                        } else {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        }
+                    }
+                }
+                if let Some(target) = target_len {
+                    if buf.len() >= target {
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    buf
+}
+
+fn replay_oauth_callback_to_guest(stream: &mut UnixStream, port: u16) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(125)));
+    let Ok(Some(PortalResponse::OAuthCallback { request })) =
+        read_json_frame::<_, PortalResponse>(stream)
+    else {
+        return;
+    };
+    if request.is_empty() || request.len() > MAX_OAUTH_HTTP_BYTES {
+        return;
+    }
+
+    let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)) else {
+        return;
+    };
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+    if tcp.write_all(&request).is_err() || tcp.flush().is_err() {
+        return;
+    }
+
+    let response = read_bounded_http_response(&mut tcp, MAX_OAUTH_HTTP_BYTES);
+    let _ = tcp.shutdown(Shutdown::Both);
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = write_json_frame(stream, &PortalRequest::OAuthResponse { response });
+    let _ = stream.flush();
+}
+
 fn run_xdg_open_shim() -> i32 {
     let uri = match parse_xdg_open_uri(std::env::args_os()) {
         Ok(uri) => uri,
@@ -720,17 +863,36 @@ fn run_xdg_open_shim() -> i32 {
         }
     };
 
-    let req = PortalRequest::OpenUri {
-        uri,
-        oauth_port: None,
-    };
+    let oauth_port = extract_oauth_redirect_port(&uri);
+    let req = PortalRequest::OpenUri { uri, oauth_port };
     if let Err(err) = write_json_frame(&mut stream, &req) {
         eprintln!("xdg-open: send request: {err}");
         return 1;
     }
 
     match read_json_frame::<_, PortalResponse>(&mut stream) {
-        Ok(Some(PortalResponse::Ok)) => 0,
+        Ok(Some(PortalResponse::Ok)) => {
+            if let Some(port) = oauth_port {
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    unsafe {
+                        let _ = libc::setsid();
+                        let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                        if dev_null >= 0 {
+                            let _ = libc::dup2(dev_null, libc::STDIN_FILENO);
+                            let _ = libc::dup2(dev_null, libc::STDOUT_FILENO);
+                            let _ = libc::dup2(dev_null, libc::STDERR_FILENO);
+                            if dev_null > libc::STDERR_FILENO {
+                                let _ = libc::close(dev_null);
+                            }
+                        }
+                    }
+                    replay_oauth_callback_to_guest(&mut stream, port);
+                    std::process::exit(0);
+                }
+            }
+            0
+        }
         Ok(Some(PortalResponse::Error { message })) => {
             eprintln!("xdg-open: {message}");
             1
@@ -798,5 +960,97 @@ mod tests {
         assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/bad url"]).is_err());
         assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/\n"]).is_err());
         assert!(parse_xdg_open_uri(["xdg-open", "https://"]).is_err());
+    }
+
+    #[test]
+    fn extract_oauth_redirect_port_parses_encoded_and_rejects_invalid() {
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A8085%2Fcb&response_type=code"
+            ),
+            Some(8085)
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?foo&redirect_uri=http://localhost:9000/callback#frag"
+            ),
+            Some(9000)
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?redirect_uri=http://LOCALHOST:1024/cb"
+            ),
+            Some(1024)
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?redirect_uri=http://127.0.0.1:1023/cb"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?redirect_uri=https://127.0.0.1:8085/cb"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?redirect_uri=http://example.com:8085/cb"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_oauth_redirect_port(
+                "https://accounts.example.com/authorize?client_id=abc&response_type=code"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn replay_oauth_callback_to_guest_roundtrips_http_over_loopback() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        let expected_req = b"GET /cb?code=xyz&state=123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let expected_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nOK";
+
+        let guest_handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept callback");
+            let mut req_buf = vec![0u8; expected_req.len()];
+            conn.read_exact(&mut req_buf).expect("read http request");
+            assert_eq!(req_buf, expected_req);
+            conn.write_all(expected_resp).expect("write http response");
+            conn.flush().expect("flush http response");
+        });
+
+        let (mut host_peer, mut guest_peer) = UnixStream::pair().expect("unix stream pair");
+        let relay_handle = std::thread::spawn(move || {
+            replay_oauth_callback_to_guest(&mut guest_peer, port);
+        });
+
+        write_json_frame(
+            &mut host_peer,
+            &PortalResponse::OAuthCallback {
+                request: expected_req.to_vec(),
+            },
+        )
+        .expect("send OAuthCallback");
+
+        let reply: Option<PortalRequest> =
+            read_json_frame(&mut host_peer).expect("read OAuthResponse");
+        assert_eq!(
+            reply,
+            Some(PortalRequest::OAuthResponse {
+                response: expected_resp.to_vec(),
+            })
+        );
+
+        guest_handle.join().expect("guest thread");
+        relay_handle.join().expect("relay thread");
     }
 }
