@@ -9,21 +9,29 @@ use std::sync::{Arc, Mutex};
 use crate::virtgpu::{
     CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB, CROSS_DOMAIN_MAX_IDENTIFIERS,
     CROSS_DOMAIN_MAX_SEND_RECV_SIZE, CrossDomainContext, CrossDomainReceive, HostBlob,
+    ImportedDmabuf,
 };
 
-pub const M3A_ALLOWED_GLOBALS: &[&str] = &[
+pub const ALLOWED_GLOBALS: &[&str] = &[
     "wl_compositor",
+    "wl_subcompositor",
     "wl_shm",
     "xdg_wm_base",
+    "zxdg_decoration_manager_v1",
     "wl_seat",
     "wl_output",
     "wl_fixes",
+    "zwp_linux_dmabuf_v1",
+    "wp_viewporter",
+    "wp_fractional_scale_manager_v1",
+    "wp_cursor_shape_manager_v1",
 ];
 
 const PROXY_ID_START: u32 = 0xfe00_0000;
+const PROXY_ID_MAX: u32 = 0xfeff_ffff;
 
 pub fn is_allowed_global(interface: &str) -> bool {
-    M3A_ALLOWED_GLOBALS.contains(&interface)
+    ALLOWED_GLOBALS.contains(&interface)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +259,8 @@ pub trait CrossDomainTransport {
     type Blob: ShmBlob;
     fn create_shm_blob(&self, size: usize) -> io::Result<Self::Blob>;
     fn import_blob(&self, item_id: u32, size: usize) -> io::Result<Self::Blob>;
+    fn import_dmabuf_fd(&self, dmabuf_fd: RawFd) -> io::Result<ImportedDmabuf>;
+    fn close_gem_handle(&self, bo_handle: u32);
     fn send_wl(
         &self,
         data: &[u8],
@@ -268,6 +278,14 @@ impl CrossDomainTransport for CrossDomainContext {
 
     fn import_blob(&self, item_id: u32, size: usize) -> io::Result<HostBlob> {
         self.import_host_blob(item_id, size)
+    }
+
+    fn import_dmabuf_fd(&self, dmabuf_fd: RawFd) -> io::Result<ImportedDmabuf> {
+        CrossDomainContext::import_dmabuf_fd(self, dmabuf_fd)
+    }
+
+    fn close_gem_handle(&self, bo_handle: u32) {
+        CrossDomainContext::close_gem_handle(self, bo_handle);
     }
 
     fn send_wl(
@@ -291,6 +309,9 @@ enum ObjectKind {
     Buffer,
     Seat,
     Keyboard,
+    LinuxDmabuf,
+    LinuxBufferParams,
+    LinuxDmabufFeedback,
     Other,
 }
 
@@ -305,6 +326,16 @@ impl GuestMap {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "guest shm mapping length must be non-zero",
+            ));
+        }
+        let mut st: libc::stat = unsafe { zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if st.st_size < 0 || (st.st_size as u64) < (len as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest shm backing fd is smaller than requested mapping length",
             ));
         }
         let ptr = unsafe {
@@ -362,6 +393,34 @@ struct SurfaceState {
     attached_buffer: Option<u32>,
 }
 
+struct TransientBoGuard<'a, T: CrossDomainTransport> {
+    transport: &'a T,
+    handles: Vec<u32>,
+}
+
+impl<'a, T: CrossDomainTransport> TransientBoGuard<'a, T> {
+    fn new(transport: &'a T) -> Self {
+        Self {
+            transport,
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bo_handle: u32) {
+        self.handles.push(bo_handle);
+    }
+}
+
+impl<T: CrossDomainTransport> Drop for TransientBoGuard<'_, T> {
+    fn drop(&mut self) {
+        self.handles.sort_unstable();
+        self.handles.dedup();
+        for &h in &self.handles {
+            self.transport.close_gem_handle(h);
+        }
+    }
+}
+
 struct OutgoingMsg<B: ShmBlob> {
     bytes: Vec<u8>,
     identifier: Option<(u32, u32, u32)>,
@@ -411,9 +470,13 @@ impl<B: ShmBlob> ProxyState<B> {
 
     fn alloc_proxy_id(&mut self) -> io::Result<u32> {
         let id = self.next_proxy_id;
-        self.next_proxy_id = id.checked_add(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "proxy object ID space exhausted")
-        })?;
+        if id > PROXY_ID_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "proxy object ID space exhausted",
+            ));
+        }
+        self.next_proxy_id = id + 1;
         Ok(id)
     }
 
@@ -428,6 +491,7 @@ impl<B: ShmBlob> ProxyState<B> {
             return Ok(());
         }
 
+        let mut transient_bos = TransientBoGuard::new(transport);
         let mut outgoing: Vec<OutgoingMsg<B>> = Vec::with_capacity(msgs.len());
         for mut msg in msgs {
             let kind = self.objects.get(&msg.obj_id).copied();
@@ -457,6 +521,7 @@ impl<B: ShmBlob> ProxyState<B> {
                         "wl_compositor" => ObjectKind::Compositor,
                         "wl_shm" => ObjectKind::Shm,
                         "wl_seat" => ObjectKind::Seat,
+                        "zwp_linux_dmabuf_v1" => ObjectKind::LinuxDmabuf,
                         _ => ObjectKind::Other,
                     };
                     self.objects.insert(new_id, obj_kind);
@@ -689,6 +754,44 @@ impl<B: ShmBlob> ProxyState<B> {
                     self.surfaces.remove(&msg.obj_id);
                     push_plain(&msg, &mut outgoing);
                 }
+                (Some(ObjectKind::LinuxDmabuf), 1) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(new_id, ObjectKind::LinuxBufferParams);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::LinuxDmabuf), 2) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    self.objects.insert(new_id, ObjectKind::LinuxDmabufFeedback);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::LinuxDmabuf), 3) => {
+                    let new_id = read_u32(&msg.payload, 0)?;
+                    let _surface = read_u32(&msg.payload, 4)?;
+                    self.objects.insert(new_id, ObjectKind::LinuxDmabufFeedback);
+                    push_plain(&msg, &mut outgoing);
+                }
+                (Some(ObjectKind::LinuxBufferParams), 1) => {
+                    let dmabuf_fd = client_fds.pop_front().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing FD for zwp_linux_buffer_params_v1::add",
+                        )
+                    })?;
+                    let imported = transport.import_dmabuf_fd(dmabuf_fd.as_raw_fd())?;
+                    transient_bos.push(imported.bo_handle);
+                    let mut bytes = Vec::with_capacity(8 + msg.payload.len());
+                    encode_wl_message(&msg, &mut bytes);
+                    outgoing.push(OutgoingMsg {
+                        bytes,
+                        identifier: Some((
+                            imported.res_handle,
+                            CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB,
+                            0,
+                        )),
+                        bo_handle: Some(imported.bo_handle),
+                        _keepalive: None,
+                    });
+                }
                 _ => {
                     push_plain(&msg, &mut outgoing);
                 }
@@ -725,40 +828,31 @@ impl<B: ShmBlob> ProxyState<B> {
                 (Some(ObjectKind::Keyboard), 0) => {
                     let _format = read_u32(&msg.payload, 0)?;
                     let size = read_u32(&msg.payload, 4)?;
-                    let (item_id, id_type, blob_size) =
-                        self.host_ids.pop_front().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "missing cross-domain identifier for wl_keyboard::keymap",
-                            )
-                        })?;
-                    if id_type != CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected keymap identifier type: {id_type}"),
-                        ));
-                    }
-                    let memfd = create_memfd(c"wl-keymap")?;
-                    if size > 0 && blob_size > 0 {
-                        let blob = transport.import_blob(item_id, blob_size as usize)?;
-                        let copy_len = (size as usize)
-                            .min(blob_size as usize)
-                            .min(blob.logical_size());
-                        write_all_fd(memfd.as_raw_fd(), &blob.read_bytes()[..copy_len])?;
-                        lseek_start(memfd.as_raw_fd())?;
-                    }
-                    if !plain_buf.is_empty() {
-                        chunks.push(HostOutChunk {
-                            bytes: std::mem::take(&mut plain_buf),
-                            fd: None,
-                        });
-                    }
-                    let mut keymap_bytes = Vec::with_capacity(8 + msg.payload.len());
-                    encode_wl_message(&msg, &mut keymap_bytes);
-                    chunks.push(HostOutChunk {
-                        bytes: keymap_bytes,
-                        fd: Some(memfd),
-                    });
+                    let (item_id, blob_size) =
+                        pop_host_blob_id(&mut self.host_ids, "wl_keyboard::keymap")?;
+                    let memfd = import_host_blob_to_memfd(
+                        transport,
+                        c"wl-keymap",
+                        size,
+                        item_id,
+                        blob_size,
+                    )?;
+                    push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, memfd);
+                }
+                (Some(ObjectKind::LinuxDmabufFeedback), 1) => {
+                    let size = read_u32(&msg.payload, 0)?;
+                    let (item_id, blob_size) = pop_host_blob_id(
+                        &mut self.host_ids,
+                        "zwp_linux_dmabuf_feedback_v1::format_table",
+                    )?;
+                    let memfd = import_host_blob_to_memfd(
+                        transport,
+                        c"wl-dmabuf-fmt",
+                        size,
+                        item_id,
+                        blob_size,
+                    )?;
+                    push_host_fd_chunk(&mut plain_buf, &mut chunks, &msg, memfd);
                 }
                 (Some(ObjectKind::Display), 1) => {
                     let id = read_u32(&msg.payload, 0)?;
@@ -788,6 +882,64 @@ impl<B: ShmBlob> ProxyState<B> {
 
         Ok(chunks)
     }
+}
+
+fn pop_host_blob_id(
+    host_ids: &mut VecDeque<(u32, u32, u32)>,
+    context: &str,
+) -> io::Result<(u32, u32)> {
+    let (item_id, id_type, blob_size) = host_ids.pop_front().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing cross-domain identifier for {context}"),
+        )
+    })?;
+    if id_type != CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected {context} identifier type: {id_type}"),
+        ));
+    }
+    Ok((item_id, blob_size))
+}
+
+fn import_host_blob_to_memfd<T: CrossDomainTransport>(
+    transport: &T,
+    name: &CStr,
+    size: u32,
+    item_id: u32,
+    blob_size: u32,
+) -> io::Result<OwnedFd> {
+    let memfd = create_memfd(name)?;
+    if size > 0 && blob_size > 0 {
+        let blob = transport.import_blob(item_id, blob_size as usize)?;
+        let copy_len = (size as usize)
+            .min(blob_size as usize)
+            .min(blob.logical_size());
+        write_all_fd(memfd.as_raw_fd(), &blob.read_bytes()[..copy_len])?;
+        lseek_start(memfd.as_raw_fd())?;
+    }
+    Ok(memfd)
+}
+
+fn push_host_fd_chunk(
+    plain_buf: &mut Vec<u8>,
+    chunks: &mut Vec<HostOutChunk>,
+    msg: &WlMsg,
+    fd: OwnedFd,
+) {
+    if !plain_buf.is_empty() {
+        chunks.push(HostOutChunk {
+            bytes: std::mem::take(plain_buf),
+            fd: None,
+        });
+    }
+    let mut msg_bytes = Vec::with_capacity(8 + msg.payload.len());
+    encode_wl_message(msg, &mut msg_bytes);
+    chunks.push(HostOutChunk {
+        bytes: msg_bytes,
+        fd: Some(fd),
+    });
 }
 
 fn push_plain<B: ShmBlob>(msg: &WlMsg, outgoing: &mut Vec<OutgoingMsg<B>>) {
@@ -852,7 +1004,9 @@ fn send_outgoing_batches<T: CrossDomainTransport>(
         if let Some(id) = msg.identifier {
             batch_ids.push(id);
         }
-        if let Some(bo) = msg.bo_handle {
+        if let Some(bo) = msg.bo_handle
+            && !batch_bos.contains(&bo)
+        {
             batch_bos.push(bo);
         }
     }
@@ -1021,6 +1175,8 @@ mod tests {
         import_payloads: RefCell<HashMap<u32, Vec<u8>>>,
         import_calls: std::sync::atomic::AtomicUsize,
         alive_blobs: Arc<std::sync::atomic::AtomicUsize>,
+        dmabuf_results: RefCell<VecDeque<io::Result<ImportedDmabuf>>>,
+        closed_gem_handles: RefCell<Vec<u32>>,
     }
 
     impl CrossDomainTransport for MockTransport {
@@ -1066,6 +1222,23 @@ mod tests {
             })
         }
 
+        fn import_dmabuf_fd(&self, _dmabuf_fd: RawFd) -> io::Result<ImportedDmabuf> {
+            if let Some(res) = self.dmabuf_results.borrow_mut().pop_front() {
+                return res;
+            }
+            let mut next = self.next_res.lock().unwrap();
+            *next += 1;
+            let id = *next;
+            Ok(ImportedDmabuf {
+                bo_handle: id,
+                res_handle: 200 + id,
+            })
+        }
+
+        fn close_gem_handle(&self, bo_handle: u32) {
+            self.closed_gem_handles.borrow_mut().push(bo_handle);
+        }
+
         fn send_wl(
             &self,
             data: &[u8],
@@ -1109,15 +1282,24 @@ mod tests {
     }
 
     #[test]
-    fn registry_global_filter_allows_m3a_and_hides_syncobj_dmabuf_and_clipboard() {
-        assert!(is_allowed_global("wl_compositor"));
-        assert!(is_allowed_global("wl_shm"));
-        assert!(is_allowed_global("xdg_wm_base"));
-        assert!(is_allowed_global("wl_seat"));
-        assert!(is_allowed_global("wl_output"));
-        assert!(is_allowed_global("wl_fixes"));
+    fn registry_global_filter_allows_m3b_modern_globals_and_hides_syncobj_and_clipboard() {
+        for allowed in [
+            "wl_compositor",
+            "wl_subcompositor",
+            "wl_shm",
+            "xdg_wm_base",
+            "zxdg_decoration_manager_v1",
+            "wl_seat",
+            "wl_output",
+            "wl_fixes",
+            "zwp_linux_dmabuf_v1",
+            "wp_viewporter",
+            "wp_fractional_scale_manager_v1",
+            "wp_cursor_shape_manager_v1",
+        ] {
+            assert!(is_allowed_global(allowed), "expected {allowed} allowed");
+        }
         assert!(!is_allowed_global("wp_linux_drm_syncobj_manager_v1"));
-        assert!(!is_allowed_global("zwp_linux_dmabuf_v1"));
         assert!(!is_allowed_global("wl_data_device_manager"));
 
         let transport = MockTransport::default();
@@ -1144,6 +1326,11 @@ mod tests {
             (3, "zwp_linux_dmabuf_v1"),
             (4, "wl_data_device_manager"),
             (5, "wl_shm"),
+            (6, "wl_subcompositor"),
+            (7, "zxdg_decoration_manager_v1"),
+            (8, "wp_viewporter"),
+            (9, "wp_fractional_scale_manager_v1"),
+            (10, "wp_cursor_shape_manager_v1"),
         ] {
             let mut p = Vec::new();
             p.extend_from_slice(&name.to_ne_bytes());
@@ -1171,38 +1358,48 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         let mut out_buf = chunks[0].bytes.clone();
         let out_msgs = parse_wl_messages(&mut out_buf).unwrap();
-        assert_eq!(out_msgs.len(), 2);
-
-        let (_, next) = (read_u32(&out_msgs[0].payload, 0).unwrap(), 4);
+        let got_ifaces: Vec<String> = out_msgs
+            .iter()
+            .map(|m| read_wl_string(&m.payload, 4).unwrap().0.to_string())
+            .collect();
         assert_eq!(
-            read_wl_string(&out_msgs[0].payload, next).unwrap().0,
-            "wl_compositor"
-        );
-        let (_, next) = (read_u32(&out_msgs[1].payload, 0).unwrap(), 4);
-        assert_eq!(
-            read_wl_string(&out_msgs[1].payload, next).unwrap().0,
-            "wl_shm"
+            got_ifaces,
+            vec![
+                "wl_compositor",
+                "zwp_linux_dmabuf_v1",
+                "wl_shm",
+                "wl_subcompositor",
+                "zxdg_decoration_manager_v1",
+                "wp_viewporter",
+                "wp_fractional_scale_manager_v1",
+                "wp_cursor_shape_manager_v1",
+            ]
         );
 
-        // Client trying to bind a disallowed global directly must be rejected.
-        let mut bad_bind = Vec::new();
-        let mut p = Vec::new();
-        p.extend_from_slice(&3u32.to_ne_bytes());
-        encode_wl_string("zwp_linux_dmabuf_v1", &mut p);
-        p.extend_from_slice(&4u32.to_ne_bytes());
-        p.extend_from_slice(&99u32.to_ne_bytes());
-        encode_wl_message(
-            &WlMsg {
-                obj_id: 2,
-                opcode: 0,
-                payload: p,
-            },
-            &mut bad_bind,
-        );
-        let err = state
-            .handle_client_data(&transport, &mut bad_bind, &mut fds)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // Client trying to bind disallowed globals directly must be rejected.
+        for (name, iface, new_id) in [
+            (2u32, "wp_linux_drm_syncobj_manager_v1", 98u32),
+            (4u32, "wl_data_device_manager", 99u32),
+        ] {
+            let mut bad_bind = Vec::new();
+            let mut p = Vec::new();
+            p.extend_from_slice(&name.to_ne_bytes());
+            encode_wl_string(iface, &mut p);
+            p.extend_from_slice(&4u32.to_ne_bytes());
+            p.extend_from_slice(&new_id.to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 2,
+                    opcode: 0,
+                    payload: p,
+                },
+                &mut bad_bind,
+            );
+            let err = state
+                .handle_client_data(&transport, &mut bad_bind, &mut fds)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]
@@ -1589,5 +1786,289 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].0.len(), CROSS_DOMAIN_MAX_SEND_RECV_SIZE);
         assert_eq!(sent[1].0.len(), 8 + 128);
+    }
+
+    #[test]
+    fn dmabuf_params_add_translates_fd_and_deduplicates_gem_close() {
+        let transport = MockTransport::default();
+        transport.dmabuf_results.borrow_mut().extend([
+            Ok(ImportedDmabuf {
+                bo_handle: 42,
+                res_handle: 700,
+            }),
+            Ok(ImportedDmabuf {
+                bo_handle: 42,
+                res_handle: 700,
+            }),
+        ]);
+
+        let mut state = ProxyState::<MockBlob>::new();
+        let mut fds = VecDeque::new();
+
+        // Setup registry (2), bind zwp_linux_dmabuf_v1 (3), create_params (4).
+        let mut setup = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        let mut bind = Vec::new();
+        bind.extend_from_slice(&3u32.to_ne_bytes());
+        encode_wl_string("zwp_linux_dmabuf_v1", &mut bind);
+        bind.extend_from_slice(&4u32.to_ne_bytes());
+        bind.extend_from_slice(&3u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 2,
+                opcode: 0,
+                payload: bind,
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 3,
+                opcode: 1,
+                payload: 4u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        state
+            .handle_client_data(&transport, &mut setup, &mut fds)
+            .unwrap();
+        transport.sent.borrow_mut().clear();
+
+        // Multi-plane zwp_linux_buffer_params_v1::add (2 planes sharing the same bo_handle 42).
+        fds.push_back(create_memfd(c"dmabuf-p0").unwrap());
+        fds.push_back(create_memfd(c"dmabuf-p1").unwrap());
+        let mut add_buf = Vec::new();
+        for plane_idx in 0u32..2 {
+            let mut p = Vec::new();
+            p.extend_from_slice(&plane_idx.to_ne_bytes());
+            p.extend_from_slice(&(plane_idx * 4096).to_ne_bytes());
+            p.extend_from_slice(&2560u32.to_ne_bytes());
+            p.extend_from_slice(&0u32.to_ne_bytes());
+            p.extend_from_slice(&0u32.to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 4,
+                    opcode: 1,
+                    payload: p,
+                },
+                &mut add_buf,
+            );
+        }
+        state
+            .handle_client_data(&transport, &mut add_buf, &mut fds)
+            .unwrap();
+
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1,
+            vec![
+                (700, CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB, 0),
+                (700, CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB, 0),
+            ]
+        );
+        // EXECBUFFER must receive deduplicated bo_handles.
+        assert_eq!(sent[0].2, vec![42]);
+        assert_eq!(*transport.closed_gem_handles.borrow(), vec![42]);
+        assert!(fds.is_empty());
+
+        // Early ? error after one successful add must still close the imported bo_handle via RAII Drop.
+        transport.closed_gem_handles.borrow_mut().clear();
+        transport
+            .dmabuf_results
+            .borrow_mut()
+            .push_back(Ok(ImportedDmabuf {
+                bo_handle: 99,
+                res_handle: 701,
+            }));
+        fds.push_back(create_memfd(c"dmabuf-ok").unwrap());
+        // Second add has no FD in `fds` -> returns Err(InvalidData).
+        let mut err_buf = Vec::new();
+        for plane_idx in 0u32..2 {
+            let mut p = Vec::new();
+            p.extend_from_slice(&plane_idx.to_ne_bytes());
+            p.extend_from_slice(&0u32.to_ne_bytes());
+            p.extend_from_slice(&2560u32.to_ne_bytes());
+            p.extend_from_slice(&0u32.to_ne_bytes());
+            p.extend_from_slice(&0u32.to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 4,
+                    opcode: 1,
+                    payload: p,
+                },
+                &mut err_buf,
+            );
+        }
+        let err = state
+            .handle_client_data(&transport, &mut err_buf, &mut fds)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(*transport.closed_gem_handles.borrow(), vec![99]);
+    }
+
+    #[test]
+    fn dmabuf_feedback_format_table_imports_blob_into_guest_memfd() {
+        use std::io::Read;
+
+        let transport = MockTransport::default();
+        let table_data = vec![0x34, 0x32, 0x52, 0x41, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        transport
+            .import_payloads
+            .borrow_mut()
+            .insert(55, table_data.clone());
+
+        let mut state = ProxyState::<MockBlob>::new();
+        let mut fds = VecDeque::new();
+
+        // Setup registry (2), wl_compositor (3), wl_surface (4), zwp_linux_dmabuf_v1 (5),
+        // get_default_feedback (6), and get_surface_feedback (7).
+        let mut setup = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 1,
+                opcode: 1,
+                payload: 2u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        for (name, iface, id) in [
+            (1u32, "wl_compositor", 3u32),
+            (3u32, "zwp_linux_dmabuf_v1", 5u32),
+        ] {
+            let mut bind = Vec::new();
+            bind.extend_from_slice(&name.to_ne_bytes());
+            encode_wl_string(iface, &mut bind);
+            bind.extend_from_slice(&4u32.to_ne_bytes());
+            bind.extend_from_slice(&id.to_ne_bytes());
+            encode_wl_message(
+                &WlMsg {
+                    obj_id: 2,
+                    opcode: 0,
+                    payload: bind,
+                },
+                &mut setup,
+            );
+        }
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 3,
+                opcode: 0,
+                payload: 4u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 2,
+                payload: 6u32.to_ne_bytes().to_vec(),
+            },
+            &mut setup,
+        );
+        let mut sf_payload = Vec::new();
+        sf_payload.extend_from_slice(&7u32.to_ne_bytes());
+        sf_payload.extend_from_slice(&4u32.to_ne_bytes());
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 5,
+                opcode: 3,
+                payload: sf_payload,
+            },
+            &mut setup,
+        );
+        state
+            .handle_client_data(&transport, &mut setup, &mut fds)
+            .unwrap();
+
+        // Host sends zwp_linux_dmabuf_feedback_v1::format_table(size) on default feedback (6).
+        let mut ev_bytes = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 6,
+                opcode: 1,
+                payload: (table_data.len() as u32).to_ne_bytes().to_vec(),
+            },
+            &mut ev_bytes,
+        );
+        let chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: ev_bytes,
+                    identifiers: vec![(
+                        55,
+                        CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB,
+                        table_data.len() as u32,
+                    )],
+                },
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            transport
+                .import_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let mut file = std::fs::File::from(chunks.into_iter().next().unwrap().fd.unwrap());
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!(got, table_data);
+
+        // Zero-size format_table on surface feedback (7) yields empty memfd without import_blob.
+        let mut zero_bytes = Vec::new();
+        encode_wl_message(
+            &WlMsg {
+                obj_id: 7,
+                opcode: 1,
+                payload: 0u32.to_ne_bytes().to_vec(),
+            },
+            &mut zero_bytes,
+        );
+        let zero_chunks = state
+            .handle_host_event(
+                &transport,
+                CrossDomainReceive {
+                    data: zero_bytes,
+                    identifiers: vec![(56, CROSS_DOMAIN_ID_TYPE_VIRTGPU_BLOB, 0)],
+                },
+            )
+            .unwrap();
+        assert_eq!(zero_chunks.len(), 1);
+        assert_eq!(
+            transport
+                .import_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let mut zfile = std::fs::File::from(zero_chunks.into_iter().next().unwrap().fd.unwrap());
+        let mut zgot = Vec::new();
+        zfile.read_to_end(&mut zgot).unwrap();
+        assert!(zgot.is_empty());
+    }
+
+    #[test]
+    fn guest_map_rejects_too_short_memfd_and_alloc_proxy_id_enforces_ceiling() {
+        let short_fd = create_memfd(c"short-shm").unwrap();
+        assert_eq!(unsafe { libc::ftruncate(short_fd.as_raw_fd(), 16) }, 0);
+        let err = match GuestMap::new(short_fd.as_raw_fd(), 32) {
+            Ok(_) => panic!("expected GuestMap::new to reject too-short memfd"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let mut state = ProxyState::<MockBlob>::new();
+        state.next_proxy_id = PROXY_ID_MAX;
+        assert_eq!(state.alloc_proxy_id().unwrap(), PROXY_ID_MAX);
+        let exhaust_err = state.alloc_proxy_id().unwrap_err();
+        assert_eq!(exhaust_err.kind(), io::ErrorKind::Other);
     }
 }

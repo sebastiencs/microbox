@@ -47,9 +47,12 @@ const fn iowr<T>(ty: u8, nr: u8) -> u32 {
 }
 
 const DRM_IOCTL_GEM_CLOSE: u32 = iow::<DrmGemClose>(DRM_IOCTL_BASE, 0x09);
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = iowr::<DrmPrimeHandle>(DRM_IOCTL_BASE, 0x2e);
 const DRM_IOCTL_VIRTGPU_MAP: u32 = iowr::<DrmVirtgpuMap>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x01);
 const DRM_IOCTL_VIRTGPU_EXECBUFFER: u32 =
     iowr::<DrmVirtgpuExecbuffer>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x02);
+const DRM_IOCTL_VIRTGPU_RESOURCE_INFO: u32 =
+    iowr::<DrmVirtgpuResourceInfo>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x05);
 const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB: u32 =
     iowr::<DrmVirtgpuResourceCreateBlob>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x0a);
 const DRM_IOCTL_VIRTGPU_CONTEXT_INIT: u32 =
@@ -116,6 +119,29 @@ pub struct DrmVirtgpuContextInit {
 pub struct DrmGemClose {
     pub handle: u32,
     pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrmPrimeHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrmVirtgpuResourceInfo {
+    pub bo_handle: u32,
+    pub res_handle: u32,
+    pub size: u32,
+    pub blob_mem: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedDmabuf {
+    pub bo_handle: u32,
+    pub res_handle: u32,
 }
 
 #[repr(C)]
@@ -224,6 +250,7 @@ pub struct HostBlob {
 
 impl HostBlob {
     pub fn as_slice(&self) -> &[u8] {
+        assert!(!self.writable, "HostBlob::as_slice called on writable blob");
         unsafe { std::slice::from_raw_parts(self.ptr, self.logical_size) }
     }
 
@@ -383,6 +410,41 @@ impl CrossDomainContext {
 
     pub fn drm_raw_fd(&self) -> RawFd {
         self.drm_fd.as_raw_fd()
+    }
+
+    pub fn import_dmabuf_fd(&self, dmabuf_fd: RawFd) -> io::Result<ImportedDmabuf> {
+        let raw_fd = self.drm_fd.as_raw_fd();
+        let mut prime = DrmPrimeHandle {
+            handle: 0,
+            flags: 0,
+            fd: dmabuf_fd,
+        };
+        unsafe { drm_ioctl(raw_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut prime)? };
+
+        let mut info = DrmVirtgpuResourceInfo {
+            bo_handle: prime.handle,
+            ..Default::default()
+        };
+        if let Err(err) = unsafe { drm_ioctl(raw_fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &mut info) } {
+            gem_close(raw_fd, prime.handle);
+            return Err(err);
+        }
+        if info.res_handle == 0 {
+            gem_close(raw_fd, prime.handle);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "virtgpu resource info returned zero res_handle",
+            ));
+        }
+
+        Ok(ImportedDmabuf {
+            bo_handle: prime.handle,
+            res_handle: info.res_handle,
+        })
+    }
+
+    pub fn close_gem_handle(&self, bo_handle: u32) {
+        gem_close(self.drm_fd.as_raw_fd(), bo_handle);
     }
 
     pub fn create_host_shm_blob(&self, size: usize) -> io::Result<HostBlob> {
@@ -677,5 +739,19 @@ mod tests {
         assert_eq!(CROSS_DOMAIN_MAX_SEND_RECV_SIZE, 3744);
         assert_eq!(size_of::<DrmGemClose>(), 8);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, ioc(IOC_WRITE, b'd', 0x09, 8));
+    }
+
+    #[test]
+    fn dmabuf_ioctl_struct_sizes_match_drm_abi() {
+        assert_eq!(size_of::<DrmPrimeHandle>(), 12);
+        assert_eq!(size_of::<DrmVirtgpuResourceInfo>(), 16);
+        assert_eq!(
+            DRM_IOCTL_PRIME_FD_TO_HANDLE,
+            ioc(IOC_READ | IOC_WRITE, b'd', 0x2e, 12)
+        );
+        assert_eq!(
+            DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
+            ioc(IOC_READ | IOC_WRITE, b'd', 0x45, 16)
+        );
     }
 }
