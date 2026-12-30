@@ -1,7 +1,8 @@
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ pub(crate) struct CliArgs {
     pub(crate) portal_sock: PathBuf,
     pub(crate) theme_json: Option<PathBuf>,
     pub(crate) ready_file: Option<PathBuf>,
+    pub(crate) ready_fd: Option<RawFd>,
     pub(crate) open_uri: bool,
     pub(crate) notifications: bool,
     pub(crate) file_chooser: bool,
@@ -35,6 +37,7 @@ where
     let mut portal_sock: Option<PathBuf> = None;
     let mut theme_json: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
+    let mut ready_fd: Option<RawFd> = None;
     let mut open_uri = false;
     let mut notifications = false;
     let mut file_chooser = false;
@@ -66,6 +69,19 @@ where
                     .ok_or_else(|| "missing value for --ready-file".to_string())?;
                 ready_file = Some(PathBuf::from(val));
             }
+            "--ready-fd" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ready-fd".to_string())?;
+                let val_str = val.to_string_lossy();
+                let fd: RawFd = val_str
+                    .parse()
+                    .map_err(|_| format!("invalid --ready-fd '{val_str}': expected integer >= 3"))?;
+                if fd < 3 {
+                    return Err(format!("invalid --ready-fd '{fd}': must be >= 3"));
+                }
+                ready_fd = Some(fd);
+            }
             "--open-uri" => open_uri = true,
             "--notifications" => notifications = true,
             "--file-chooser" => file_chooser = true,
@@ -82,6 +98,7 @@ where
         portal_sock,
         theme_json,
         ready_file,
+        ready_fd,
         open_uri,
         notifications,
         file_chooser,
@@ -310,9 +327,50 @@ pub(crate) fn write_ready_file(ready_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn signal_ready_fd(fd: RawFd) -> io::Result<()> {
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(b"1\n")?;
+    file.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::IntoRawFd;
+
+    #[test]
+    fn parse_args_and_signal_ready_fd() {
+        let base = [
+            "microbox-portal",
+            "--bus",
+            "/tmp/bus.sock",
+            "--portal-sock",
+            "/tmp/portal.sock",
+        ];
+
+        let parsed = parse_args(base).expect("parse without --ready-fd");
+        assert_eq!(parsed.ready_fd, None);
+
+        let parsed = parse_args(base.into_iter().chain(["--ready-fd", "3"]))
+            .expect("parse valid --ready-fd 3");
+        assert_eq!(parsed.ready_fd, Some(3));
+
+        for bad in ["0", "1", "2", "-1", "abc", ""] {
+            assert!(
+                parse_args(base.into_iter().chain(["--ready-fd", bad])).is_err(),
+                "expected --ready-fd '{bad}' to be rejected"
+            );
+        }
+        assert!(parse_args(base.into_iter().chain(["--ready-fd"])).is_err());
+
+        let (mut reader, writer) = std::io::pipe().expect("create pipe");
+        let write_fd = writer.into_raw_fd();
+        signal_ready_fd(write_fd).expect("signal_ready_fd succeeds");
+
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).expect("read until EOF");
+        assert_eq!(buf, b"1\n");
+    }
 
     #[test]
     fn encode_file_uri_percent_encodes_spaces_and_special_chars() {

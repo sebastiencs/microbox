@@ -3,9 +3,9 @@ mod wire;
 
 use std::collections::VecDeque;
 use std::env;
-use std::fs::{self, Permissions};
-use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -58,11 +58,30 @@ fn parse_clipboard_policy(val: &str) -> Result<ClipboardPolicy, String> {
     }
 }
 
-fn parse_args() -> Result<(PathBuf, ClipboardPolicy), String> {
-    let mut args = env::args_os();
+fn parse_ready_fd(val: &str) -> Result<RawFd, String> {
+    let fd: RawFd = val
+        .parse()
+        .map_err(|_| format!("invalid --ready-fd '{val}': expected integer >= 3"))?;
+    if fd < 3 {
+        return Err(format!("invalid --ready-fd '{fd}': must be >= 3"));
+    }
+    Ok(fd)
+}
+
+fn parse_args() -> Result<(PathBuf, ClipboardPolicy, Option<RawFd>), String> {
+    parse_args_from(env::args_os())
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<(PathBuf, ClipboardPolicy, Option<RawFd>), String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut args = args.into_iter().map(Into::into);
     let _program = args.next();
     let mut socket_path = None;
     let mut clipboard_policy = ClipboardPolicy::FocusedPaste;
+    let mut ready_fd = None;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -86,6 +105,16 @@ fn parse_args() -> Result<(PathBuf, ClipboardPolicy), String> {
                 return Err("--clipboard= requires a non-empty policy".to_string());
             }
             clipboard_policy = parse_clipboard_policy(rest)?;
+        } else if s == "--ready-fd" {
+            let val = args
+                .next()
+                .ok_or_else(|| "--ready-fd requires a file descriptor argument".to_string())?;
+            ready_fd = Some(parse_ready_fd(&val.to_string_lossy())?);
+        } else if let Some(rest) = s.strip_prefix("--ready-fd=") {
+            if rest.is_empty() {
+                return Err("--ready-fd= requires a non-empty file descriptor".to_string());
+            }
+            ready_fd = Some(parse_ready_fd(rest)?);
         } else {
             return Err(format!("unexpected argument: {s}"));
         }
@@ -94,7 +123,14 @@ fn parse_args() -> Result<(PathBuf, ClipboardPolicy), String> {
     Ok((
         socket_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH)),
         clipboard_policy,
+        ready_fd,
     ))
+}
+
+fn signal_ready_fd(fd: RawFd) {
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let _ = file.write_all(b"1\n");
+    let _ = file.flush();
 }
 
 fn handle_client(
@@ -223,7 +259,7 @@ fn run_client_loop(
 }
 
 fn run() -> io::Result<()> {
-    let (socket_path, clipboard_policy) = match parse_args() {
+    let (socket_path, clipboard_policy, ready_fd) = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
@@ -242,6 +278,10 @@ fn run() -> io::Result<()> {
 
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
+
+    if let Some(fd) = ready_fd {
+        signal_ready_fd(fd);
+    }
 
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut client_seq = 0u64;
@@ -281,4 +321,43 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+
+    #[test]
+    fn parse_args_parses_and_validates_ready_fd() {
+        let (_, _, fd) = parse_args_from(["microbox-wl-proxy"]).expect("default args");
+        assert_eq!(fd, None);
+
+        let (_, _, fd) =
+            parse_args_from(["microbox-wl-proxy", "--ready-fd", "3"]).expect("--ready-fd 3");
+        assert_eq!(fd, Some(3));
+
+        let (_, _, fd) =
+            parse_args_from(["microbox-wl-proxy", "--ready-fd=7"]).expect("--ready-fd=7");
+        assert_eq!(fd, Some(7));
+
+        for bad in ["0", "1", "2", "-1", "abc", ""] {
+            assert!(parse_args_from(["microbox-wl-proxy", "--ready-fd", bad]).is_err());
+        }
+        assert!(parse_args_from(["microbox-wl-proxy", "--ready-fd"]).is_err());
+        assert!(parse_args_from(["microbox-wl-proxy", "--ready-fd="]).is_err());
+        assert!(parse_args_from(["microbox-wl-proxy", "--ready-fd=2"]).is_err());
+    }
+
+    #[test]
+    fn signal_ready_fd_writes_and_closes() {
+        let (mut reader, writer) = std::io::pipe().expect("create pipe");
+        let write_fd = writer.into_raw_fd();
+        signal_ready_fd(write_fd);
+
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).expect("read until EOF");
+        assert_eq!(buf, b"1\n");
+    }
 }

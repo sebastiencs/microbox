@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -32,7 +32,7 @@ mod portal_io;
 
 use crate::portal_io::{
     encode_file_uri, extract_oauth_redirect_port, load_theme_best_effort, parse_args,
-    portal_roundtrip, replay_oauth_callback_to_guest, write_ready_file,
+    portal_roundtrip, replay_oauth_callback_to_guest, signal_ready_fd, write_ready_file,
 };
 
 struct PortalState {
@@ -87,6 +87,7 @@ struct PortalAppModel {
     server: ObjectServer<PortalState>,
     pending_names: usize,
     ready_file: Option<PathBuf>,
+    ready_fd: Option<RawFd>,
 }
 
 impl Model for PortalAppModel {
@@ -126,14 +127,23 @@ impl Model for PortalAppModel {
                 }
 
                 self.pending_names = self.pending_names.saturating_sub(1);
-                if self.pending_names == 0
-                    && let Some(ref ready_path) = self.ready_file
-                    && let Err(err) = write_ready_file(ready_path)
-                {
-                    return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
-                        source: "ready-file",
-                        message: format!("write ready file {}: {err}", ready_path.display()),
-                    }));
+                if self.pending_names == 0 {
+                    if let Some(fd) = self.ready_fd.take()
+                        && let Err(err) = signal_ready_fd(fd)
+                    {
+                        return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
+                            source: "ready_fd",
+                            message: format!("signal ready_fd {fd}: {err}"),
+                        }));
+                    }
+                    if let Some(ref ready_path) = self.ready_file
+                        && let Err(err) = write_ready_file(ready_path)
+                    {
+                        return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
+                            source: "ready-file",
+                            message: format!("write ready file {}: {err}", ready_path.display()),
+                        }));
+                    }
                 }
             }
             PortalAppAction::Disconnected(err) => {
@@ -981,6 +991,7 @@ fn run() -> Result<(), String> {
         server,
         pending_names: names.len(),
         ready_file: args.ready_file,
+        ready_fd: args.ready_fd,
     };
 
     let state = PortalState {
