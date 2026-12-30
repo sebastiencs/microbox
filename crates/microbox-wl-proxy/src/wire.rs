@@ -26,6 +26,15 @@ pub const ALLOWED_GLOBALS: &[&str] = &[
     "wp_viewporter",
     "wp_fractional_scale_manager_v1",
     "wp_cursor_shape_manager_v1",
+    "zwp_text_input_manager_v3",
+    "xdg_activation_v1",
+    "zwp_idle_inhibit_manager_v1",
+    "zwp_pointer_gestures_v1",
+    "wp_single_pixel_buffer_manager_v1",
+    "xdg_wm_dialog_v1",
+    "wp_presentation",
+    "zwp_pointer_constraints_v1",
+    "zwp_relative_pointer_manager_v1",
 ];
 
 const PROXY_ID_START: u32 = 0xfe00_0000;
@@ -1678,6 +1687,15 @@ mod tests {
             "wp_viewporter",
             "wp_fractional_scale_manager_v1",
             "wp_cursor_shape_manager_v1",
+            "zwp_text_input_manager_v3",
+            "xdg_activation_v1",
+            "zwp_idle_inhibit_manager_v1",
+            "zwp_pointer_gestures_v1",
+            "wp_single_pixel_buffer_manager_v1",
+            "xdg_wm_dialog_v1",
+            "wp_presentation",
+            "zwp_pointer_constraints_v1",
+            "zwp_relative_pointer_manager_v1",
         ] {
             assert!(
                 is_allowed_global(allowed, ClipboardPolicy::Disabled),
