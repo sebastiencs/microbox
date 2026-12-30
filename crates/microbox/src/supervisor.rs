@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use microbox_core::{
     GUEST_GRANTS_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
-    GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
-    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, ThemeSnapshot, VSOCK_PROXY_PORT,
-    VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess,
+    NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, ThemeSnapshot,
+    VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +39,43 @@ pub struct HostEtcPaths {
     pub pki_tls_certs: Option<PathBuf>,
     pub fonts: Option<PathBuf>,
     pub ld_so_cache: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostUserSharePaths {
+    pub fonts: Option<PathBuf>,
+    pub themes: Option<PathBuf>,
+    pub icons: Option<PathBuf>,
+}
+
+/// Probes optional host `$XDG_DATA_HOME` (or `$HOME/.local/share`) `{fonts,themes,icons}` directories.
+pub fn probe_host_user_share() -> HostUserSharePaths {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|home| home.join(".local").join("share"))
+        });
+
+    let Some(data_home) = data_home else {
+        return HostUserSharePaths::default();
+    };
+
+    let dir_if_exists = |name: &str| {
+        let path = data_home.join(name);
+        path.is_dir().then_some(path)
+    };
+
+    HostUserSharePaths {
+        fonts: dir_if_exists("fonts"),
+        themes: dir_if_exists("themes"),
+        icons: dir_if_exists("icons"),
+    }
 }
 
 pub(crate) fn io_err(context: impl Into<String>, source: io::Error) -> SupervisorError {
@@ -255,6 +292,7 @@ pub fn build_launch_spec(
     grants_dir: Option<PathBuf>,
     host_theme: Option<ThemeSnapshot>,
     portal_binary_path: Option<PathBuf>,
+    host_user_share: &HostUserSharePaths,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -357,6 +395,28 @@ pub fn build_launch_spec(
             read_only,
             nosuid: true,
         });
+    }
+
+    for (enabled, path_opt, tag, subdir) in [
+        (profile.user_fonts, &host_user_share.fonts, "user-fonts", "fonts"),
+        (profile.user_themes, &host_user_share.themes, "user-themes", "themes"),
+        (profile.user_themes, &host_user_share.icons, "user-icons", "icons"),
+    ] {
+        if enabled && let Some(host_path) = path_opt {
+            fs_shares.push(VmmFsShare {
+                tag: tag.to_string(),
+                host_path: host_path.clone(),
+                read_only: true,
+                fixed_owner: Some((SANDBOX_UID, SANDBOX_GID)),
+                zero_cache: false,
+            });
+            guest_mounts.push(GuestMount {
+                tag: tag.to_string(),
+                target: PathBuf::from(GUEST_USER_SHARE_DIR).join(subdir),
+                read_only: true,
+                nosuid: true,
+            });
+        }
     }
 
     if profile.audio != audio_socket.is_some() {
@@ -733,6 +793,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("build HostFiltered spec");
 
@@ -874,6 +935,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("build Custom rootfs spec");
         assert!(spec.guest_config.session_mode);
@@ -944,6 +1006,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -999,6 +1062,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .unwrap();
 
@@ -1061,6 +1125,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1084,6 +1149,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("internet spec");
         assert_eq!(
@@ -1129,6 +1195,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1152,6 +1219,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("allowlist spec");
         assert_eq!(
@@ -1203,6 +1271,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1227,6 +1296,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1251,6 +1321,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1274,6 +1345,7 @@ mod tests {
             None,
             None,
             Some(portal_bin.clone()),
+            &HostUserSharePaths::default(),
         )
         .expect("wayland enabled spec");
         assert!(enabled_spec.guest_config.wayland);
@@ -1310,6 +1382,7 @@ mod tests {
             None,
             None,
             Some(portal_bin),
+            &HostUserSharePaths::default(),
         )
         .expect("wayland+gpu enabled spec");
         assert!(gpu_wayland_spec.guest_config.wayland);
@@ -1344,6 +1417,7 @@ mod tests {
             None,
             None,
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("wayland disabled spec");
         assert!(!disabled_spec.guest_config.wayland);
@@ -1403,6 +1477,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1426,6 +1501,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1449,6 +1525,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1472,6 +1549,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1499,6 +1577,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1522,6 +1601,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1545,6 +1625,7 @@ mod tests {
                 Some(grants_dir.clone()),
                 None,
                 None,
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1568,6 +1649,7 @@ mod tests {
                 None,
                 None,
                 Some(portal_bin.clone()),
+                &HostUserSharePaths::default(),
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1591,6 +1673,7 @@ mod tests {
             Some(grants_dir.clone()),
             None,
             Some(portal_bin.clone()),
+            &HostUserSharePaths::default(),
         )
         .expect("desktop bridges spec");
 
@@ -1665,6 +1748,7 @@ mod tests {
             None,
             Some(sample_theme.clone()),
             None,
+            &HostUserSharePaths::default(),
         )
         .expect("headless spec drops theme");
         assert_eq!(headless_spec.guest_config.theme, None);
@@ -1691,8 +1775,158 @@ mod tests {
             None,
             Some(sample_theme.clone()),
             Some(PathBuf::from("/opt/microbox/microbox-portal")),
+            &HostUserSharePaths::default(),
         )
         .expect("wayland spec attaches theme");
         assert_eq!(wayland_spec.guest_config.theme, Some(sample_theme));
+    }
+
+    #[test]
+    fn build_launch_spec_mounts_user_fonts_and_themes_read_only_under_run() {
+        let tmp = TempDir::new("user-share");
+        let home = tmp.path().join("home");
+        let fonts_dir = tmp.path().join("share/fonts");
+        let themes_dir = tmp.path().join("share/themes");
+        let icons_dir = tmp.path().join("share/icons");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(&themes_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let host_user_share = HostUserSharePaths {
+            fonts: Some(fonts_dir.clone()),
+            themes: Some(themes_dir.clone()),
+            icons: Some(icons_dir.clone()),
+        };
+
+        let mut profile = Profile::with_defaults("user-share-on");
+        profile.network = NetworkMode::None;
+        profile.user_fonts = true;
+        profile.user_themes = true;
+
+        let spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &host_user_share,
+        )
+        .expect("user share enabled spec");
+
+        assert!(spec.guest_config.user_fonts);
+        assert!(spec.guest_config.user_themes);
+
+        for (tag, expected_host, expected_target) in [
+            ("user-fonts", &fonts_dir, "/run/microbox-user-share/fonts"),
+            ("user-themes", &themes_dir, "/run/microbox-user-share/themes"),
+            ("user-icons", &icons_dir, "/run/microbox-user-share/icons"),
+        ] {
+            let share = spec
+                .fs_shares
+                .iter()
+                .find(|s| s.tag == tag)
+                .unwrap_or_else(|| panic!("missing share {tag}"));
+            assert_eq!(&share.host_path, expected_host);
+            assert!(share.read_only);
+            assert_eq!(share.fixed_owner, Some((SANDBOX_UID, SANDBOX_GID)));
+            assert!(!share.zero_cache);
+
+            let mount = spec
+                .guest_config
+                .mounts
+                .iter()
+                .find(|m| m.tag == tag)
+                .unwrap_or_else(|| panic!("missing guest mount {tag}"));
+            assert_eq!(mount.target, PathBuf::from(expected_target));
+            assert!(mount.read_only);
+            assert!(mount.nosuid);
+        }
+
+        // Disabled toggles omit user-share mounts even if directories exist.
+        profile.user_fonts = false;
+        profile.user_themes = false;
+        let disabled_spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &host_user_share,
+        )
+        .expect("user share disabled spec");
+        assert!(!disabled_spec.guest_config.user_fonts);
+        assert!(!disabled_spec.guest_config.user_themes);
+        assert!(
+            !disabled_spec
+                .fs_shares
+                .iter()
+                .any(|s| s.tag.starts_with("user-"))
+        );
+        assert!(
+            !disabled_spec
+                .guest_config
+                .mounts
+                .iter()
+                .any(|m| m.tag.starts_with("user-"))
+        );
+
+        // Missing host directories are silently skipped even when enabled.
+        profile.user_fonts = true;
+        profile.user_themes = true;
+        let missing_spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &HostUserSharePaths::default(),
+        )
+        .expect("missing host user share dirs skipped cleanly");
+        assert!(
+            !missing_spec
+                .fs_shares
+                .iter()
+                .any(|s| s.tag.starts_with("user-"))
+        );
     }
 }

@@ -1,4 +1,5 @@
 mod audio_bridge;
+mod desktop;
 mod net_pasta;
 mod net_proxy;
 mod portal_bridge;
@@ -35,8 +36,8 @@ use crate::session_client::{
 };
 use crate::session_daemon::run_supervisor;
 use crate::supervisor::{
-    SupervisorError, build_launch_spec, create_spec_memfd, ensure_machine_id, io_err,
-    probe_host_etc, probe_host_timezone_link,
+    HostUserSharePaths, SupervisorError, build_launch_spec, create_spec_memfd, ensure_machine_id,
+    io_err, probe_host_etc, probe_host_timezone_link, probe_host_user_share,
 };
 
 const SUPERVISOR_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +63,8 @@ enum Commands {
     Ps,
     /// Stop a running Session VM.
     Stop(StopArgs),
+    /// Generate an XDG .desktop launcher for a profile.
+    Desktop(DesktopArgs),
     /// Internal per-profile Session VM supervisor daemon.
     #[command(name = "__supervisor", hide = true)]
     Supervisor(SupervisorArgs),
@@ -181,6 +184,18 @@ struct RunArgs {
     #[arg(long = "file-chooser")]
     file_chooser: bool,
 
+    /// Mount host user fonts (~/.local/share/fonts) read-only into the sandbox.
+    #[arg(long = "user-fonts")]
+    user_fonts: bool,
+
+    /// Mount host user themes/icons (~/.local/share/{themes,icons}) read-only into the sandbox.
+    #[arg(long = "user-themes")]
+    user_themes: bool,
+
+    /// Enable rootless Xwayland inside the guest (requires --wayland).
+    #[arg(long)]
+    xwayland: bool,
+
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
     wl_proxy: Option<PathBuf>,
@@ -224,6 +239,28 @@ struct StopArgs {
     /// Immediately kill microbox-vmm (SIGKILL) instead of requesting graceful shutdown.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Debug, Args)]
+struct DesktopArgs {
+    /// Profile name to launch.
+    profile: String,
+
+    /// Import metadata (Name, Icon, Comment, Categories, StartupWMClass) from an existing .desktop file.
+    #[arg(long, value_name = "PATH_OR_NAME")]
+    from: Option<PathBuf>,
+
+    /// Override the desktop entry Name.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
+    /// Override the desktop entry Icon.
+    #[arg(long, value_name = "ICON")]
+    icon: Option<String>,
+
+    /// Output .desktop file path (defaults to $XDG_DATA_HOME/applications/microbox-<profile>.desktop).
+    #[arg(long, value_name = "PATH")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -442,7 +479,10 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.microphone
         || args.open_uri
         || args.notifications
-        || args.file_chooser;
+        || args.file_chooser
+        || args.user_fonts
+        || args.user_themes
+        || args.xwayland;
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -490,6 +530,15 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.file_chooser {
         profile.file_chooser = true;
     }
+    if args.user_fonts {
+        profile.user_fonts = true;
+    }
+    if args.user_themes {
+        profile.user_themes = true;
+    }
+    if args.xwayland {
+        profile.xwayland = true;
+    }
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
@@ -508,7 +557,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
                 profile.name
             );
         }
@@ -531,6 +580,11 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let host_etc = probe_host_etc();
     let host_tz = probe_host_timezone_link();
     let host_theme = profile.wayland.then(theme::probe_host_theme);
+    let host_user_share = if profile.user_fonts || profile.user_themes {
+        probe_host_user_share()
+    } else {
+        HostUserSharePaths::default()
+    };
 
     let vsock_path = profile_vsock_path(&runtime_dir, &profile.name)?;
     let log_path = profile_log_path(&runtime_dir, &profile.name)?;
@@ -587,6 +641,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         grants_dir,
         host_theme,
         portal_bin,
+        &host_user_share,
     )?;
 
     spawn_detached_supervisor(
@@ -682,6 +737,21 @@ fn stop_command(args: StopArgs) -> Result<(), SupervisorError> {
     stop_session(&sock_path, args.force).map_err(|err| map_not_running(&args.profile, err))
 }
 
+fn desktop_command(args: DesktopArgs) -> Result<(), SupervisorError> {
+    let microbox_bin =
+        std::env::current_exe().map_err(|e| io_err("resolve current executable", e))?;
+    let opts = desktop::DesktopEntryOptions {
+        profile: args.profile,
+        microbox_bin,
+        from: args.from,
+        name: args.name,
+        icon: args.icon,
+    };
+    let written = desktop::write_desktop_entry(&opts, args.out.as_deref())?;
+    println!("{}", written.display());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -689,6 +759,7 @@ fn main() -> ExitCode {
         Commands::Exec(args) => exec_command(args),
         Commands::Ps => ps_command().map(|()| 0),
         Commands::Stop(args) => stop_command(args).map(|()| 0),
+        Commands::Desktop(args) => desktop_command(args).map(|()| 0),
         Commands::Supervisor(args) => run_supervisor(
             &args.profile,
             &args.vmm,
@@ -743,6 +814,9 @@ mod tests {
             "--open-uri",
             "--notifications",
             "--file-chooser",
+            "--user-fonts",
+            "--user-themes",
+            "--xwayland",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
             "--portal",
@@ -773,6 +847,9 @@ mod tests {
         assert!(args.open_uri);
         assert!(args.notifications);
         assert!(args.file_chooser);
+        assert!(args.user_fonts);
+        assert!(args.user_themes);
+        assert!(args.xwayland);
         assert!(matches!(
             args.clipboard,
             Some(CliClipboardPolicy::Bidirectional)
@@ -871,5 +948,45 @@ mod tests {
             panic!("expected Commands::Supervisor");
         };
         assert!(sup_mic_args.microphone);
+    }
+
+    #[test]
+    fn cli_parses_desktop_subcommand() {
+        let minimal = Cli::try_parse_from(["microbox", "desktop", "browser"])
+            .expect("parse minimal desktop");
+        let Commands::Desktop(min_args) = minimal.command else {
+            panic!("expected Commands::Desktop");
+        };
+        assert_eq!(min_args.profile, "browser");
+        assert_eq!(min_args.from, None);
+        assert_eq!(min_args.name, None);
+        assert_eq!(min_args.icon, None);
+        assert_eq!(min_args.out, None);
+
+        let full = Cli::try_parse_from([
+            "microbox",
+            "desktop",
+            "browser",
+            "--from",
+            "firefox.desktop",
+            "--name",
+            "Sandboxed Firefox",
+            "--icon",
+            "firefox",
+            "--out",
+            "/tmp/microbox-browser.desktop",
+        ])
+        .expect("parse full desktop");
+        let Commands::Desktop(full_args) = full.command else {
+            panic!("expected Commands::Desktop");
+        };
+        assert_eq!(full_args.profile, "browser");
+        assert_eq!(full_args.from, Some(PathBuf::from("firefox.desktop")));
+        assert_eq!(full_args.name.as_deref(), Some("Sandboxed Firefox"));
+        assert_eq!(full_args.icon.as_deref(), Some("firefox"));
+        assert_eq!(
+            full_args.out,
+            Some(PathBuf::from("/tmp/microbox-browser.desktop"))
+        );
     }
 }
