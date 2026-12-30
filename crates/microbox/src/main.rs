@@ -30,8 +30,8 @@ use microbox_core::{
     RootfsMode, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, apply_desktop_preset, default_home_dir,
     default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
     parse_profile_kdl_with_explicit, profile_audio_path, profile_grants_dir, profile_log_path,
-    profile_passt_path, profile_portal_path, profile_proxy_path, profile_socket_path,
-    profile_vsock_path, profile_wayland_path, validate_flatpak_app_id,
+    profile_passt_path, profile_portal_path, profile_proxy_path, profile_pw_path,
+    profile_socket_path, profile_vsock_path, profile_wayland_path, validate_flatpak_app_id,
     validate_normalized_abs_path, validate_profile, validate_profile_name,
 };
 
@@ -206,6 +206,14 @@ struct RunArgs {
     /// Enable rootless Xwayland inside the guest (requires --wayland).
     #[arg(long)]
     xwayland: bool,
+
+    /// Allow sandboxed camera access via PipeWire portal and cross-domain bridge (requires --wayland).
+    #[arg(long)]
+    camera: bool,
+
+    /// Allow sandboxed screen-cast access via PipeWire portal and cross-domain bridge (requires --wayland).
+    #[arg(long = "screen-cast")]
+    screen_cast: bool,
 
     /// Stage a host file into /run/microbox-grants and append its guest path to the command (repeatable).
     #[arg(long = "grant", value_name = "HOST_FILE")]
@@ -625,7 +633,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.file_chooser
         || args.user_fonts
         || args.user_themes
-        || args.xwayland;
+        || args.xwayland
+        || args.camera
+        || args.screen_cast;
     let (mut profile, explicit) = load_or_synthesize_profile(&args)?;
 
     if args.desktop {
@@ -690,6 +700,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.xwayland {
         profile.xwayland = true;
     }
+    if args.camera {
+        profile.camera = true;
+    }
+    if args.screen_cast {
+        profile.screen_cast = true;
+    }
     if let Some(flatpak) = args.flatpak {
         profile.flatpak = Some(flatpak);
     }
@@ -744,7 +760,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
+                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast apply only on initial VM boot",
                 profile.name
             );
         }
@@ -822,6 +838,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         .xwayland
         .then(|| resolve_binary("microbox-xwm", args.xwm, "MICROBOX_XWM"))
         .transpose()?;
+    let pw_socket = (profile.camera || profile.screen_cast)
+        .then(|| profile_pw_path(&runtime_dir, &profile.name))
+        .transpose()?;
 
     let spec = build_launch_spec(
         &profile,
@@ -845,6 +864,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         xwm_bin,
         &host_user_share,
         resolved_flatpak.as_ref(),
+        pw_socket,
     )?;
 
     spawn_detached_supervisor(
@@ -1029,6 +1049,8 @@ mod tests {
             "--user-fonts",
             "--user-themes",
             "--xwayland",
+            "--camera",
+            "--screen-cast",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
             "--portal",
@@ -1065,6 +1087,8 @@ mod tests {
         assert!(args.user_fonts);
         assert!(args.user_themes);
         assert!(args.xwayland);
+        assert!(args.camera);
+        assert!(args.screen_cast);
         assert!(matches!(
             args.clipboard,
             Some(CliClipboardPolicy::Bidirectional)

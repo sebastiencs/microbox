@@ -117,6 +117,20 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    if (spec.guest_config.camera || spec.guest_config.screen_cast) && !spec.guest_config.wayland {
+        return Err(
+            "guest_config.camera and guest_config.screen_cast require guest_config.wayland to be enabled"
+                .to_string(),
+        );
+    }
+
+    if (spec.guest_config.camera || spec.guest_config.screen_cast) != spec.pw_socket.is_some() {
+        return Err(
+            "pw_socket must be set if and only if guest_config.camera or guest_config.screen_cast is enabled"
+                .to_string(),
+        );
+    }
+
     if spec.gpu_drm != spec.guest_config.gpu {
         return Err(format!(
             "gpu_drm ({}) must match guest_config.gpu ({})",
@@ -380,6 +394,9 @@ fn run(args: Args) -> Result<(), VmmError> {
         if let Some(ref wl_sock) = spec.wayland_socket {
             gpu.set_cross_domain_channel_path(krun::CrossDomainChannel::Wayland, Some(wl_sock))?;
         }
+        if let Some(ref pw_sock) = spec.pw_socket {
+            gpu.set_cross_domain_channel_path(krun::CrossDomainChannel::PipeWire, Some(pw_sock))?;
+        }
         devices.add(gpu);
     }
 
@@ -450,6 +467,8 @@ mod tests {
                 user_fonts: false,
                 user_themes: false,
                 xwayland: false,
+                camera: false,
+                screen_cast: false,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
@@ -471,6 +490,7 @@ mod tests {
             grants_dir: None,
             portal_binary_path: None,
             xwm_binary_path: None,
+            pw_socket: None,
         }
     }
 
@@ -651,6 +671,56 @@ mod tests {
         xwayland_with_wayland.guest_config.xwayland = true;
         xwayland_with_wayland.xwm_binary_path = Some(PathBuf::from("/usr/libexec/microbox-xwm"));
         assert!(validate_vmm_launch_spec(&xwayland_with_wayland).is_ok());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_enforces_pipewire_invariants() {
+        let pw_sock = PathBuf::from("/tmp/test.pw.sock");
+
+        let mut camera_without_wayland = sample_spec();
+        camera_without_wayland.guest_config.camera = true;
+        camera_without_wayland.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&camera_without_wayland).is_err());
+
+        let mut screen_cast_without_wayland = sample_spec();
+        screen_cast_without_wayland.guest_config.screen_cast = true;
+        screen_cast_without_wayland.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&screen_cast_without_wayland).is_err());
+
+        let mut wayland_valid = sample_spec();
+        wayland_valid.guest_config.wayland = true;
+        wayland_valid.wayland_socket = Some(PathBuf::from("/tmp/test.wayland"));
+        wayland_valid.wl_proxy_binary_path = Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"));
+        wayland_valid.vsock_portal_socket = Some(PathBuf::from("/tmp/test.portal"));
+        wayland_valid.portal_binary_path = Some(PathBuf::from("/usr/libexec/microbox-portal"));
+
+        let mut extra_pw_sock = wayland_valid.clone();
+        extra_pw_sock.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&extra_pw_sock).is_err());
+
+        let mut camera_missing_sock = wayland_valid.clone();
+        camera_missing_sock.guest_config.camera = true;
+        assert!(validate_vmm_launch_spec(&camera_missing_sock).is_err());
+
+        let mut screen_cast_missing_sock = wayland_valid.clone();
+        screen_cast_missing_sock.guest_config.screen_cast = true;
+        assert!(validate_vmm_launch_spec(&screen_cast_missing_sock).is_err());
+
+        let mut camera_valid = wayland_valid.clone();
+        camera_valid.guest_config.camera = true;
+        camera_valid.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&camera_valid).is_ok());
+
+        let mut screen_cast_valid = wayland_valid.clone();
+        screen_cast_valid.guest_config.screen_cast = true;
+        screen_cast_valid.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&screen_cast_valid).is_ok());
+
+        let mut both_valid = wayland_valid;
+        both_valid.guest_config.camera = true;
+        both_valid.guest_config.screen_cast = true;
+        both_valid.pw_socket = Some(pw_sock);
+        assert!(validate_vmm_launch_spec(&both_valid).is_ok());
     }
 
     #[test]

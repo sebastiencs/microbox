@@ -130,6 +130,10 @@ pub struct GuestLaunchConfig {
     pub user_themes: bool,
     #[serde(default)]
     pub xwayland: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub screen_cast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +180,8 @@ pub struct VmmLaunchSpec {
     pub portal_binary_path: Option<PathBuf>,
     #[serde(default)]
     pub xwm_binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub pw_socket: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -227,6 +233,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -269,6 +277,7 @@ mod tests {
             grants_dir: None,
             portal_binary_path: None,
             xwm_binary_path: None,
+            pw_socket: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -294,6 +303,22 @@ mod tests {
         let wayland_vmm_decoded: VmmLaunchSpec =
             serde_json::from_str(&wayland_vmm_json).expect("deserialize wayland VmmLaunchSpec");
         assert_eq!(wayland_vmm_decoded, wayland_vmm_spec);
+
+        let mut pw_vmm_spec = wayland_vmm_spec.clone();
+        pw_vmm_spec.guest_config.camera = true;
+        pw_vmm_spec.guest_config.screen_cast = true;
+        pw_vmm_spec.pw_socket = Some(PathBuf::from("/run/user/1000/microbox/dev.pw.sock"));
+        let pw_vmm_json =
+            serde_json::to_string(&pw_vmm_spec).expect("serialize pipewire VmmLaunchSpec");
+        let pw_vmm_decoded: VmmLaunchSpec =
+            serde_json::from_str(&pw_vmm_json).expect("deserialize pipewire VmmLaunchSpec");
+        assert_eq!(pw_vmm_decoded, pw_vmm_spec);
+        assert!(pw_vmm_decoded.guest_config.camera);
+        assert!(pw_vmm_decoded.guest_config.screen_cast);
+        assert_eq!(
+            pw_vmm_decoded.pw_socket,
+            Some(PathBuf::from("/run/user/1000/microbox/dev.pw.sock"))
+        );
 
         let mut gpu_vmm_spec = wayland_vmm_spec.clone();
         gpu_vmm_spec.guest_config.gpu = true;
@@ -359,6 +384,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -407,6 +434,8 @@ mod tests {
                 user_fonts: false,
                 user_themes: false,
                 xwayland: false,
+                camera: false,
+                screen_cast: false,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -451,6 +480,8 @@ mod tests {
                 user_fonts: false,
                 user_themes: false,
                 xwayland: false,
+                camera: false,
+                screen_cast: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -469,6 +500,7 @@ mod tests {
             grants_dir: None,
             portal_binary_path: None,
             xwm_binary_path: None,
+            pw_socket: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -510,6 +542,8 @@ mod tests {
                 user_fonts: false,
                 user_themes: false,
                 xwayland: false,
+                camera: false,
+                screen_cast: false,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -525,6 +559,7 @@ mod tests {
             grants_dir: None,
             portal_binary_path: None,
             xwm_binary_path: None,
+            pw_socket: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");
@@ -584,6 +619,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
         let guest_json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
         let guest_decoded: GuestLaunchConfig =

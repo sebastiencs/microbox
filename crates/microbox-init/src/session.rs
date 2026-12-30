@@ -1099,6 +1099,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
 
         let mut param_env = BTreeMap::new();

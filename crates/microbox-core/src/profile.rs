@@ -108,6 +108,8 @@ pub struct Profile {
     pub user_fonts: bool,           // default: false
     pub user_themes: bool,          // default: false
     pub xwayland: bool,             // default: false
+    pub camera: bool,               // default: false
+    pub screen_cast: bool,          // default: false
 }
 
 impl Profile {
@@ -138,6 +140,8 @@ impl Profile {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         }
     }
 }
@@ -443,6 +447,20 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         });
     }
 
+    if profile.camera && !profile.wayland {
+        return Err(ProfileError::InvalidValue {
+            field: "camera",
+            reason: "camera requires wayland to be enabled".to_string(),
+        });
+    }
+
+    if profile.screen_cast && !profile.wayland {
+        return Err(ProfileError::InvalidValue {
+            field: "screen-cast",
+            reason: "screen-cast requires wayland to be enabled".to_string(),
+        });
+    }
+
     Ok(())
 }
 
@@ -557,6 +575,11 @@ pub fn profile_portal_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, Pr
 /// Returns the host-side zero-cache file-chooser grants directory `<runtime_dir>/<name>.grants`.
 pub fn profile_grants_dir(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
     profile_runtime_file(runtime_dir, name, "grants")
+}
+
+/// Returns the host-side PipeWire cross-domain bridge Unix listener path `<runtime_dir>/<name>.pw.sock`.
+pub fn profile_pw_path(runtime_dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    profile_runtime_file(runtime_dir, name, "pw.sock")
 }
 
 #[cfg(feature = "kdl")]
@@ -824,7 +847,7 @@ mod kdl_parser {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "flatpak" | "home"
                 | "network" | "desktop" | "wayland" | "gpu" | "gpu-backend" | "clipboard"
                 | "audio" | "microphone" | "open-uri" | "notifications" | "file-chooser"
-                | "user-fonts" | "user-themes" | "xwayland" => {
+                | "user-fonts" | "user-themes" | "xwayland" | "camera" | "screen-cast" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -963,6 +986,12 @@ mod kdl_parser {
                         "xwayland" => {
                             profile.xwayland = single_bool_arg(node, "xwayland")?;
                         }
+                        "camera" => {
+                            profile.camera = single_bool_arg(node, "camera")?;
+                        }
+                        "screen-cast" => {
+                            profile.screen_cast = single_bool_arg(node, "screen-cast")?;
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -1067,6 +1096,8 @@ mod tests {
         assert!(!minimal.user_fonts);
         assert!(!minimal.user_themes);
         assert!(!minimal.xwayland);
+        assert!(!minimal.camera);
+        assert!(!minimal.screen_cast);
 
         let full_kdl = r#"
             command "/usr/bin/sh" "-c" "echo hi"
@@ -1089,6 +1120,8 @@ mod tests {
             user-fonts #true
             user-themes #true
             xwayland #true
+            camera #true
+            screen-cast #true
             mount "/host/src" "/workspace" access="rw"
             mount "/host/assets" "/home/sandbox/assets" access="ro"
             mount "/host/data" "/data"
@@ -1126,6 +1159,8 @@ mod tests {
         assert!(full.user_fonts);
         assert!(full.user_themes);
         assert!(full.xwayland);
+        assert!(full.camera);
+        assert!(full.screen_cast);
         assert_eq!(
             full.mounts,
             vec![
@@ -1185,6 +1220,8 @@ mod tests {
             "user-fonts #true\nuser-fonts #false",
             "user-themes #true\nuser-themes #false",
             "xwayland #true\nxwayland #false",
+            "camera #true\ncamera #false",
+            "screen-cast #true\nscreen-cast #false",
         ] {
             let err = parse_profile_kdl("p", directive_doc).unwrap_err();
             assert!(
@@ -1243,6 +1280,10 @@ mod tests {
             "user-themes",
             "xwayland \"true\"",
             "xwayland",
+            "camera \"true\"",
+            "camera",
+            "screen-cast \"true\"",
+            "screen-cast",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
@@ -1286,6 +1327,43 @@ mod tests {
         ));
         xwayland_no_wayland.wayland = true;
         validate_profile(&xwayland_no_wayland).expect("xwayland with wayland #true validates");
+
+        let mut camera_no_wayland = parse_profile_kdl(
+            "camera-only",
+            r#"
+                command "/usr/bin/sh"
+                camera #true
+            "#,
+        )
+        .expect("camera without wayland parses before validation");
+        assert!(matches!(
+            validate_profile(&camera_no_wayland),
+            Err(ProfileError::InvalidValue {
+                field: "camera",
+                ..
+            })
+        ));
+        camera_no_wayland.wayland = true;
+        validate_profile(&camera_no_wayland).expect("camera with wayland #true validates");
+
+        let mut screen_cast_no_wayland = parse_profile_kdl(
+            "screencast-only",
+            r#"
+                command "/usr/bin/sh"
+                screen-cast #true
+            "#,
+        )
+        .expect("screen-cast without wayland parses before validation");
+        assert!(matches!(
+            validate_profile(&screen_cast_no_wayland),
+            Err(ProfileError::InvalidValue {
+                field: "screen-cast",
+                ..
+            })
+        ));
+        screen_cast_no_wayland.wayland = true;
+        validate_profile(&screen_cast_no_wayland)
+            .expect("screen-cast with wayland #true validates");
 
         let bad_syntax = parse_profile_kdl("p", "vcpus \"not-an-int");
         assert!(matches!(bad_syntax, Err(ProfileError::KdlParse(_))));
@@ -1444,6 +1522,10 @@ mod tests {
             profile_grants_dir(runtime_dir, "dev-box").unwrap(),
             PathBuf::from("/run/user/1000/microbox/dev-box.grants")
         );
+        assert_eq!(
+            profile_pw_path(runtime_dir, "dev-box").unwrap(),
+            PathBuf::from("/run/user/1000/microbox/dev-box.pw.sock")
+        );
 
         for invalid in ["", ".", "..", "../escape", "foo/bar"] {
             assert!(profile_socket_path(runtime_dir, invalid).is_err());
@@ -1456,6 +1538,7 @@ mod tests {
             assert!(profile_audio_path(runtime_dir, invalid).is_err());
             assert!(profile_portal_path(runtime_dir, invalid).is_err());
             assert!(profile_grants_dir(runtime_dir, invalid).is_err());
+            assert!(profile_pw_path(runtime_dir, invalid).is_err());
         }
 
         let fallback = default_runtime_dir(1000);
@@ -1584,6 +1667,8 @@ mod tests {
         assert!(desktop_only.file_chooser);
         assert!(desktop_only.user_fonts);
         assert!(desktop_only.user_themes);
+        assert!(!desktop_only.camera);
+        assert!(!desktop_only.screen_cast);
         assert_eq!(desktop_only.vcpus, host_vcpus());
         assert_eq!(desktop_only.memory_mib, host_memory_mib());
 

@@ -360,6 +360,7 @@ pub fn build_launch_spec(
     xwm_binary_path: Option<PathBuf>,
     host_user_share: &HostUserSharePaths,
     flatpak: Option<&crate::flatpak::ResolvedFlatpak>,
+    pw_socket: Option<PathBuf>,
 ) -> Result<VmmLaunchSpec, SupervisorError> {
     require_host_dir(home_dir)?;
 
@@ -593,6 +594,12 @@ pub fn build_launch_spec(
             "xwm_binary_path must be provided if and only if xwayland is enabled".to_string(),
         ));
     }
+    if (profile.camera || profile.screen_cast) != pw_socket.is_some() {
+        return Err(SupervisorError::Protocol(
+            "pw_socket must be provided if and only if camera or screen_cast is enabled"
+                .to_string(),
+        ));
+    }
     if profile.file_chooser != grants_dir.is_some() {
         return Err(SupervisorError::Protocol(
             "grants_dir must be provided if and only if file_chooser is enabled".to_string(),
@@ -704,6 +711,8 @@ pub fn build_launch_spec(
         user_fonts: profile.user_fonts,
         user_themes: profile.user_themes,
         xwayland: profile.xwayland,
+        camera: profile.camera,
+        screen_cast: profile.screen_cast,
     };
 
     Ok(VmmLaunchSpec {
@@ -726,6 +735,7 @@ pub fn build_launch_spec(
         grants_dir,
         portal_binary_path,
         xwm_binary_path,
+        pw_socket,
     })
 }
 
@@ -928,6 +938,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -958,6 +970,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("build HostFiltered spec");
@@ -1073,6 +1086,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
 
         let host_etc = HostEtcPaths {
@@ -1103,6 +1118,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("build Custom rootfs spec");
@@ -1177,6 +1193,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::InvalidHostDir(_))
         ));
@@ -1213,6 +1230,8 @@ mod tests {
             user_fonts: false,
             user_themes: false,
             xwayland: false,
+            camera: false,
+            screen_cast: false,
         };
         let spec = build_launch_spec(
             &profile,
@@ -1235,6 +1254,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .unwrap();
@@ -1301,6 +1321,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1326,6 +1347,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("internet spec");
@@ -1375,6 +1397,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1400,6 +1423,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("allowlist spec");
@@ -1456,6 +1480,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1482,6 +1507,7 @@ mod tests {
                 Some(portal_bin.clone()),
                 None,
                 &HostUserSharePaths::default(),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1510,6 +1536,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1536,6 +1563,7 @@ mod tests {
                 Some(portal_bin.clone()),
                 None,
                 &HostUserSharePaths::default(),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1565,6 +1593,7 @@ mod tests {
                 Some(xwm_bin.clone()),
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1590,6 +1619,7 @@ mod tests {
             Some(portal_bin.clone()),
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("wayland enabled spec");
@@ -1634,6 +1664,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1658,6 +1689,7 @@ mod tests {
             Some(portal_bin),
             Some(xwm_bin.clone()),
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("wayland+gpu enabled spec");
@@ -1698,6 +1730,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("wayland disabled spec");
@@ -1761,6 +1794,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1786,6 +1820,7 @@ mod tests {
                 Some(portal_bin.clone()),
                 None,
                 &HostUserSharePaths::default(),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1813,6 +1848,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1838,6 +1874,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1869,6 +1906,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1894,6 +1932,7 @@ mod tests {
                 None,
                 None,
                 &HostUserSharePaths::default(),
+                None,
                 None,
             ),
             Err(SupervisorError::Protocol(_))
@@ -1921,6 +1960,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1947,6 +1987,7 @@ mod tests {
                 None,
                 &HostUserSharePaths::default(),
                 None,
+                None,
             ),
             Err(SupervisorError::Protocol(_))
         ));
@@ -1972,6 +2013,7 @@ mod tests {
             Some(portal_bin.clone()),
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("desktop bridges spec");
@@ -2050,6 +2092,7 @@ mod tests {
             None,
             &HostUserSharePaths::default(),
             None,
+            None,
         )
         .expect("headless spec drops theme");
         assert_eq!(headless_spec.guest_config.theme, None);
@@ -2078,6 +2121,7 @@ mod tests {
             Some(PathBuf::from("/opt/microbox/microbox-portal")),
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("wayland spec attaches theme");
@@ -2128,6 +2172,7 @@ mod tests {
             None,
             None,
             &host_user_share,
+            None,
             None,
         )
         .expect("user share enabled spec");
@@ -2186,6 +2231,7 @@ mod tests {
             None,
             &host_user_share,
             None,
+            None,
         )
         .expect("user share disabled spec");
         assert!(!disabled_spec.guest_config.user_fonts);
@@ -2228,6 +2274,7 @@ mod tests {
             None,
             None,
             &HostUserSharePaths::default(),
+            None,
             None,
         )
         .expect("missing host user share dirs skipped cleanly");
@@ -2306,6 +2353,7 @@ mod tests {
             None,
             &HostUserSharePaths::default(),
             Some(&resolved),
+            None,
         )
         .expect("flatpak spec builds");
 
@@ -2439,6 +2487,7 @@ mod tests {
             None,
             &HostUserSharePaths::default(),
             Some(&resolved),
+            None,
         )
         .expect("flatpak spec without desktop flags builds");
         assert!(
@@ -2454,5 +2503,111 @@ mod tests {
                 .iter()
                 .any(|m| m.tag == "host_usr")
         );
+    }
+
+    #[test]
+    fn build_launch_spec_wires_pipewire_camera_and_screen_cast() {
+        let tmp = TempDir::new("pw-spec");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let wl_sock = tmp.path().join("pw-box.wayland");
+        let wl_proxy = PathBuf::from("/usr/libexec/microbox-wl-proxy");
+        let portal_sock = tmp.path().join("pw-box.portal");
+        let portal_bin = PathBuf::from("/opt/microbox/microbox-portal");
+        let pw_sock = tmp.path().join("pw-box.pw.sock");
+
+        let mut profile = Profile::with_defaults("pw-box");
+        profile.network = NetworkMode::None;
+        profile.wayland = true;
+
+        // Extra pw_socket when camera and screen_cast are both false fails.
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("pw-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
+                None,
+                Some(portal_sock.clone()),
+                None,
+                None,
+                Some(portal_bin.clone()),
+                None,
+                &HostUserSharePaths::default(),
+                None,
+                Some(pw_sock.clone()),
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        // Missing pw_socket when camera or screen_cast is enabled fails.
+        profile.camera = true;
+        assert!(matches!(
+            build_launch_spec(
+                &profile,
+                &home,
+                "0123456789abcdef0123456789abcdef",
+                PathBuf::from("/opt/microbox/microbox-init"),
+                None,
+                &HostEtcPaths::default(),
+                true,
+                Some(tmp.path().join("pw-box.vsock")),
+                None,
+                None,
+                None,
+                Some(wl_sock.clone()),
+                Some(wl_proxy.clone()),
+                None,
+                Some(portal_sock.clone()),
+                None,
+                None,
+                Some(portal_bin.clone()),
+                None,
+                &HostUserSharePaths::default(),
+                None,
+                None,
+            ),
+            Err(SupervisorError::Protocol(_))
+        ));
+
+        profile.screen_cast = true;
+        let spec = build_launch_spec(
+            &profile,
+            &home,
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/opt/microbox/microbox-init"),
+            None,
+            &HostEtcPaths::default(),
+            true,
+            Some(tmp.path().join("pw-box.vsock")),
+            None,
+            None,
+            None,
+            Some(wl_sock),
+            Some(wl_proxy),
+            None,
+            Some(portal_sock),
+            None,
+            None,
+            Some(portal_bin),
+            None,
+            &HostUserSharePaths::default(),
+            None,
+            Some(pw_sock.clone()),
+        )
+        .expect("pipewire spec builds");
+        assert!(spec.guest_config.camera);
+        assert!(spec.guest_config.screen_cast);
+        assert_eq!(spec.pw_socket, Some(pw_sock));
     }
 }
