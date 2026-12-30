@@ -1,14 +1,13 @@
-use std::ffi::{CString, OsString};
+use std::collections::HashMap;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 #[cfg(test)]
 use std::fs::Permissions;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(test)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +32,10 @@ const MAX_OPEN_URI_LEN: usize = 4096;
 const MAX_CONCURRENT_PORTAL_CONNS: usize = 32;
 pub const MAX_CONCURRENT_OAUTH_RELAYS: usize = 4;
 pub const MAX_CONCURRENT_SAVE_WATCHERS: usize = 8;
+pub const MAX_GRANTED_DIR_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const MAX_GRANTED_DIR_FILES: usize = 5_000;
+const MAX_GRANTED_DIR_DEPTH: usize = 64;
+const MAX_DIR_WATCH_SUBDIRS: usize = 512;
 const SAVE_WATCHER_TIMEOUT: Duration = Duration::from_secs(600);
 const SAVE_WATCHER_POLL_MS: libc::c_int = 100;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -222,6 +225,180 @@ pub fn stage_granted_open_file(
 
     let guest_path = PathBuf::from(GUEST_GRANTS_DIR).join(&staged_name);
     Ok((staged_name, guest_path))
+}
+
+struct StageBudget {
+    max_bytes: u64,
+    max_files: usize,
+    total_bytes: u64,
+    total_files: usize,
+}
+
+fn dir_limit_overflow_msg(host_dir: &Path, max_bytes: u64, max_files: usize) -> String {
+    format!(
+        "selected folder `{}` exceeds staging limit ({} MiB / {} files); relaunch with `--mount {}` for direct access",
+        host_dir.display(),
+        max_bytes / (1024 * 1024),
+        max_files,
+        host_dir.display(),
+    )
+}
+
+fn stage_dir_recursive(
+    host_dir: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    budget: &mut StageBudget,
+) -> Result<(), SupervisorError> {
+    if depth > MAX_GRANTED_DIR_DEPTH {
+        return Err(SupervisorError::Protocol(format!(
+            "selected folder `{}` exceeds maximum directory depth ({MAX_GRANTED_DIR_DEPTH})",
+            host_dir.display()
+        )));
+    }
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| io_err(format!("read directory `{}`", src_dir.display()), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            io_err(format!("read directory entry in `{}`", src_dir.display()), e)
+        })?;
+        let file_name = entry.file_name();
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)
+            .map_err(|e| io_err(format!("lstat `{}`", entry_path.display()), e))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let sub_dst = dst_dir.join(&file_name);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&sub_dst)
+                .map_err(|e| {
+                    io_err(
+                        format!("create staged directory `{}`", sub_dst.display()),
+                        e,
+                    )
+                })?;
+            stage_dir_recursive(host_dir, &entry_path, &sub_dst, depth + 1, budget)?;
+        } else if ft.is_file() {
+            budget.total_files += 1;
+            if budget.total_files > budget.max_files {
+                return Err(SupervisorError::Protocol(dir_limit_overflow_msg(
+                    host_dir,
+                    budget.max_bytes,
+                    budget.max_files,
+                )));
+            }
+            let remaining = budget.max_bytes.saturating_sub(budget.total_bytes);
+            if meta.len() > remaining {
+                return Err(SupervisorError::Protocol(dir_limit_overflow_msg(
+                    host_dir,
+                    budget.max_bytes,
+                    budget.max_files,
+                )));
+            }
+            let src_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&entry_path)
+                .map_err(|e| io_err(format!("open granted file `{}`", entry_path.display()), e))?;
+            let src_meta = src_file
+                .metadata()
+                .map_err(|e| io_err(format!("stat granted file `{}`", entry_path.display()), e))?;
+            if !src_meta.file_type().is_file() {
+                return Err(SupervisorError::Protocol(format!(
+                    "granted path `{}` is not a regular file",
+                    entry_path.display()
+                )));
+            }
+            let dest_mode = 0o600 | (src_meta.permissions().mode() & 0o100);
+            let dst_file_path = dst_dir.join(&file_name);
+            let mut dest_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(dest_mode)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&dst_file_path)
+                .map_err(|e| {
+                    io_err(
+                        format!("create staged file `{}`", dst_file_path.display()),
+                        e,
+                    )
+                })?;
+            let mut limited = src_file.take(remaining.saturating_add(1));
+            let copied = io::copy(&mut limited, &mut dest_file)
+                .and_then(|n| {
+                    dest_file.flush()?;
+                    Ok(n)
+                })
+                .map_err(|e| {
+                    io_err(
+                        format!("copy granted file `{}`", dst_file_path.display()),
+                        e,
+                    )
+                })?;
+            if copied > remaining {
+                return Err(SupervisorError::Protocol(dir_limit_overflow_msg(
+                    host_dir,
+                    budget.max_bytes,
+                    budget.max_files,
+                )));
+            }
+            budget.total_bytes = budget.total_bytes.saturating_add(copied);
+        }
+    }
+    Ok(())
+}
+
+/// Recursively stages a host directory into `grants_dir/<16hex>-<dirname>`, skipping symlinks and
+/// non-regular files, enforcing `max_bytes` and `max_files`. On limit overflow, removes the partial
+/// staged tree and returns an error suggesting `--mount <host_dir>`.
+pub fn stage_granted_open_dir(
+    grants_dir: &Path,
+    host_dir: &Path,
+    max_bytes: u64,
+    max_files: usize,
+) -> Result<(String, PathBuf), SupervisorError> {
+    let meta = fs::metadata(host_dir)
+        .map_err(|e| io_err(format!("stat granted directory `{}`", host_dir.display()), e))?;
+    if !meta.is_dir() {
+        return Err(SupervisorError::Protocol(format!(
+            "granted path `{}` is not a directory",
+            host_dir.display()
+        )));
+    }
+    let raw_base = host_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dir");
+    let sanitized_base = sanitize_basename(raw_base);
+    let prefix = random_16_hex()?;
+    let staged_name = format!("{prefix}-{sanitized_base}");
+    let dest_root = grants_dir.join(&staged_name);
+
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dest_root)
+        .map_err(|e| io_err(format!("create staged directory `{}`", dest_root.display()), e))?;
+
+    let mut budget = StageBudget {
+        max_bytes,
+        max_files,
+        total_bytes: 0,
+        total_files: 0,
+    };
+    if let Err(err) = stage_dir_recursive(host_dir, host_dir, &dest_root, 0, &mut budget) {
+        let _ = fs::remove_dir_all(&dest_root);
+        return Err(err);
+    }
+
+    Ok((
+        staged_name.clone(),
+        PathBuf::from(GUEST_GRANTS_DIR).join(&staged_name),
+    ))
 }
 
 fn validate_staged_filename(staged_file: &str) -> Result<(), SupervisorError> {
@@ -537,6 +714,550 @@ pub fn spawn_save_file_inotify_watcher(
             }
         })
         .map_err(|e| io_err("spawn save file inotify watcher", e))?;
+
+    Ok(())
+}
+
+fn verify_staged_root_identity(
+    staged_root: &Path,
+    expected_dev_ino: (u64, u64),
+) -> Result<(), SupervisorError> {
+    let meta = fs::symlink_metadata(staged_root)
+        .map_err(|e| io_err(format!("lstat staged root `{}`", staged_root.display()), e))?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || (meta.dev(), meta.ino()) != expected_dev_ino
+    {
+        return Err(SupervisorError::Protocol(
+            "staged directory identity changed or replaced by symlink".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<(), SupervisorError> {
+    if rel.as_os_str().is_empty() {
+        return Err(SupervisorError::Protocol(
+            "relative path must not be empty".to_string(),
+        ));
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(SupervisorError::Protocol(format!(
+                "invalid relative path `{}`: non-normal component",
+                rel.display()
+            )));
+        }
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SupervisorError::Protocol(format!(
+                        "refusing symlink component `{}`",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io_err(format!("lstat `{}`", cur.display()), e)),
+        }
+    }
+    Ok(())
+}
+
+struct DirWatchCtx {
+    inotify_fd: RawFd,
+    staged_root: PathBuf,
+    staged_root_id: (u64, u64),
+    dest_host_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    wd_to_rel: HashMap<i32, PathBuf>,
+}
+
+fn copy_staged_dir_file_to_host(
+    staged_root: &Path,
+    staged_root_id: (u64, u64),
+    dest_host_dir: &Path,
+    rel: &Path,
+) -> Result<(), SupervisorError> {
+    verify_staged_root_identity(staged_root, staged_root_id)?;
+    ensure_no_symlink_components(staged_root, rel)?;
+    ensure_no_symlink_components(dest_host_dir, rel)?;
+
+    let staged_path = staged_root.join(rel);
+    let src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&staged_path)
+        .map_err(|e| io_err(format!("open staged file `{}`", staged_path.display()), e))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| io_err(format!("stat staged file `{}`", staged_path.display()), e))?;
+    if !meta.file_type().is_file() {
+        return Err(SupervisorError::Protocol(format!(
+            "staged file `{}` is not a regular file",
+            staged_path.display()
+        )));
+    }
+    if meta.len() > MAX_GRANTED_DIR_BYTES {
+        return Err(SupervisorError::Protocol(
+            "staged file exceeds write-back size limit".to_string(),
+        ));
+    }
+
+    let host_path = dest_host_dir.join(rel);
+    if let Some(parent) = host_path.parent()
+        && parent != dest_host_dir
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            io_err(format!("create host parent dir `{}`", parent.display()), e)
+        })?;
+    }
+
+    let mut dest_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&host_path)
+        .map_err(|e| io_err(format!("open host file `{}`", host_path.display()), e))?;
+
+    let mut limited = src_file.take(MAX_GRANTED_DIR_BYTES.saturating_add(1));
+    let copied = io::copy(&mut limited, &mut dest_file)
+        .and_then(|n| {
+            dest_file.flush()?;
+            Ok(n)
+        })
+        .map_err(|e| io_err(format!("copy staged file to `{}`", host_path.display()), e))?;
+    if copied > MAX_GRANTED_DIR_BYTES {
+        return Err(SupervisorError::Protocol(
+            "staged file exceeds write-back size limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn add_single_dir_watch(ctx: &mut DirWatchCtx, rel: &Path) -> io::Result<bool> {
+    if ctx.wd_to_rel.len() >= MAX_DIR_WATCH_SUBDIRS {
+        return Ok(false);
+    }
+    let is_root = rel.as_os_str().is_empty();
+    let dir_path = if is_root {
+        ctx.staged_root.clone()
+    } else {
+        ctx.staged_root.join(rel)
+    };
+    match fs::symlink_metadata(&dir_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                if !is_root {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staged root is not a non-symlink directory",
+                ));
+            }
+        }
+        Err(err)
+            if !is_root
+                && (err.kind() == io::ErrorKind::NotFound
+                    || matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    }
+
+    let mut mask = libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_DONT_FOLLOW
+        | libc::IN_ONLYDIR;
+    if is_root {
+        mask |= libc::IN_MOVE_SELF | libc::IN_DELETE_SELF;
+    }
+
+    let c_path = CString::new(dir_path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let wd = unsafe { libc::inotify_add_watch(ctx.inotify_fd, c_path.as_ptr(), mask) };
+    if wd < 0 {
+        let err = io::Error::last_os_error();
+        if !is_root
+            && matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            )
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+
+    ctx.wd_to_rel.insert(wd, rel.to_path_buf());
+    Ok(true)
+}
+
+fn add_recursive_dir_watches(
+    ctx: &mut DirWatchCtx,
+    rel: &Path,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_GRANTED_DIR_DEPTH || ctx.wd_to_rel.len() >= MAX_DIR_WATCH_SUBDIRS {
+        return Ok(());
+    }
+    if !add_single_dir_watch(ctx, rel)? {
+        return Ok(());
+    }
+    let is_root = rel.as_os_str().is_empty();
+    let dir_path = if is_root {
+        ctx.staged_root.clone()
+    } else {
+        ctx.staged_root.join(rel)
+    };
+    let entries = match fs::read_dir(&dir_path) {
+        Ok(entries) => entries,
+        Err(err) if !is_root && err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if !ft.is_symlink() && ft.is_dir() {
+            let child_rel = rel.join(entry.file_name());
+            add_recursive_dir_watches(ctx, &child_rel, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_new_subdir_to_host(
+    ctx: &mut DirWatchCtx,
+    rel: &Path,
+    depth: usize,
+    synced_files: &mut usize,
+) {
+    if ctx.stop.load(Ordering::Acquire)
+        || depth > MAX_GRANTED_DIR_DEPTH
+        || *synced_files >= MAX_GRANTED_DIR_FILES
+    {
+        return;
+    }
+    if verify_staged_root_identity(&ctx.staged_root, ctx.staged_root_id).is_err()
+        || ensure_no_symlink_components(&ctx.staged_root, rel).is_err()
+        || ensure_no_symlink_components(&ctx.dest_host_dir, rel).is_err()
+    {
+        return;
+    }
+    let host_dir = ctx.dest_host_dir.join(rel);
+    if let Err(err) = fs::create_dir_all(&host_dir) {
+        eprintln!(
+            "microbox: failed to create host directory `{}`: {err}",
+            host_dir.display()
+        );
+        return;
+    }
+    let _ = add_single_dir_watch(ctx, rel);
+
+    let staged_dir = ctx.staged_root.join(rel);
+    let entries = match fs::read_dir(&staged_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            eprintln!(
+                "microbox: failed to read staged directory `{}`: {err}",
+                staged_dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if ctx.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let child_rel = rel.join(entry.file_name());
+        if ft.is_file() {
+            *synced_files += 1;
+            if *synced_files > MAX_GRANTED_DIR_FILES {
+                break;
+            }
+            if let Err(err) = copy_staged_dir_file_to_host(
+                &ctx.staged_root,
+                ctx.staged_root_id,
+                &ctx.dest_host_dir,
+                &child_rel,
+            ) {
+                eprintln!(
+                    "microbox: dir write-back failed for `{}`: {err}",
+                    child_rel.display()
+                );
+            }
+        } else if ft.is_dir() {
+            sync_new_subdir_to_host(ctx, &child_rel, depth + 1, synced_files);
+        }
+    }
+}
+
+/// Spawns a bounded recursive `inotify` watcher on `grants_dir/<staged_name>` that mirrors guest
+/// file writes/renames/deletions and subdirectory creates/deletions back to `dest_host_dir`.
+pub fn spawn_dir_inotify_watcher(
+    grants_dir: PathBuf,
+    staged_name: String,
+    dest_host_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_watchers: Arc<AtomicUsize>,
+) -> Result<(), SupervisorError> {
+    validate_staged_filename(&staged_name)?;
+    let staged_root = grants_dir.join(&staged_name);
+    let meta = fs::symlink_metadata(&staged_root)
+        .map_err(|e| io_err(format!("lstat staged dir `{}`", staged_root.display()), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SupervisorError::Protocol(format!(
+            "staged path `{}` is not a non-symlink directory",
+            staged_root.display()
+        )));
+    }
+    let staged_root_id = (meta.dev(), meta.ino());
+
+    let watcher_guard = ActiveCountGuard::try_acquire(&active_watchers, MAX_CONCURRENT_SAVE_WATCHERS)
+        .ok_or_else(|| {
+            SupervisorError::Protocol(format!(
+                "maximum concurrent save watchers ({MAX_CONCURRENT_SAVE_WATCHERS}) reached"
+            ))
+        })?;
+
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if raw_fd < 0 {
+        return Err(io_err("inotify_init1", io::Error::last_os_error()));
+    }
+    let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut ctx = DirWatchCtx {
+        inotify_fd: inotify_fd.as_raw_fd(),
+        staged_root,
+        staged_root_id,
+        dest_host_dir,
+        stop,
+        wd_to_rel: HashMap::new(),
+    };
+    add_recursive_dir_watches(&mut ctx, Path::new(""), 0).map_err(|e| {
+        io_err(
+            format!(
+                "attach recursive watches on `{}`",
+                ctx.staged_root.display()
+            ),
+            e,
+        )
+    })?;
+
+    thread::Builder::new()
+        .name("microbox-dir-watcher".to_string())
+        .spawn(move || {
+            let _guard = watcher_guard;
+            let _inotify_fd = inotify_fd;
+            let deadline = Instant::now() + SAVE_WATCHER_TIMEOUT;
+            let mut buf = [0u8; 4096];
+
+            'watcher: loop {
+                if ctx.stop.load(Ordering::Acquire) {
+                    break 'watcher;
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break 'watcher;
+                };
+                if remaining.is_zero() {
+                    break 'watcher;
+                }
+                let timeout_ms = remaining
+                    .as_millis()
+                    .min(SAVE_WATCHER_POLL_MS as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: ctx.inotify_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if ctx.stop.load(Ordering::Acquire) {
+                    break 'watcher;
+                }
+                if poll_rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break 'watcher;
+                }
+                if poll_rc == 0 {
+                    continue;
+                }
+
+                let n = unsafe {
+                    libc::read(
+                        ctx.inotify_fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if ctx.stop.load(Ordering::Acquire) {
+                    break 'watcher;
+                }
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) {
+                        continue;
+                    }
+                    break 'watcher;
+                }
+                if n == 0 {
+                    break 'watcher;
+                }
+                let n = n as usize;
+
+                let event_size = std::mem::size_of::<libc::inotify_event>();
+                let mut offset = 0usize;
+                while let Some(header_end) = offset.checked_add(event_size) {
+                    if ctx.stop.load(Ordering::Acquire) {
+                        break 'watcher;
+                    }
+                    if header_end > n {
+                        break;
+                    }
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                        )
+                    };
+                    let Some(next_offset) = header_end.checked_add(ev.len as usize) else {
+                        break;
+                    };
+                    if next_offset > n {
+                        break;
+                    }
+                    let raw_name = &buf[header_end..next_offset];
+                    offset = next_offset;
+
+                    if (ev.mask & (libc::IN_MOVE_SELF | libc::IN_DELETE_SELF)) != 0
+                        && ctx
+                            .wd_to_rel
+                            .get(&ev.wd)
+                            .is_some_and(|p| p.as_os_str().is_empty())
+                    {
+                        break 'watcher;
+                    }
+                    if (ev.mask & libc::IN_IGNORED) != 0 {
+                        ctx.wd_to_rel.remove(&ev.wd);
+                        if ctx.wd_to_rel.is_empty() {
+                            break 'watcher;
+                        }
+                        continue;
+                    }
+                    let Some(rel_dir) = ctx.wd_to_rel.get(&ev.wd).cloned() else {
+                        continue;
+                    };
+                    let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+                        continue;
+                    }
+                    let rel_path = rel_dir.join(OsStr::from_bytes(name));
+
+                    if (ev.mask & libc::IN_ISDIR) != 0 {
+                        if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 {
+                            let mut synced_files = 0usize;
+                            let start_depth = rel_path.components().count();
+                            sync_new_subdir_to_host(
+                                &mut ctx,
+                                &rel_path,
+                                start_depth,
+                                &mut synced_files,
+                            );
+                        } else if (ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0 {
+                            let removed_wds: Vec<i32> = ctx
+                                .wd_to_rel
+                                .iter()
+                                .filter_map(|(&wd, p)| {
+                                    if p == &rel_path || p.starts_with(&rel_path) {
+                                        Some(wd)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            for wd in removed_wds {
+                                ctx.wd_to_rel.remove(&wd);
+                                unsafe {
+                                    libc::inotify_rm_watch(ctx.inotify_fd, wd);
+                                }
+                            }
+                            if verify_staged_root_identity(&ctx.staged_root, ctx.staged_root_id)
+                                .is_ok()
+                                && ensure_no_symlink_components(&ctx.dest_host_dir, &rel_path)
+                                    .is_ok()
+                            {
+                                let host_sub = ctx.dest_host_dir.join(&rel_path);
+                                if let Ok(meta) = fs::symlink_metadata(&host_sub)
+                                    && meta.file_type().is_dir()
+                                    && let Err(err) = fs::remove_dir_all(&host_sub)
+                                {
+                                    eprintln!(
+                                        "microbox: failed to remove host directory `{}`: {err}",
+                                        host_sub.display()
+                                    );
+                                }
+                            }
+                        }
+                    } else if (ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO)) != 0 {
+                        if let Err(err) = copy_staged_dir_file_to_host(
+                            &ctx.staged_root,
+                            ctx.staged_root_id,
+                            &ctx.dest_host_dir,
+                            &rel_path,
+                        ) {
+                            eprintln!(
+                                "microbox: dir write-back failed for `{}`: {err}",
+                                rel_path.display()
+                            );
+                        }
+                    } else if (ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0
+                        && verify_staged_root_identity(&ctx.staged_root, ctx.staged_root_id).is_ok()
+                        && ensure_no_symlink_components(&ctx.dest_host_dir, &rel_path).is_ok()
+                    {
+                        let host_file = ctx.dest_host_dir.join(&rel_path);
+                        if let Ok(meta) = fs::symlink_metadata(&host_file)
+                            && meta.file_type().is_file()
+                            && let Err(err) = fs::remove_file(&host_file)
+                        {
+                            eprintln!(
+                                "microbox: failed to remove host file `{}`: {err}",
+                                host_file.display()
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| io_err("spawn dir inotify watcher", e))?;
 
     Ok(())
 }
@@ -1401,24 +2122,66 @@ fn handle_portal_request(
                 Ok(paths) => paths,
                 Err(msg) => return err_resp(msg),
             };
-            let mut guest_paths = Vec::with_capacity(selected.len());
-            for host_path in selected {
-                let (staged_name, guest_path) = match stage_granted_open_file(grants_dir, &host_path) {
-                    Ok(staged) => staged,
-                    Err(err) => return err_resp(err.to_string()),
-                };
-                if let Err(err) = spawn_save_file_inotify_watcher(
-                    grants_dir.clone(),
-                    staged_name,
-                    host_path,
-                    Arc::clone(stop),
-                    Arc::clone(active_watchers),
-                ) {
-                    eprintln!("microbox: save-back watcher unavailable for OpenFile grant: {err}");
+            if directory {
+                let mut staged_dirs: Vec<(String, PathBuf, PathBuf)> =
+                    Vec::with_capacity(selected.len());
+                for host_path in selected {
+                    match stage_granted_open_dir(
+                        grants_dir,
+                        &host_path,
+                        MAX_GRANTED_DIR_BYTES,
+                        MAX_GRANTED_DIR_FILES,
+                    ) {
+                        Ok((staged_name, guest_path)) => {
+                            staged_dirs.push((staged_name, guest_path, host_path));
+                        }
+                        Err(err) => {
+                            for (name, _, _) in staged_dirs {
+                                let _ = fs::remove_dir_all(grants_dir.join(name));
+                            }
+                            return err_resp(err.to_string());
+                        }
+                    }
                 }
-                guest_paths.push(guest_path);
+                let mut guest_paths = Vec::with_capacity(staged_dirs.len());
+                for (staged_name, guest_path, host_path) in staged_dirs {
+                    if let Err(err) = spawn_dir_inotify_watcher(
+                        grants_dir.clone(),
+                        staged_name,
+                        host_path,
+                        Arc::clone(stop),
+                        Arc::clone(active_watchers),
+                    ) {
+                        eprintln!(
+                            "microbox: dir write-back watcher unavailable for OpenFile grant: {err}"
+                        );
+                    }
+                    guest_paths.push(guest_path);
+                }
+                PortalResponse::GrantedFiles { guest_paths }
+            } else {
+                let mut guest_paths = Vec::with_capacity(selected.len());
+                for host_path in selected {
+                    let (staged_name, guest_path) =
+                        match stage_granted_open_file(grants_dir, &host_path) {
+                            Ok(staged) => staged,
+                            Err(err) => return err_resp(err.to_string()),
+                        };
+                    if let Err(err) = spawn_save_file_inotify_watcher(
+                        grants_dir.clone(),
+                        staged_name,
+                        host_path,
+                        Arc::clone(stop),
+                        Arc::clone(active_watchers),
+                    ) {
+                        eprintln!(
+                            "microbox: save-back watcher unavailable for OpenFile grant: {err}"
+                        );
+                    }
+                    guest_paths.push(guest_path);
+                }
+                PortalResponse::GrantedFiles { guest_paths }
             }
-            PortalResponse::GrantedFiles { guest_paths }
         }
         PortalRequest::SaveFile {
             title,
@@ -2843,5 +3606,408 @@ mod tests {
                 "--file-filter=Files | *.txt".to_string(),
             ]
         );
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if pred() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn stage_granted_open_dir_copies_tree_skips_symlinks_and_preserves_exec() {
+        let dir = TempDir::new("stage-dir");
+        let host_dir = dir.path().join("project");
+        let sub_dir = host_dir.join("bin");
+        let grants_dir = dir.path().join("grants");
+        let outside_file = dir.path().join("secret.txt");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(&outside_file, b"outside-secret").unwrap();
+
+        let readme = host_dir.join("README.md");
+        fs::write(&readme, b"hello").unwrap();
+        let script = sub_dir.join("run.sh");
+        fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside_file, host_dir.join("evil-link")).unwrap();
+        symlink(&sub_dir, host_dir.join("dir-link")).unwrap();
+
+        let (staged_name, guest_path) = stage_granted_open_dir(
+            &grants_dir,
+            &host_dir,
+            MAX_GRANTED_DIR_BYTES,
+            MAX_GRANTED_DIR_FILES,
+        )
+        .expect("stage directory");
+        assert!(guest_path.starts_with(GUEST_GRANTS_DIR));
+        assert_eq!(
+            guest_path.file_name().and_then(|n| n.to_str()),
+            Some(staged_name.as_str())
+        );
+
+        let staged_root = grants_dir.join(&staged_name);
+        assert_eq!(fs::read(staged_root.join("README.md")).unwrap(), b"hello");
+        assert_eq!(
+            fs::read(staged_root.join("bin/run.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+        let run_mode = fs::metadata(staged_root.join("bin/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(run_mode, 0o700);
+        let readme_mode = fs::metadata(staged_root.join("README.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(readme_mode, 0o600);
+        assert!(!staged_root.join("evil-link").exists());
+        assert!(!staged_root.join("dir-link").exists());
+
+        // Non-directory path must be rejected.
+        assert!(
+            stage_granted_open_dir(
+                &grants_dir,
+                &readme,
+                MAX_GRANTED_DIR_BYTES,
+                MAX_GRANTED_DIR_FILES,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stage_granted_open_dir_enforces_byte_and_file_caps_with_mount_hint() {
+        let dir = TempDir::new("stage-dir-caps");
+        let host_dir = dir.path().join("big-project");
+        let grants_dir = dir.path().join("grants");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+
+        fs::write(host_dir.join("a.txt"), vec![b'x'; 64]).unwrap();
+        fs::write(host_dir.join("b.txt"), vec![b'y'; 64]).unwrap();
+
+        let err_bytes = stage_granted_open_dir(&grants_dir, &host_dir, 100, 50)
+            .expect_err("expected byte cap overflow");
+        let msg_bytes = err_bytes.to_string();
+        assert!(msg_bytes.contains("--mount"), "missing --mount hint: {msg_bytes}");
+        assert!(
+            msg_bytes.contains(&host_dir.display().to_string()),
+            "missing host path in error: {msg_bytes}"
+        );
+        assert_eq!(fs::read_dir(&grants_dir).unwrap().count(), 0);
+
+        let err_files = stage_granted_open_dir(&grants_dir, &host_dir, 1024 * 1024, 1)
+            .expect_err("expected file count cap overflow");
+        let msg_files = err_files.to_string();
+        assert!(msg_files.contains("--mount"), "missing --mount hint: {msg_files}");
+        assert!(
+            msg_files.contains(&host_dir.display().to_string()),
+            "missing host path in error: {msg_files}"
+        );
+        assert_eq!(fs::read_dir(&grants_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dir_inotify_watcher_syncs_edits_atomic_saves_new_subdirs_renames_deletes_and_blocks_symlinks()
+    {
+        let dir = TempDir::new("dir-inotify-sync");
+        let host_dir = dir.path().join("host");
+        let grants_dir = dir.path().join("grants");
+        let outside_secret = dir.path().join("outside-secret.txt");
+        fs::create_dir_all(host_dir.join("sub1")).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(&outside_secret, b"outside-secret").unwrap();
+
+        fs::write(host_dir.join("existing.txt"), b"v1").unwrap();
+        fs::write(host_dir.join("to_delete.txt"), b"gone").unwrap();
+        fs::write(host_dir.join("sub1/inner.txt"), b"inner-v1").unwrap();
+        symlink(&outside_secret, host_dir.join("host_link")).unwrap();
+
+        let (staged_name, _guest_path) = stage_granted_open_dir(
+            &grants_dir,
+            &host_dir,
+            MAX_GRANTED_DIR_BYTES,
+            MAX_GRANTED_DIR_FILES,
+        )
+        .expect("stage host dir");
+        let staged_root = grants_dir.join(&staged_name);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        spawn_dir_inotify_watcher(
+            grants_dir.clone(),
+            staged_name,
+            host_dir.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&active_watchers),
+        )
+        .expect("spawn dir watcher");
+        assert_eq!(active_watchers.load(Ordering::Acquire), 1);
+
+        // (a) Edit an existing file.
+        {
+            let mut f = File::create(staged_root.join("existing.txt")).unwrap();
+            f.write_all(b"v2").unwrap();
+            f.flush().unwrap();
+        }
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("existing.txt")).ok().as_deref() == Some(b"v2")
+        }));
+
+        // (b) Atomic rename (tmp -> target).
+        fs::write(staged_root.join(".atomic.tmp"), b"atomic-v1").unwrap();
+        fs::rename(
+            staged_root.join(".atomic.tmp"),
+            staged_root.join("atomic.txt"),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("atomic.txt")).ok().as_deref() == Some(b"atomic-v1")
+        }));
+
+        // (c) Create a new nested subdir + file inside it.
+        fs::create_dir_all(staged_root.join("new_sub/deep")).unwrap();
+        fs::write(staged_root.join("new_sub/deep/file.txt"), b"deep-content").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("new_sub/deep/file.txt"))
+                .ok()
+                .as_deref()
+                == Some(b"deep-content")
+        }));
+
+        // (d) Rename watched subdir (mv sub1 sub2) and edit a file inside sub2.
+        fs::rename(staged_root.join("sub1"), staged_root.join("sub2")).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !host_dir.join("sub1").exists()
+                && fs::read(host_dir.join("sub2/inner.txt")).ok().as_deref() == Some(b"inner-v1")
+        }));
+        fs::write(staged_root.join("sub2/inner.txt"), b"inner-v2").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("sub2/inner.txt")).ok().as_deref() == Some(b"inner-v2")
+        }));
+
+        // (e) Delete a file.
+        fs::remove_file(staged_root.join("to_delete.txt")).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !host_dir.join("to_delete.txt").exists()
+        }));
+
+        // (f) Place a symlink in staged_root and verify host does not receive target content.
+        symlink(&outside_secret, staged_root.join("evil_link.txt")).unwrap();
+        fs::write(staged_root.join("marker1.txt"), b"ok1").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("marker1.txt")).ok().as_deref() == Some(b"ok1")
+        }));
+        assert!(!host_dir.join("evil_link.txt").exists());
+
+        // (g) Pre-existing host symlink pointing outside must neither be overwritten nor deleted.
+        fs::write(staged_root.join("host_link"), b"overwrite-attempt").unwrap();
+        fs::write(staged_root.join("marker2.txt"), b"ok2").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("marker2.txt")).ok().as_deref() == Some(b"ok2")
+        }));
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"outside-secret");
+        assert!(
+            fs::symlink_metadata(host_dir.join("host_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_file(staged_root.join("host_link")).unwrap();
+        fs::write(staged_root.join("marker3.txt"), b"ok3").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("marker3.txt")).ok().as_deref() == Some(b"ok3")
+        }));
+        assert!(
+            fs::symlink_metadata(host_dir.join("host_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"outside-secret");
+
+        stop.store(true, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            active_watchers.load(Ordering::Acquire) == 0
+        }));
+    }
+
+    #[test]
+    fn dir_inotify_watcher_shutdown_cleanup_does_not_delete_host_files() {
+        let dir = TempDir::new("dir-inotify-shutdown");
+        let host_dir = dir.path().join("host");
+        let grants_dir = dir.path().join("grants");
+        fs::create_dir_all(host_dir.join("sub")).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(host_dir.join("keep.txt"), b"keep").unwrap();
+        fs::write(host_dir.join("sub/nested.txt"), b"nested").unwrap();
+
+        let (staged_name, _) = stage_granted_open_dir(
+            &grants_dir,
+            &host_dir,
+            MAX_GRANTED_DIR_BYTES,
+            MAX_GRANTED_DIR_FILES,
+        )
+        .expect("stage host dir");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        spawn_dir_inotify_watcher(
+            grants_dir.clone(),
+            staged_name,
+            host_dir.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&active_watchers),
+        )
+        .expect("spawn dir watcher");
+
+        stop.store(true, Ordering::Release);
+        cleanup_dir_contents(&grants_dir);
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            active_watchers.load(Ordering::Acquire) == 0
+        }));
+        assert_eq!(fs::read(host_dir.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(host_dir.join("sub/nested.txt")).unwrap(),
+            b"nested"
+        );
+    }
+
+    #[test]
+    fn dir_inotify_watcher_blocks_staged_root_symlink_swap() {
+        let dir = TempDir::new("dir-inotify-swap");
+        let host_dir = dir.path().join("host");
+        let grants_dir = dir.path().join("grants");
+        let secret_dir = dir.path().join("secret");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(host_dir.join("orig.txt"), b"orig").unwrap();
+        fs::write(secret_dir.join("secret.txt"), b"top-secret").unwrap();
+
+        let (staged_name, _) = stage_granted_open_dir(
+            &grants_dir,
+            &host_dir,
+            MAX_GRANTED_DIR_BYTES,
+            MAX_GRANTED_DIR_FILES,
+        )
+        .expect("stage host dir");
+        let staged_root = grants_dir.join(&staged_name);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        spawn_dir_inotify_watcher(
+            grants_dir.clone(),
+            staged_name,
+            host_dir.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&active_watchers),
+        )
+        .expect("spawn dir watcher");
+
+        let moved_aside = dir.path().join("moved-aside");
+        fs::rename(&staged_root, &moved_aside).unwrap();
+        symlink(&secret_dir, &staged_root).unwrap();
+        fs::write(moved_aside.join("leaked.txt"), b"should-not-sync").unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            active_watchers.load(Ordering::Acquire) == 0
+        }));
+        assert!(!host_dir.join("leaked.txt").exists());
+        assert!(!host_dir.join("secret.txt").exists());
+        assert_eq!(fs::read(host_dir.join("orig.txt")).unwrap(), b"orig");
+    }
+
+    #[test]
+    fn open_file_directory_request_stages_dir_and_syncs_back() {
+        let dir = TempDir::new("open-dir-request");
+        let host_dir = dir.path().join("workspace");
+        let grants_dir = dir.path().join("grants");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(host_dir.join("readme.md"), b"hello dir").unwrap();
+
+        let mock_zenity = dir.path().join("mock-zenity");
+        write_exec_script(
+            &mock_zenity,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--directory\" ]; then\n    printf '%s\\n' \"{}\"\n    exit 0\n  fi\ndone\nexit 2\n",
+                host_dir.display()
+            ),
+        );
+
+        let cfg = PortalBridgeConfig {
+            profile: "dir-test".to_string(),
+            open_uri: false,
+            notifications: false,
+            file_chooser: true,
+            grants_dir: Some(grants_dir.clone()),
+        };
+        let bins = PortalBinaries {
+            xdg_open: PathBuf::from("/bin/false"),
+            gdbus: PathBuf::from("/bin/false"),
+            zenity: mock_zenity,
+            prefer_dbus: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+
+        let resp = handle_portal_request(
+            PortalRequest::OpenFile {
+                title: "Open Folder".to_string(),
+                multiple: false,
+                directory: true,
+                filters: Vec::new(),
+                current_filter: None,
+            },
+            &cfg,
+            &bins,
+            &stop,
+            &active_watchers,
+        );
+        let staged_name = match resp {
+            PortalResponse::GrantedFiles { guest_paths } => {
+                assert_eq!(guest_paths.len(), 1);
+                assert!(guest_paths[0].starts_with(GUEST_GRANTS_DIR));
+                guest_paths[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("staged dir name")
+                    .to_string()
+            }
+            other => panic!("expected GrantedFiles, got {other:?}"),
+        };
+        assert_eq!(active_watchers.load(Ordering::Acquire), 1);
+        assert_eq!(
+            fs::read(grants_dir.join(&staged_name).join("readme.md")).unwrap(),
+            b"hello dir"
+        );
+
+        fs::write(
+            grants_dir.join(&staged_name).join("readme.md"),
+            b"updated from guest",
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(host_dir.join("readme.md")).ok().as_deref() == Some(b"updated from guest")
+        }));
+
+        stop.store(true, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            active_watchers.load(Ordering::Acquire) == 0
+        }));
     }
 }
