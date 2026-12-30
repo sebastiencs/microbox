@@ -25,6 +25,7 @@ use tema_runner::{
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 
 const XWAYLAND_BIN: &str = "/usr/bin/Xwayland";
+const HOST_USR_DIR: &str = "/run/host-usr";
 const INTERNAL_WL_SOCK_NAME: &str = "microbox-xwm-wl.sock";
 const DEFAULT_RUNTIME_DIR: &str = "/run/user/1000";
 
@@ -830,6 +831,81 @@ fn set_nonblocking(fd: RawFd) -> bool {
     unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct XwaylandLaunch {
+    program: PathBuf,
+    prefix_args: Vec<String>,
+    extra_env: Vec<(&'static str, String)>,
+    clear_ld_library_path: bool,
+}
+
+fn resolve_xwayland_launch(
+    native_bin: &Path,
+    host_usr: &Path,
+    runtime_dir: &Path,
+    use_venus: bool,
+) -> io::Result<XwaylandLaunch> {
+    if native_bin.is_file() {
+        return Ok(XwaylandLaunch {
+            program: native_bin.to_path_buf(),
+            prefix_args: Vec::new(),
+            extra_env: Vec::new(),
+            clear_ld_library_path: false,
+        });
+    }
+
+    let host_xwayland = host_usr.join("bin/Xwayland");
+    let host_ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
+    if host_xwayland.is_file() && host_ld_so.is_file() {
+        let mut extra_env = vec![
+            (
+                "LIBGL_DRIVERS_PATH",
+                host_usr.join("lib64/dri").to_string_lossy().into_owned(),
+            ),
+            (
+                "GBM_BACKENDS_PATH",
+                host_usr.join("lib64/gbm").to_string_lossy().into_owned(),
+            ),
+            (
+                "__EGL_VENDOR_LIBRARY_DIRS",
+                host_usr
+                    .join("share/glvnd/egl_vendor.d")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ];
+
+        let virtio_icd_lib = host_usr.join("lib64/libvulkan_virtio.so");
+        if use_venus && virtio_icd_lib.is_file() {
+            let icd_path = runtime_dir.join("host-virtio-icd.json");
+            let icd_json = format!(
+                r#"{{"file_format_version":"1.0.1","ICD":{{"library_path":"{}","api_version":"1.4.363","library_arch":"64"}}}}"#,
+                virtio_icd_lib.display()
+            );
+            fs::write(&icd_path, icd_json)?;
+            extra_env.push(("VK_DRIVER_FILES", icd_path.to_string_lossy().into_owned()));
+        }
+
+        return Ok(XwaylandLaunch {
+            program: host_ld_so,
+            prefix_args: vec![
+                "--library-path".to_string(),
+                host_usr.join("lib64").to_string_lossy().into_owned(),
+                host_xwayland.to_string_lossy().into_owned(),
+            ],
+            extra_env,
+            clear_ld_library_path: true,
+        });
+    }
+
+    Ok(XwaylandLaunch {
+        program: native_bin.to_path_buf(),
+        prefix_args: Vec::new(),
+        extra_env: Vec::new(),
+        clear_ld_library_path: false,
+    })
+}
+
 fn spawn_xwayland(
     display: u32,
     runtime_dir: &Path,
@@ -837,8 +913,18 @@ fn spawn_xwayland(
     wm_child_fd: RawFd,
     display_w_fd: RawFd,
 ) -> io::Result<Child> {
-    let mut cmd = Command::new(XWAYLAND_BIN);
-    cmd.arg(format!(":{display}"))
+    let use_venus =
+        env::var_os("MESA_LOADER_DRIVER_OVERRIDE").as_deref() == Some(std::ffi::OsStr::new("zink"));
+    let launch = resolve_xwayland_launch(
+        Path::new(XWAYLAND_BIN),
+        Path::new(HOST_USR_DIR),
+        runtime_dir,
+        use_venus,
+    )?;
+
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.prefix_args)
+        .arg(format!(":{display}"))
         .arg("-rootless")
         .arg("-noreset")
         .arg("-force-xrandr-emulation")
@@ -853,6 +939,12 @@ fn spawn_xwayland(
         .arg(display_w_fd.to_string())
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", INTERNAL_WL_SOCK_NAME);
+    for (k, v) in &launch.extra_env {
+        cmd.env(k, v);
+    }
+    if launch.clear_ld_library_path {
+        cmd.env_remove("LD_LIBRARY_PATH");
+    }
 
     let mut inherit_fds = Vec::with_capacity(listen_fds.len() + 2);
     inherit_fds.extend_from_slice(listen_fds);
@@ -1172,5 +1264,115 @@ mod tests {
         // Completing the second Sendmsg clears send_in_flight.
         tx.on_sendmsg_done(Direction::Upstream, &mut dispatcher);
         assert!(!tx.send_in_flight);
+    }
+
+    #[test]
+    fn resolve_xwayland_launch_prefers_native_and_falls_back_to_host_usr() {
+        let base = env::temp_dir().join(format!(
+            "microbox-xwm-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let native_dir = base.join("native");
+        let host_usr = base.join("host-usr");
+        let runtime_dir = base.join("runtime");
+
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::create_dir_all(host_usr.join("bin")).unwrap();
+        fs::create_dir_all(host_usr.join("lib64")).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let native_bin = native_dir.join("Xwayland");
+        let host_xwayland = host_usr.join("bin/Xwayland");
+        let host_ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
+        let host_virtio = host_usr.join("lib64/libvulkan_virtio.so");
+
+        // 1. Neither native nor host_usr exists -> falls back to native path for NotFound on spawn.
+        let missing = resolve_xwayland_launch(&native_bin, &host_usr, &runtime_dir, true).unwrap();
+        assert_eq!(
+            missing,
+            XwaylandLaunch {
+                program: native_bin.clone(),
+                prefix_args: Vec::new(),
+                extra_env: Vec::new(),
+                clear_ld_library_path: false,
+            }
+        );
+
+        // 2. Host_usr exists without native_bin; use_venus = false omits VK_DRIVER_FILES.
+        fs::write(&host_xwayland, b"").unwrap();
+        fs::write(&host_ld_so, b"").unwrap();
+        fs::write(&host_virtio, b"").unwrap();
+
+        let fallback_no_venus =
+            resolve_xwayland_launch(&native_bin, &host_usr, &runtime_dir, false).unwrap();
+        assert_eq!(fallback_no_venus.program, host_ld_so);
+        assert_eq!(
+            fallback_no_venus.prefix_args,
+            vec![
+                "--library-path".to_string(),
+                host_usr.join("lib64").to_string_lossy().into_owned(),
+                host_xwayland.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(fallback_no_venus.clear_ld_library_path);
+        assert_eq!(
+            fallback_no_venus.extra_env,
+            vec![
+                (
+                    "LIBGL_DRIVERS_PATH",
+                    host_usr.join("lib64/dri").to_string_lossy().into_owned(),
+                ),
+                (
+                    "GBM_BACKENDS_PATH",
+                    host_usr.join("lib64/gbm").to_string_lossy().into_owned(),
+                ),
+                (
+                    "__EGL_VENDOR_LIBRARY_DIRS",
+                    host_usr
+                        .join("share/glvnd/egl_vendor.d")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ]
+        );
+        assert!(!runtime_dir.join("host-virtio-icd.json").exists());
+
+        // 3. Host_usr exists with use_venus = true -> writes host-virtio-icd.json and sets VK_DRIVER_FILES.
+        let fallback_venus =
+            resolve_xwayland_launch(&native_bin, &host_usr, &runtime_dir, true).unwrap();
+        let icd_path = runtime_dir.join("host-virtio-icd.json");
+        assert!(icd_path.is_file());
+        let icd_contents = fs::read_to_string(&icd_path).unwrap();
+        assert_eq!(
+            icd_contents,
+            format!(
+                r#"{{"file_format_version":"1.0.1","ICD":{{"library_path":"{}","api_version":"1.4.363","library_arch":"64"}}}}"#,
+                host_virtio.display()
+            )
+        );
+        assert_eq!(
+            fallback_venus.extra_env.last(),
+            Some(&(
+                "VK_DRIVER_FILES",
+                icd_path.to_string_lossy().into_owned()
+            ))
+        );
+
+        // 4. Native binary exists -> preferred over host_usr even when host_usr is present.
+        fs::write(&native_bin, b"").unwrap();
+        let native_preferred =
+            resolve_xwayland_launch(&native_bin, &host_usr, &runtime_dir, true).unwrap();
+        assert_eq!(
+            native_preferred,
+            XwaylandLaunch {
+                program: native_bin,
+                prefix_args: Vec::new(),
+                extra_env: Vec::new(),
+                clear_ld_library_path: false,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
