@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 
 use tema_runner::{
     Dispatcher, Model, ModelAction, ModelFailure, ModelInstanceId, Redispatcher, RunnerState,
@@ -90,7 +91,7 @@ impl ModelAction for UnixAcceptAction {}
 /// and forwards accepted streams to `dispatch_to`.
 pub struct UnixAcceptModel<S: RunnerState> {
     id: UnixAcceptId<S>,
-    listener: UnixListener,
+    listener: Arc<UnixListener>,
     dispatch_to: Redispatcher<(UnixAcceptId<S>, UnixStream)>,
     accept_id: Option<RingId>,
     stopped: bool,
@@ -99,7 +100,7 @@ pub struct UnixAcceptModel<S: RunnerState> {
 impl<S: RunnerState> UnixAcceptModel<S> {
     pub fn new(
         id: UnixAcceptId<S>,
-        listener: UnixListener,
+        listener: Arc<UnixListener>,
         dispatch_to: Redispatcher<(UnixAcceptId<S>, UnixStream)>,
     ) -> Self {
         Self {
@@ -172,7 +173,13 @@ impl<S: RunnerState> Model for UnixAcceptModel<S> {
                         self.arm_accept(dispatcher);
                     }
                     Err(e)
-                        if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::WouldBlock
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) =>
                     {
                         self.arm_accept(dispatcher);
                     }
@@ -305,7 +312,8 @@ mod tests {
     fn accept_model_delivers_client_and_stops_cleanly() {
         let dir = TempDir::new("accept");
         let sock_path = dir.path().join("test.sock");
-        let listener = bind_unix_listener_0600(&sock_path).expect("bind unix listener");
+        let listener = Arc::new(bind_unix_listener_0600(&sock_path).expect("bind unix listener"));
+        let kept_listener = Arc::clone(&listener);
 
         let ring = IoUringState::<TestState>::try_new().expect("create io_uring ring");
         let accept_id = UnixAcceptId::<TestState>::new(1);
@@ -334,6 +342,7 @@ mod tests {
 
         let start = Instant::now();
         let outcome = runner.run(dispatcher);
+        drop(kept_listener);
         assert_eq!(outcome.code, 0);
         assert!(start.elapsed() < Duration::from_secs(2));
         client_thread.join().expect("client thread join");

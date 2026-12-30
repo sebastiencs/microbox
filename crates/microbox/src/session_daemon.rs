@@ -3,7 +3,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -751,33 +751,33 @@ pub fn run_supervisor(
         portal_rt,
     }));
 
+    let mut kept_listeners: Vec<Arc<UnixListener>> = Vec::new();
     let mut dispatcher = Dispatcher::default();
     dispatcher.start_model2(event_bridge);
     let accept_dispatch = Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Accepted);
-    dispatcher.start_model(
-        ACCEPT_ID_CONTROL,
-        UnixAcceptModel::new(ACCEPT_ID_CONTROL, listener, accept_dispatch.clone()),
-    );
-    if let Some(listener) = proxy_listener {
-        dispatcher.start_model(
-            ACCEPT_ID_PROXY,
-            UnixAcceptModel::new(ACCEPT_ID_PROXY, listener, accept_dispatch.clone()),
-        );
-    }
-    if let Some(listener) = audio_listener {
-        dispatcher.start_model(
-            ACCEPT_ID_AUDIO,
-            UnixAcceptModel::new(ACCEPT_ID_AUDIO, listener, accept_dispatch.clone()),
-        );
-    }
-    if let Some(listener) = portal_listener {
-        dispatcher.start_model(
-            ACCEPT_ID_PORTAL,
-            UnixAcceptModel::new(ACCEPT_ID_PORTAL, listener, accept_dispatch),
-        );
+    {
+        let mut start_accept = |id, listener: UnixListener| {
+            let listener = Arc::new(listener);
+            kept_listeners.push(Arc::clone(&listener));
+            dispatcher.start_model(
+                id,
+                UnixAcceptModel::new(id, listener, accept_dispatch.clone()),
+            );
+        };
+        start_accept(ACCEPT_ID_CONTROL, listener);
+        if let Some(listener) = proxy_listener {
+            start_accept(ACCEPT_ID_PROXY, listener);
+        }
+        if let Some(listener) = audio_listener {
+            start_accept(ACCEPT_ID_AUDIO, listener);
+        }
+        if let Some(listener) = portal_listener {
+            start_accept(ACCEPT_ID_PORTAL, listener);
+        }
     }
 
     let _outcome = runner.run(dispatcher);
+    drop(kept_listeners);
 
     drain_active_handlers(&active_handlers, HANDLER_DRAIN_TIMEOUT);
     kill_vmm_if_alive(vmm_pid, &vmm_exited);
