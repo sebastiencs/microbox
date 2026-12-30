@@ -5,10 +5,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    ClipboardPolicy, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT,
-    GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
-    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare,
-    VmmLaunchSpec, VmmNetConfig,
+    GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK, GUEST_PROXY_PORT, GuestLaunchConfig,
+    GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID,
+    SANDBOX_HOME, SANDBOX_UID, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -422,7 +421,7 @@ pub fn build_launch_spec(
         network,
         wayland: profile.wayland,
         gpu: profile.gpu,
-        clipboard: ClipboardPolicy::FocusedPaste,
+        clipboard: profile.clipboard,
     };
 
     Ok(VmmLaunchSpec {
@@ -474,7 +473,7 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use microbox_core::{MountSpec, NetworkMode};
+    use microbox_core::{ClipboardPolicy, MountSpec, NetworkMode};
 
     use super::*;
 
@@ -1109,8 +1108,13 @@ mod tests {
         assert_eq!(enabled_spec.wl_proxy_binary_path, Some(wl_proxy.clone()));
         assert!(!enabled_spec.guest_config.gpu);
         assert!(!enabled_spec.gpu_drm);
+        assert_eq!(
+            enabled_spec.guest_config.clipboard,
+            ClipboardPolicy::FocusedPaste
+        );
 
         profile.gpu = true;
+        profile.clipboard = ClipboardPolicy::Bidirectional;
         let gpu_wayland_spec = build_launch_spec(
             &profile,
             &home,
@@ -1130,8 +1134,13 @@ mod tests {
         assert!(gpu_wayland_spec.guest_config.wayland);
         assert!(gpu_wayland_spec.guest_config.gpu);
         assert!(gpu_wayland_spec.gpu_drm);
+        assert_eq!(
+            gpu_wayland_spec.guest_config.clipboard,
+            ClipboardPolicy::Bidirectional
+        );
 
         profile.wayland = false;
+        profile.clipboard = ClipboardPolicy::Disabled;
         let disabled_spec = build_launch_spec(
             &profile,
             &home,
@@ -1153,5 +1162,9 @@ mod tests {
         assert_eq!(disabled_spec.wl_proxy_binary_path, None);
         assert!(disabled_spec.guest_config.gpu);
         assert!(disabled_spec.gpu_drm);
+        assert_eq!(
+            disabled_spec.guest_config.clipboard,
+            ClipboardPolicy::Disabled
+        );
     }
 }

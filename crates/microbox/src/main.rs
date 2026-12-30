@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, default_home_dir,
-    default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
-    parse_profile_kdl, profile_log_path, profile_passt_path, profile_proxy_path,
+    ClipboardPolicy, NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo, VmmLaunchSpec,
+    default_home_dir, default_profile_path, default_runtime_dir, default_state_dir,
+    parse_mount_arg, parse_profile_kdl, profile_log_path, profile_passt_path, profile_proxy_path,
     profile_socket_path, profile_vsock_path, profile_wayland_path, validate_normalized_abs_path,
     validate_profile, validate_profile_name,
 };
@@ -79,6 +79,23 @@ impl From<CliNetworkMode> for NetworkMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliClipboardPolicy {
+    FocusedPaste,
+    Bidirectional,
+    Disabled,
+}
+
+impl From<CliClipboardPolicy> for ClipboardPolicy {
+    fn from(policy: CliClipboardPolicy) -> Self {
+        match policy {
+            CliClipboardPolicy::FocusedPaste => ClipboardPolicy::FocusedPaste,
+            CliClipboardPolicy::Bidirectional => ClipboardPolicy::Bidirectional,
+            CliClipboardPolicy::Disabled => ClipboardPolicy::Disabled,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Profile name (loads ~/.config/microbox/profiles/<profile>.kdl if present).
@@ -115,6 +132,10 @@ struct RunArgs {
     /// Enable DRM GPU native-context acceleration (virtio-gpu DRM capset).
     #[arg(long)]
     gpu: bool,
+
+    /// Clipboard and drag-and-drop policy (focused-paste, bidirectional, disabled).
+    #[arg(long, value_name = "MODE")]
+    clipboard: Option<CliClipboardPolicy>,
 
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
@@ -343,7 +364,8 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.net.is_some()
         || !args.allow_hosts.is_empty()
         || args.wayland
-        || args.gpu;
+        || args.gpu
+        || args.clipboard.is_some();
     let mut profile = load_or_synthesize_profile(&args)?;
 
     for raw_mount in &args.mounts {
@@ -370,6 +392,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.gpu {
         profile.gpu = true;
     }
+    if let Some(cb) = args.clipboard {
+        profile.clipboard = cb.into();
+    }
     if !args.cmd.is_empty() {
         profile.command = args.cmd;
     }
@@ -388,7 +413,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu apply only on initial VM boot",
+                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--clipboard apply only on initial VM boot",
                 profile.name
             );
         }
@@ -583,6 +608,8 @@ mod tests {
             "*.github.com",
             "--wayland",
             "--gpu",
+            "--clipboard",
+            "bidirectional",
             "--wl-proxy",
             "/usr/libexec/microbox-wl-proxy",
             "--",
@@ -604,6 +631,14 @@ mod tests {
         assert_eq!(args.allow_hosts, vec!["api.anthropic.com", "*.github.com"]);
         assert!(args.wayland);
         assert!(args.gpu);
+        assert!(matches!(
+            args.clipboard,
+            Some(CliClipboardPolicy::Bidirectional)
+        ));
+        assert_eq!(
+            ClipboardPolicy::from(args.clipboard.unwrap()),
+            ClipboardPolicy::Bidirectional
+        );
         assert_eq!(
             args.wl_proxy,
             Some(PathBuf::from("/usr/libexec/microbox-wl-proxy"))

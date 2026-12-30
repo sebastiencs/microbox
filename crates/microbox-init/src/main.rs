@@ -10,7 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
+    ClipboardPolicy, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig,
+    KRUN_EXIT_CODE_IOCTL,
 };
 
 use crate::fs_setup::{
@@ -253,7 +254,7 @@ fn chmod_dri_devices() -> io::Result<()> {
     Ok(())
 }
 
-fn start_guest_wayland_proxy(uid: u32, gid: u32) -> io::Result<()> {
+fn start_guest_wayland_proxy(uid: u32, gid: u32, clipboard: ClipboardPolicy) -> io::Result<()> {
     const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
 
     let user_parent = Path::new("/run/user");
@@ -275,14 +276,24 @@ fn start_guest_wayland_proxy(uid: u32, gid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
+    let clipboard_arg = match clipboard {
+        ClipboardPolicy::FocusedPaste => "focused-paste",
+        ClipboardPolicy::Bidirectional => "bidirectional",
+        ClipboardPolicy::Disabled => "disabled",
+    };
+
     let socket_path = runtime_dir.join(GUEST_WAYLAND_DISPLAY);
     let exe_cstr = to_cstring(WL_PROXY_BIN)?;
     let arg_flag_cstr = to_cstring("--socket")?;
     let arg_sock_cstr = path_to_cstring(&socket_path)?;
-    let argv_ptrs: [*const libc::c_char; 4] = [
+    let arg_clipboard_flag_cstr = to_cstring("--clipboard")?;
+    let arg_clipboard_val_cstr = to_cstring(clipboard_arg)?;
+    let argv_ptrs: [*const libc::c_char; 6] = [
         exe_cstr.as_ptr(),
         arg_flag_cstr.as_ptr(),
         arg_sock_cstr.as_ptr(),
+        arg_clipboard_flag_cstr.as_ptr(),
+        arg_clipboard_val_cstr.as_ptr(),
         std::ptr::null(),
     ];
     let envp_ptrs: [*const libc::c_char; 1] = [std::ptr::null()];
@@ -410,7 +421,7 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         chmod_dri_devices().map_err(|e| format!("chmod_dri_devices: {e}"))?;
     }
     if cfg.wayland {
-        start_guest_wayland_proxy(cfg.uid, cfg.gid)
+        start_guest_wayland_proxy(cfg.uid, cfg.gid, cfg.clipboard)
             .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;
     }
 
