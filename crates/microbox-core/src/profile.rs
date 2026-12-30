@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use crate::spec::SANDBOX_HOME;
 
 const MIN_VCPUS: u8 = 1;
-const MAX_VCPUS: u8 = 64;
+const MAX_VCPUS: u8 = u8::MAX;
 const DEFAULT_VCPUS: u8 = 2;
 
 const MIN_MEMORY_MIB: u32 = 128;
-const MAX_MEMORY_MIB: u32 = 65_536;
+const MAX_MEMORY_MIB: u32 = u32::MAX;
 const DEFAULT_MEMORY_MIB: u32 = 2048;
 
 const RESERVED_MOUNT_PREFIXES: &[&str] = &[
@@ -87,8 +87,8 @@ pub struct Profile {
     pub name: String,
     pub command: Vec<String>,
     pub workdir: Option<PathBuf>,
-    pub vcpus: u8,          // default: 2, bounds: 1..=64
-    pub memory_mib: u32,    // default: 2048, bounds: 128..=65536
+    pub vcpus: u8,          // default: 2, bounds: 1..=255
+    pub memory_mib: u32,    // default: 2048, bounds: 128..=u32::MAX
     pub rootfs: RootfsMode, // default: HostFiltered
     pub home: Option<PathBuf>,
     pub mounts: Vec<MountSpec>,
@@ -137,6 +137,60 @@ impl Profile {
             user_themes: false,
             xwayland: false,
         }
+    }
+}
+
+/// Tracks which resource fields were explicitly set in a KDL profile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExplicitProfileFields {
+    pub vcpus: bool,
+    pub memory_mib: bool,
+}
+
+/// Returns the host's available logical CPU count, clamped to `1..=255` (fallback `2`).
+pub fn host_vcpus() -> u8 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(usize::from(MIN_VCPUS), usize::from(MAX_VCPUS)) as u8)
+        .unwrap_or(DEFAULT_VCPUS)
+}
+
+/// Parses the `MemTotal:` line from `/proc/meminfo` (in KiB) into MiB, clamped to `128..=u32::MAX`.
+pub fn parse_meminfo_total_mib(meminfo: &str) -> Option<u32> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return Some(
+            (kib / 1024).clamp(u64::from(MIN_MEMORY_MIB), u64::from(MAX_MEMORY_MIB)) as u32,
+        );
+    }
+    None
+}
+
+/// Returns the host's total physical memory in MiB from `/proc/meminfo` (fallback `2048`).
+pub fn host_memory_mib() -> u32 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_meminfo_total_mib(&s))
+        .unwrap_or(DEFAULT_MEMORY_MIB)
+}
+
+/// Enables the full desktop stack on `profile` and defaults `vcpus`/`memory_mib` to host capacity unless explicitly overridden.
+pub fn apply_desktop_preset(profile: &mut Profile, vcpus_explicit: bool, memory_explicit: bool) {
+    profile.wayland = true;
+    profile.gpu = true;
+    profile.audio = true;
+    profile.open_uri = true;
+    profile.notifications = true;
+    profile.file_chooser = true;
+    profile.user_fonts = true;
+    profile.user_themes = true;
+    if !vcpus_explicit {
+        profile.vcpus = host_vcpus();
+    }
+    if !memory_explicit {
+        profile.memory_mib = host_memory_mib();
     }
 }
 
@@ -716,13 +770,17 @@ mod kdl_parser {
         Ok(())
     }
 
-    /// Parses a KDL v2 profile document into a `Profile` (allowing `command` to be omitted).
-    pub fn parse_profile_kdl(name: &str, input: &str) -> Result<Profile, ProfileError> {
+    /// Parses a KDL v2 profile document into a `Profile` and explicit-field flags (allowing `command` to be omitted).
+    pub fn parse_profile_kdl_with_explicit(
+        name: &str,
+        input: &str,
+    ) -> Result<(Profile, ExplicitProfileFields), ProfileError> {
         validate_profile_name(name)?;
         let doc =
             KdlDocument::parse_v2(input).map_err(|e| ProfileError::KdlParse(e.to_string()))?;
 
         let mut profile = Profile::with_defaults(name);
+        let mut desktop_enabled = false;
         let mut seen_singletons = BTreeSet::new();
         let mut seen_mount_targets = BTreeSet::new();
 
@@ -730,9 +788,9 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "home" | "network"
-                | "wayland" | "gpu" | "gpu-backend" | "clipboard" | "audio" | "microphone"
-                | "open-uri" | "notifications" | "file-chooser" | "user-fonts" | "user-themes"
-                | "xwayland" => {
+                | "desktop" | "wayland" | "gpu" | "gpu-backend" | "clipboard" | "audio"
+                | "microphone" | "open-uri" | "notifications" | "file-chooser" | "user-fonts"
+                | "user-themes" | "xwayland" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -801,6 +859,9 @@ mod kdl_parser {
                                     });
                                 }
                             };
+                        }
+                        "desktop" => {
+                            desktop_enabled = single_bool_arg(node, "desktop")?;
                         }
                         "wayland" => {
                             profile.wayland = single_bool_arg(node, "wayland")?;
@@ -885,12 +946,55 @@ mod kdl_parser {
             }
         }
 
-        Ok(profile)
+        if desktop_enabled {
+            if !seen_singletons.contains("wayland") {
+                profile.wayland = true;
+            }
+            if !seen_singletons.contains("gpu") {
+                profile.gpu = true;
+            }
+            if !seen_singletons.contains("audio") {
+                profile.audio = true;
+            }
+            if !seen_singletons.contains("open-uri") {
+                profile.open_uri = true;
+            }
+            if !seen_singletons.contains("notifications") {
+                profile.notifications = true;
+            }
+            if !seen_singletons.contains("file-chooser") {
+                profile.file_chooser = true;
+            }
+            if !seen_singletons.contains("user-fonts") {
+                profile.user_fonts = true;
+            }
+            if !seen_singletons.contains("user-themes") {
+                profile.user_themes = true;
+            }
+            if !seen_singletons.contains("vcpus") {
+                profile.vcpus = host_vcpus();
+            }
+            if !seen_singletons.contains("memory-mib") {
+                profile.memory_mib = host_memory_mib();
+            }
+        }
+
+        let explicit = ExplicitProfileFields {
+            vcpus: seen_singletons.contains("vcpus"),
+            memory_mib: seen_singletons.contains("memory-mib"),
+        };
+
+        Ok((profile, explicit))
+    }
+
+    /// Parses a KDL v2 profile document into a `Profile` (allowing `command` to be omitted).
+    pub fn parse_profile_kdl(name: &str, input: &str) -> Result<Profile, ProfileError> {
+        parse_profile_kdl_with_explicit(name, input).map(|(profile, _)| profile)
     }
 }
 
 #[cfg(feature = "kdl")]
-pub use kdl_parser::parse_profile_kdl;
+pub use kdl_parser::{parse_profile_kdl, parse_profile_kdl_with_explicit};
 
 #[cfg(test)]
 mod tests {
@@ -1051,9 +1155,9 @@ mod tests {
 
         for bad_bounds in [
             "vcpus 0",
-            "vcpus 65",
+            "vcpus 256",
             "memory-mib 127",
-            "memory-mib 65537",
+            "memory-mib 4294967296",
             "network \"bridged\"",
             "workdir \"relative/path\"",
             "workdir \"/workspace/../escape\"",
@@ -1406,5 +1510,75 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parse_meminfo_total_mib_parses_real_and_large_hosts() {
+        let normal = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\n";
+        assert_eq!(parse_meminfo_total_mib(normal), Some(16000));
+
+        // 128 GiB = 134_217_728 KiB = 131_072 MiB (no 64 GiB cap).
+        let large = "MemTotal:       134217728 kB\nMemAvailable:   120000000 kB\n";
+        assert_eq!(parse_meminfo_total_mib(large), Some(131_072));
+
+        // Below MIN_MEMORY_MIB clamps to 128.
+        let tiny = "MemTotal:          65536 kB\n";
+        assert_eq!(parse_meminfo_total_mib(tiny), Some(MIN_MEMORY_MIB));
+
+        assert_eq!(parse_meminfo_total_mib("MemFree: 1024 kB\n"), None);
+        assert_eq!(parse_meminfo_total_mib("MemTotal: not_a_number kB\n"), None);
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_desktop_preset_enables_stack_and_respects_explicit_overrides() {
+        let (desktop_only, explicit) = parse_profile_kdl_with_explicit("desk", "desktop #true\n")
+            .expect("desktop preset parses");
+        assert!(!explicit.vcpus);
+        assert!(!explicit.memory_mib);
+        assert!(desktop_only.wayland);
+        assert!(desktop_only.gpu);
+        assert!(desktop_only.audio);
+        assert!(desktop_only.open_uri);
+        assert!(desktop_only.notifications);
+        assert!(desktop_only.file_chooser);
+        assert!(desktop_only.user_fonts);
+        assert!(desktop_only.user_themes);
+        assert_eq!(desktop_only.vcpus, host_vcpus());
+        assert_eq!(desktop_only.memory_mib, host_memory_mib());
+
+        let (overridden, explicit_ov) = parse_profile_kdl_with_explicit(
+            "desk-ov",
+            r#"
+                desktop #true
+                vcpus 4
+                memory-mib 131072
+                audio #false
+            "#,
+        )
+        .expect("desktop preset with overrides parses");
+        assert!(explicit_ov.vcpus);
+        assert!(explicit_ov.memory_mib);
+        assert_eq!(overridden.vcpus, 4);
+        assert_eq!(overridden.memory_mib, 131_072);
+        assert!(!overridden.audio);
+        assert!(overridden.wayland);
+        assert!(overridden.gpu);
+        assert!(overridden.open_uri);
+        assert!(overridden.notifications);
+        assert!(overridden.file_chooser);
+        assert!(overridden.user_fonts);
+        assert!(overridden.user_themes);
+
+        let dup = parse_profile_kdl("p", "desktop #true\ndesktop #false").unwrap_err();
+        assert!(matches!(dup, ProfileError::DuplicateDirective(ref d) if d == "desktop"));
+
+        for bad in ["desktop \"true\"", "desktop 1", "desktop", "desktop #true #false", "desktop #true { child 1; }"] {
+            let err = parse_profile_kdl("p", bad).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::InvalidValue { field: "desktop", .. }),
+                "expected InvalidValue for `{bad}`, got {err:?}"
+            );
+        }
     }
 }

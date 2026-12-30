@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    ClipboardPolicy, GpuBackend, NetworkMode, Profile, ProfileError, SANDBOX_HOME, SessionInfo,
-    VmmLaunchSpec, default_home_dir, default_profile_path, default_runtime_dir, default_state_dir,
-    parse_mount_arg, parse_profile_kdl, profile_audio_path, profile_grants_dir, profile_log_path,
+    ClipboardPolicy, ExplicitProfileFields, GpuBackend, NetworkMode, Profile, ProfileError,
+    SANDBOX_HOME, SessionInfo, VmmLaunchSpec, apply_desktop_preset, default_home_dir,
+    default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
+    parse_profile_kdl_with_explicit, profile_audio_path, profile_grants_dir, profile_log_path,
     profile_passt_path, profile_portal_path, profile_proxy_path, profile_socket_path,
     profile_vsock_path, profile_wayland_path, validate_normalized_abs_path, validate_profile,
     validate_profile_name,
@@ -131,11 +132,11 @@ struct RunArgs {
     #[arg(long, value_name = "PATH")]
     workdir: Option<PathBuf>,
 
-    /// Number of vCPUs (1..=64).
+    /// Number of vCPUs (1..=255).
     #[arg(long, value_name = "N")]
     vcpus: Option<u8>,
 
-    /// Guest memory in MiB (128..=65536).
+    /// Guest memory in MiB (>= 128).
     #[arg(long, value_name = "MIB")]
     memory: Option<u32>,
 
@@ -146,6 +147,10 @@ struct RunArgs {
     /// Allowlisted host or `*.domain` pattern for `--net allowlist` (repeatable).
     #[arg(long = "allow-host", value_name = "PATTERN")]
     allow_hosts: Vec<String>,
+
+    /// Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes) with host CPU/RAM defaults.
+    #[arg(long)]
+    desktop: bool,
 
     /// Enable sandboxed Wayland display forwarding (wp_security_context_v1 + virtio-gpu).
     #[arg(long)]
@@ -324,12 +329,14 @@ fn resolve_binary(
     )))
 }
 
-fn load_or_synthesize_profile(args: &RunArgs) -> Result<Profile, SupervisorError> {
+fn load_or_synthesize_profile(
+    args: &RunArgs,
+) -> Result<(Profile, ExplicitProfileFields), SupervisorError> {
     validate_profile_name(&args.profile)?;
     let profile_path = default_profile_path(&args.profile)?;
 
     match fs::read_to_string(&profile_path) {
-        Ok(contents) => Ok(parse_profile_kdl(&args.profile, &contents)?),
+        Ok(contents) => Ok(parse_profile_kdl_with_explicit(&args.profile, &contents)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if args.cmd.is_empty() {
                 return Err(SupervisorError::Io {
@@ -340,7 +347,10 @@ fn load_or_synthesize_profile(args: &RunArgs) -> Result<Profile, SupervisorError
                     source: err,
                 });
             }
-            Ok(Profile::with_defaults(&args.profile))
+            Ok((
+                Profile::with_defaults(&args.profile),
+                ExplicitProfileFields::default(),
+            ))
         }
         Err(err) => Err(SupervisorError::Io {
             context: format!("read profile `{}`", profile_path.display()),
@@ -556,7 +566,8 @@ fn spawn_detached_supervisor(
 }
 
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
-    let passed_boot_overrides = args.vcpus.is_some()
+    let passed_boot_overrides = args.desktop
+        || args.vcpus.is_some()
         || args.memory.is_some()
         || !args.mounts.is_empty()
         || args.net.is_some()
@@ -573,7 +584,15 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.user_fonts
         || args.user_themes
         || args.xwayland;
-    let mut profile = load_or_synthesize_profile(&args)?;
+    let (mut profile, explicit) = load_or_synthesize_profile(&args)?;
+
+    if args.desktop {
+        apply_desktop_preset(
+            &mut profile,
+            explicit.vcpus || args.vcpus.is_some(),
+            explicit.memory_mib || args.memory.is_some(),
+        );
+    }
 
     for raw_mount in &args.mounts {
         profile.mounts.push(parse_mount_arg(raw_mount)?);
@@ -647,7 +666,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
+                "note: attaching to running session `{}`; --desktop/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland apply only on initial VM boot",
                 profile.name
             );
         }
@@ -958,6 +977,17 @@ mod tests {
             Some(PathBuf::from("/usr/libexec/microbox-portal"))
         );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
+        assert!(!args.desktop);
+
+        let desktop_cli =
+            Cli::try_parse_from(["microbox", "run", "gui", "--desktop", "--", "firefox"])
+                .expect("parse run --desktop");
+        let Commands::Run(desktop_args) = desktop_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(desktop_args.desktop);
+        assert_eq!(desktop_args.profile, "gui");
+        assert_eq!(desktop_args.cmd, vec!["firefox"]);
     }
 
     #[test]
