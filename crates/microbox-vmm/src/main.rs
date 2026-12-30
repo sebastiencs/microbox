@@ -63,9 +63,9 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
 }
 
 fn read_launch_spec(fd: RawFd) -> Result<VmmLaunchSpec, VmmError> {
-    if fd < 0 {
+    if fd < 3 {
         return Err(VmmError::Validation(format!(
-            "invalid --spec-fd `{fd}`: must be non-negative"
+            "invalid --spec-fd `{fd}`: must be >= 3"
         )));
     }
     // SAFETY: `--spec-fd` is passed as an open inherited file descriptor from the supervisor.
@@ -236,5 +236,15 @@ mod tests {
             fixed_owner: None,
         });
         assert!(validate_vmm_launch_spec(&duplicate_tag).is_err());
+    }
+
+    #[test]
+    fn read_launch_spec_rejects_negative_and_stdio_fds() {
+        for fd in [-1, 0, 1, 2] {
+            assert!(
+                matches!(read_launch_spec(fd), Err(VmmError::Validation(_))),
+                "expected Validation error for fd {fd}"
+            );
+        }
     }
 }

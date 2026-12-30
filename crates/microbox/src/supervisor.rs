@@ -108,21 +108,53 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Ensures `home_dir` exists and returns its persistent 32-hex-char `.microbox-machine-id`,
-/// generating one from `/dev/urandom` and writing it atomically with mode `0o600` if absent or invalid.
-pub fn ensure_machine_id(home_dir: &Path) -> Result<String, SupervisorError> {
-    fs::create_dir_all(home_dir)
-        .map_err(|e| io_err(format!("create home directory `{}`", home_dir.display()), e))?;
+fn remove_if_exists(path: &Path) -> Result<(), SupervisorError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err(
+            format!("remove stale machine-id `{}`", path.display()),
+            err,
+        )),
+    }
+}
 
-    let id_path = home_dir.join(".microbox-machine-id");
-    match fs::read_to_string(&id_path) {
-        Ok(contents) => {
-            let trimmed = contents.trim();
-            if is_valid_machine_id(trimmed) {
-                return Ok(trimmed.to_string());
+/// Ensures `state_dir` exists and returns its persistent 32-hex-char `machine-id`,
+/// generating one from `/dev/urandom` and writing it atomically with mode `0o600` if absent or invalid.
+pub fn ensure_machine_id(state_dir: &Path) -> Result<String, SupervisorError> {
+    fs::create_dir_all(state_dir).map_err(|e| {
+        io_err(
+            format!("create state directory `{}`", state_dir.display()),
+            e,
+        )
+    })?;
+
+    let id_path = state_dir.join("machine-id");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&id_path)
+    {
+        Ok(file) => {
+            let meta = file
+                .metadata()
+                .map_err(|e| io_err(format!("stat machine-id `{}`", id_path.display()), e))?;
+            if meta.file_type().is_file() {
+                let mut contents = String::new();
+                // Bound read to 64 bytes to prevent unbounded allocation on adversarial files.
+                if file.take(64).read_to_string(&mut contents).is_ok() {
+                    let trimmed = contents.trim();
+                    if is_valid_machine_id(trimmed) {
+                        return Ok(trimmed.to_string());
+                    }
+                }
             }
+            remove_if_exists(&id_path)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            remove_if_exists(&id_path)?;
+        }
         Err(err) => {
             return Err(io_err(
                 format!("read machine-id `{}`", id_path.display()),
@@ -131,19 +163,24 @@ pub fn ensure_machine_id(home_dir: &Path) -> Result<String, SupervisorError> {
         }
     }
 
-    let mut entropy = [0u8; 16];
+    let mut entropy = [0u8; 24];
     let mut urandom = File::open("/dev/urandom").map_err(|e| io_err("open /dev/urandom", e))?;
     urandom
         .read_exact(&mut entropy)
         .map_err(|e| io_err("read /dev/urandom", e))?;
-    let machine_id = encode_lower_hex(&entropy);
+    let machine_id = encode_lower_hex(&entropy[..16]);
+    let tmp_suffix = encode_lower_hex(&entropy[16..]);
 
-    let tmp_path = home_dir.join(format!(".microbox-machine-id.tmp.{}", std::process::id()));
+    let tmp_path = state_dir.join(format!(
+        ".machine-id.tmp.{}.{}",
+        std::process::id(),
+        tmp_suffix
+    ));
     let mut tmp_file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp_path)
         .map_err(|e| {
             io_err(
@@ -395,6 +432,7 @@ fn create_spec_memfd(spec: &VmmLaunchSpec) -> Result<OwnedFd, SupervisorError> {
 /// reaps the child process, and returns its exit code (or `128 + signal`).
 pub fn spawn_and_wait_vmm(vmm_bin: &Path, spec: &VmmLaunchSpec) -> Result<i32, SupervisorError> {
     let memfd = create_spec_memfd(spec)?;
+    let sig_guard = SignalForwardGuard::install()?;
 
     let mut cmd = Command::new(vmm_bin);
     cmd.arg("--spec-fd")
@@ -407,12 +445,11 @@ pub fn spawn_and_wait_vmm(vmm_bin: &Path, spec: &VmmLaunchSpec) -> Result<i32, S
         .spawn()
         .map_err(|e| io_err(format!("spawn `{}`", vmm_bin.display()), e))?;
 
-    // Close the parent copy of the memfd now that the child inherited it.
-    drop(memfd);
-
     let child_pid = i32::try_from(child.id()).unwrap_or(0);
     CHILD_PID.store(child_pid, Ordering::Release);
-    let sig_guard = SignalForwardGuard::install()?;
+
+    // Close the parent copy of the memfd now that the child inherited it.
+    drop(memfd);
 
     let status = child
         .wait()
@@ -501,12 +538,12 @@ mod tests {
     #[test]
     fn ensure_machine_id_creates_persists_and_validates_32_hex() {
         let dir = TempDir::new("machine-id");
-        let home = dir.path().join("home-profile");
+        let state = dir.path().join("state-profile");
 
-        let first = ensure_machine_id(&home).expect("create machine-id");
+        let first = ensure_machine_id(&state).expect("create machine-id");
         assert!(is_valid_machine_id(&first));
 
-        let id_path = home.join(".microbox-machine-id");
+        let id_path = state.join("machine-id");
         let mode = fs::metadata(&id_path)
             .expect("metadata")
             .permissions()
@@ -514,14 +551,42 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
 
-        let second = ensure_machine_id(&home).expect("reload persisted machine-id");
+        let second = ensure_machine_id(&state).expect("reload persisted machine-id");
         assert_eq!(second, first);
 
         // Corrupt the persisted file and confirm it gets regenerated with valid 32-hex.
         fs::write(&id_path, "INVALID_SHORT_ID\n").expect("overwrite corrupt id");
-        let regenerated = ensure_machine_id(&home).expect("regenerate corrupt machine-id");
+        let regenerated = ensure_machine_id(&state).expect("regenerate corrupt machine-id");
         assert!(is_valid_machine_id(&regenerated));
         assert_ne!(regenerated, "INVALID_SHORT_ID");
+    }
+
+    #[test]
+    fn ensure_machine_id_does_not_follow_preplanted_symlink_and_replaces_it() {
+        let dir = TempDir::new("machine-id-symlink");
+        let state = dir.path().join("state-profile");
+        fs::create_dir_all(&state).expect("create state dir");
+
+        let target = dir.path().join("target-machine-id");
+        let target_contents = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        fs::write(&target, target_contents).expect("write dummy target");
+
+        let id_path = state.join("machine-id");
+        std::os::unix::fs::symlink(&target, &id_path).expect("plant symlink");
+
+        let generated = ensure_machine_id(&state).expect("replace symlinked machine-id");
+        assert!(is_valid_machine_id(&generated));
+        assert_ne!(generated, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        let meta = fs::symlink_metadata(&id_path).expect("symlink_metadata");
+        assert!(
+            meta.file_type().is_file(),
+            "machine-id must be a regular file, not a symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("read target"),
+            target_contents
+        );
     }
 
     #[test]

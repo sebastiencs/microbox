@@ -301,7 +301,11 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     if child_pid == 0 {
         // Post-fork child: perform zero heap allocations and exit via libc::_exit on failure.
         if unsafe { libc::chdir(workdir_cstr.as_ptr()) } != 0 {
-            unsafe { libc::_exit(125) };
+            const MSG: &[u8] = b"microbox-init: chdir failed\n";
+            unsafe {
+                let _ = libc::write(libc::STDERR_FILENO, MSG.as_ptr().cast(), MSG.len());
+                libc::_exit(125);
+            }
         }
         let gid = cfg.gid as libc::gid_t;
         let uid = cfg.uid as libc::uid_t;

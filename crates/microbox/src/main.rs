@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    NetworkMode, Profile, default_home_dir, default_profile_path, parse_mount_arg,
-    parse_profile_kdl, validate_profile, validate_profile_name,
+    NetworkMode, Profile, default_home_dir, default_profile_path, default_state_dir,
+    parse_mount_arg, parse_profile_kdl, validate_profile, validate_profile_name,
 };
 
 use crate::supervisor::{
@@ -190,7 +190,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         Some(ref dir) => dir.clone(),
         None => default_home_dir(&profile.name)?,
     };
-    let machine_id = ensure_machine_id(&home_dir)?;
+    fs::create_dir_all(&home_dir).map_err(|e| SupervisorError::Io {
+        context: format!("create home directory `{}`", home_dir.display()),
+        source: e,
+    })?;
+    let state_dir = default_state_dir(&profile.name)?;
+    let machine_id = ensure_machine_id(&state_dir)?;
     let host_etc = probe_host_etc();
     let host_tz = probe_host_timezone_link();
 

@@ -97,12 +97,18 @@ impl Profile {
     }
 }
 
-/// Validates that `name` is non-empty, not `.` or `..`, and contains only `[a-zA-Z0-9._-]`.
+/// Validates that `name` is non-empty, at most 64 bytes, not `.` or `..`, and contains only `[a-zA-Z0-9._-]`.
 pub fn validate_profile_name(name: &str) -> Result<(), ProfileError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(ProfileError::InvalidValue {
             field: "name",
             reason: "profile name must not be empty, `.`, or `..`".to_string(),
+        });
+    }
+    if name.len() > 64 {
+        return Err(ProfileError::InvalidValue {
+            field: "name",
+            reason: "profile name must be at most 64 characters".to_string(),
         });
     }
     if !name
@@ -124,13 +130,17 @@ fn validate_normalized_abs_path(path: &Path, field: &'static str) -> Result<(), 
             reason: format!("path `{}` must be absolute", path.display()),
         });
     }
-    for component in path.components() {
-        if matches!(component, Component::CurDir | Component::ParentDir) {
-            return Err(ProfileError::InvalidValue {
-                field,
-                reason: format!("path `{}` must not contain `.` or `..`", path.display()),
-            });
-        }
+    if path
+        .to_str()
+        .is_some_and(|s| s.split('/').any(|seg| seg == "." || seg == ".."))
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(ProfileError::InvalidValue {
+            field,
+            reason: format!("path `{}` must not contain `.` or `..`", path.display()),
+        });
     }
     Ok(())
 }
@@ -138,6 +148,7 @@ fn validate_normalized_abs_path(path: &Path, field: &'static str) -> Result<(), 
 fn validate_guest_mount_target(guest: &Path) -> Result<(), ProfileError> {
     validate_normalized_abs_path(guest, "mount.guest")?;
     if guest == Path::new("/")
+        || guest == Path::new("/home")
         || guest == Path::new(SANDBOX_HOME)
         || RESERVED_MOUNT_PREFIXES.iter().any(|p| guest.starts_with(p))
     {
@@ -276,22 +287,29 @@ pub fn default_profile_path(name: &str) -> Result<PathBuf, ProfileError> {
         .join(format!("{name}.kdl")))
 }
 
+fn xdg_data_root() -> Result<PathBuf, ProfileError> {
+    match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(home) => Ok(PathBuf::from(home).join(".local").join("share")),
+            None => Err(ProfileError::InvalidValue {
+                field: "XDG_DATA_HOME",
+                reason: "neither XDG_DATA_HOME nor HOME is set".to_string(),
+            }),
+        },
+    }
+}
+
 /// Returns the default persistent fake `$HOME` directory under `$XDG_DATA_HOME` or `$HOME/.local/share`.
 pub fn default_home_dir(name: &str) -> Result<PathBuf, ProfileError> {
     validate_profile_name(name)?;
-    let data_root = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            Some(home) => PathBuf::from(home).join(".local").join("share"),
-            None => {
-                return Err(ProfileError::InvalidValue {
-                    field: "XDG_DATA_HOME",
-                    reason: "neither XDG_DATA_HOME nor HOME is set".to_string(),
-                });
-            }
-        },
-    };
-    Ok(data_root.join("microbox").join("homes").join(name))
+    Ok(xdg_data_root()?.join("microbox").join("homes").join(name))
+}
+
+/// Returns the default host-only profile state directory under `$XDG_DATA_HOME` or `$HOME/.local/share`.
+pub fn default_state_dir(name: &str) -> Result<PathBuf, ProfileError> {
+    validate_profile_name(name)?;
+    Ok(xdg_data_root()?.join("microbox").join("state").join(name))
 }
 
 #[cfg(feature = "kdl")]
@@ -714,6 +732,7 @@ mod tests {
             "network \"bridged\"",
             "workdir \"relative/path\"",
             "workdir \"/workspace/../escape\"",
+            "workdir \"/workspace/./sub\"",
         ] {
             let err = parse_profile_kdl("p", bad_bounds).unwrap_err();
             assert!(
@@ -757,6 +776,7 @@ mod tests {
             "/run",
             "/newroot",
             "/oldroot",
+            "/home",
             "/home/sandbox",
         ] {
             let spec = format!("/tmp/host:{reserved}");
@@ -769,6 +789,10 @@ mod tests {
 
         assert!(matches!(
             parse_mount_arg("/tmp/host:/workspace/../etc"),
+            Err(ProfileError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse_mount_arg("/tmp/host:/workspace/./sub"),
             Err(ProfileError::InvalidValue { .. })
         ));
         assert!(matches!(
@@ -812,10 +836,13 @@ mod tests {
         assert!(validate_profile_name(".").is_err());
         assert!(validate_profile_name("..").is_err());
         assert!(validate_profile_name("foo/bar").is_err());
+        assert!(validate_profile_name(&"a".repeat(65)).is_err());
+        assert!(validate_profile_name(&"a".repeat(64)).is_ok());
         assert!(validate_profile_name("valid_name-1.0").is_ok());
 
         assert!(default_profile_path("../escape").is_err());
         assert!(default_home_dir("../escape").is_err());
+        assert!(default_state_dir("../escape").is_err());
         if std::env::var_os("XDG_CONFIG_HOME").is_some() || std::env::var_os("HOME").is_some() {
             let p = default_profile_path("dev").expect("default_profile_path");
             assert!(p.ends_with("microbox/profiles/dev.kdl"));
@@ -823,6 +850,8 @@ mod tests {
         if std::env::var_os("XDG_DATA_HOME").is_some() || std::env::var_os("HOME").is_some() {
             let h = default_home_dir("dev").expect("default_home_dir");
             assert!(h.ends_with("microbox/homes/dev"));
+            let s = default_state_dir("dev").expect("default_state_dir");
+            assert!(s.ends_with("microbox/state/dev"));
         }
     }
 }
