@@ -956,6 +956,23 @@ fn dbus_notify(
     }
 }
 
+fn dbus_close_notification(id: u32) -> Result<(), String> {
+    let mut client = BlockingClient::connect_session(DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|e| format!("connect session D-Bus: {e}"))?;
+    let msg = Message::method_call(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "CloseNotification",
+    )
+    .arg(id);
+
+    client
+        .call(msg, &[], DBUS_PORTAL_CALL_TIMEOUT)
+        .map_err(|e| format!("D-Bus CloseNotification failed: {e}"))?;
+    Ok(())
+}
+
 fn dbus_file_chooser(
     is_save: bool,
     title: &str,
@@ -1236,6 +1253,45 @@ fn handle_portal_request(
                 Some(id) => PortalResponse::NotificationId { id },
                 None => err_resp(format!("unexpected gdbus Notify output: {}", stdout.trim())),
             }
+        }
+        PortalRequest::CloseNotification { id } => {
+            if !cfg.notifications {
+                return err_resp("notifications bridge is disabled");
+            }
+            if bins.prefer_dbus {
+                return match dbus_close_notification(id) {
+                    Ok(()) => PortalResponse::Ok,
+                    Err(msg) => err_resp(msg),
+                };
+            }
+            let output = match Command::new(&bins.gdbus)
+                .arg("call")
+                .arg("--session")
+                .arg("--dest")
+                .arg("org.freedesktop.Notifications")
+                .arg("--object-path")
+                .arg("/org/freedesktop/Notifications")
+                .arg("--method")
+                .arg("org.freedesktop.Notifications.CloseNotification")
+                .arg("--")
+                .arg(format!("uint32 {id}"))
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(output) => output,
+                Err(err) => {
+                    return err_resp(format!("run `{}`: {err}", bins.gdbus.display()));
+                }
+            };
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return err_resp(format!(
+                    "gdbus CloseNotification failed ({}): {}",
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+            PortalResponse::Ok
         }
         PortalRequest::OpenFile { title, multiple } => {
             if !cfg.file_chooser {
@@ -1796,6 +1852,7 @@ mod tests {
                 replaces_id: 0,
                 expire_timeout_ms: -1,
             },
+            PortalRequest::CloseNotification { id: 77 },
             PortalRequest::OpenFile {
                 title: "Open".to_string(),
                 multiple: false,
@@ -1901,6 +1958,14 @@ mod tests {
         assert!(lines.contains(&"'[microbox:work] Hello'"));
         assert!(lines.contains(&"'Line1\\nLine2'"));
         assert!(lines.contains(&"int32 -1"));
+
+        let close_resp = roundtrip_portal(&mut client2, &PortalRequest::CloseNotification { id: 77 });
+        assert_eq!(close_resp, PortalResponse::Ok);
+        let close_logged = fs::read_to_string(&argv_log).unwrap();
+        let close_lines: Vec<&str> = close_logged.lines().collect();
+        assert!(close_lines.contains(&"org.freedesktop.Notifications.CloseNotification"));
+        assert!(close_lines.contains(&"--"));
+        assert!(close_lines.contains(&"uint32 77"));
 
         let open_resp = roundtrip_portal(
             &mut client2,

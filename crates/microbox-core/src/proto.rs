@@ -120,6 +120,9 @@ pub enum PortalRequest {
         #[serde(default)]
         expire_timeout_ms: i32,
     },
+    CloseNotification {
+        id: u32,
+    },
     OpenFile {
         title: String,
         #[serde(default)]
@@ -407,6 +410,7 @@ mod tests {
                 replaces_id: 42,
                 expire_timeout_ms: -1,
             },
+            PortalRequest::CloseNotification { id: 42 },
             PortalRequest::OpenFile {
                 title: "Select file".to_string(),
                 multiple: true,

@@ -41,6 +41,7 @@ struct PortalState {
     cmd_tx: CommandSender<PortalCommand>,
     portal_sock: PathBuf,
     pub settings: SettingsStore,
+    portal_notifications: BTreeMap<String, u32>,
 }
 
 impl RunnerState for PortalState {
@@ -59,6 +60,15 @@ enum PortalCommand {
     NotifyDone {
         req_id: u64,
         result: Result<u32, String>,
+    },
+    PortalNotifyDone {
+        req_id: u64,
+        notif_key: String,
+        result: Result<u32, String>,
+    },
+    CloseNotificationDone {
+        req_id: u64,
+        result: Result<(), String>,
     },
     EmitPortalResponse {
         handle_path: String,
@@ -156,6 +166,42 @@ impl Model for PortalAppModel {
                 if let Some(handle) = state.pending_replies.remove(&req_id) {
                     match result {
                         Ok(id) => handle.reply(dispatcher, vec![Value::Uint32(id)]),
+                        Err(message) => handle.error(dispatcher, ERR_FAILED, message),
+                    }
+                }
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::PortalNotifyDone {
+                req_id,
+                notif_key,
+                result,
+            }) => {
+                let handle = state.pending_replies.remove(&req_id);
+                match result {
+                    Ok(host_id) => {
+                        if state.portal_notifications.len() >= 256
+                            && !state.portal_notifications.contains_key(&notif_key)
+                        {
+                            state.portal_notifications.clear();
+                        }
+                        state.portal_notifications.insert(notif_key, host_id);
+                        if let Some(handle) = handle {
+                            handle.reply(dispatcher, Vec::new());
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(handle) = handle {
+                            handle.error(dispatcher, ERR_FAILED, message);
+                        }
+                    }
+                }
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::CloseNotificationDone {
+                req_id,
+                result,
+            }) => {
+                if let Some(handle) = state.pending_replies.remove(&req_id) {
+                    match result {
+                        Ok(()) => handle.reply(dispatcher, Vec::new()),
                         Err(message) => handle.error(dispatcher, ERR_FAILED, message),
                     }
                 }
@@ -495,6 +541,161 @@ fn build_request_handle_path(sender: Option<&str>, options: &[Value], seq: u64) 
     format!("/org/freedesktop/portal/desktop/request/{sender_clean}/{token_clean}")
 }
 
+fn spawn_close_notification(
+    state: &mut PortalState,
+    ctx: &mut CallContext<'_, PortalState>,
+    id: u32,
+) -> CallOutcome {
+    let Some(handle) = ctx.defer_reply() else {
+        return CallOutcome::Error {
+            name: ERR_FAILED.to_string(),
+            message: "reply already deferred".to_string(),
+        };
+    };
+
+    let req_id = state.alloc_seq();
+    state.pending_replies.insert(req_id, handle);
+
+    let sock = state.portal_sock.clone();
+    let cmd_tx = state.cmd_tx.clone();
+    let req = PortalRequest::CloseNotification { id };
+
+    std::thread::spawn(move || {
+        let result = match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
+            Ok((PortalResponse::Ok, _)) => Ok(()),
+            Ok((PortalResponse::Error { message }, _)) => Err(message),
+            Ok((other, _)) => Err(format!("unexpected portal response: {other:?}")),
+            Err(err) => Err(err),
+        };
+        let _ = cmd_tx.send(PortalCommand::CloseNotificationDone { req_id, result });
+    });
+
+    CallOutcome::Deferred
+}
+
+fn extract_portal_notification_fields(items: &[Value]) -> (String, String) {
+    let summary = match find_option(items, "title") {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let body = match find_option(items, "body") {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    (summary, body)
+}
+
+struct PortalNotificationHandler;
+
+impl InterfaceHandler<PortalState> for PortalNotificationHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalState,
+        ctx: &mut CallContext<'_, PortalState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "AddNotification" => {
+                let mut iter = args.into_iter();
+                let (Some(Value::String(id)), Some(Value::Array { elem_sig, items }), None) =
+                    (iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "AddNotification expects (sa{sv})".to_string(),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "AddNotification notification must have signature a{sv}"
+                            .to_string(),
+                    };
+                }
+
+                let (summary, body) = extract_portal_notification_fields(&items);
+                let replaces_id = state.portal_notifications.get(&id).copied().unwrap_or(0);
+
+                let Some(handle) = ctx.defer_reply() else {
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.to_string(),
+                        message: "reply already deferred".to_string(),
+                    };
+                };
+
+                let req_id = state.alloc_seq();
+                state.pending_replies.insert(req_id, handle);
+
+                let sock = state.portal_sock.clone();
+                let cmd_tx = state.cmd_tx.clone();
+                let req = PortalRequest::Notify {
+                    app_name: "microbox".to_string(),
+                    summary,
+                    body,
+                    replaces_id,
+                    expire_timeout_ms: -1,
+                };
+
+                std::thread::spawn(move || {
+                    let result = match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
+                        Ok((PortalResponse::NotificationId { id }, _)) => Ok(id),
+                        Ok((PortalResponse::Error { message }, _)) => Err(message),
+                        Ok((other, _)) => Err(format!("unexpected portal response: {other:?}")),
+                        Err(err) => Err(err),
+                    };
+                    let _ = cmd_tx.send(PortalCommand::PortalNotifyDone {
+                        req_id,
+                        notif_key: id,
+                        result,
+                    });
+                });
+
+                CallOutcome::Deferred
+            }
+            "RemoveNotification" => {
+                let [Value::String(id)] = args.as_slice() else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "RemoveNotification expects (s id)".to_string(),
+                    };
+                };
+                let Some(host_id) = state.portal_notifications.remove(id) else {
+                    return CallOutcome::Reply(Vec::new());
+                };
+                spawn_close_notification(state, ctx, host_id)
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
+    fn get_property(&self, _state: &PortalState, name: &str) -> Result<Value, PropertyError> {
+        if name == "version" {
+            Ok(Value::Uint32(1))
+        } else {
+            Err(PropertyError::UnknownProperty)
+        }
+    }
+
+    fn get_all_properties(&self, _state: &PortalState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(1))])
+    }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(
+            "    <method name=\"AddNotification\">\n\
+                  <arg name=\"id\" type=\"s\" direction=\"in\"/>\n\
+                  <arg name=\"notification\" type=\"a{sv}\" direction=\"in\"/>\n\
+                </method>\n\
+                <method name=\"RemoveNotification\">\n\
+                  <arg name=\"id\" type=\"s\" direction=\"in\"/>\n\
+                </method>\n\
+                <property name=\"version\" type=\"u\" access=\"read\"/>",
+        )
+    }
+}
+
 struct NotificationsHandler;
 
 impl InterfaceHandler<PortalState> for NotificationsHandler {
@@ -531,13 +732,13 @@ impl InterfaceHandler<PortalState> for NotificationsHandler {
                 ])
             }
             "CloseNotification" => {
-                let [Value::Uint32(_)] = args.as_slice() else {
+                let [Value::Uint32(id)] = args.as_slice() else {
                     return CallOutcome::Error {
                         name: ERR_INVALID_ARGS.to_string(),
                         message: "CloseNotification expects (u id)".to_string(),
                     };
                 };
-                CallOutcome::Reply(Vec::new())
+                spawn_close_notification(state, ctx, *id)
             }
             "Notify" => {
                 let mut iter = args.into_iter();
@@ -979,6 +1180,11 @@ fn run() -> Result<(), String> {
             "org.freedesktop.Notifications",
             NotificationsHandler,
         );
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Notification",
+            PortalNotificationHandler,
+        );
     }
 
     let mut names = vec!["org.freedesktop.portal.Desktop"];
@@ -1000,6 +1206,7 @@ fn run() -> Result<(), String> {
         cmd_tx: cmd_tx.clone(),
         portal_sock: args.portal_sock.clone(),
         settings: SettingsStore::from_theme(theme.as_ref()),
+        portal_notifications: BTreeMap::new(),
     };
 
     let mut runner = Runner::with_state(state);
@@ -1281,5 +1488,63 @@ mod tests {
         assert!((*r - 1.0).abs() < 1e-9);
         assert!((*g - (32768.0 / 65535.0)).abs() < 1e-9);
         assert!((*b - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn portal_notification_handler_version_and_field_extraction() {
+        let (cmd_tx, _bridge) = command_bridge::<PortalState, PortalCommand>(
+            Redispatcher::to::<PortalAppModel>(PortalAppAction::WorkerCommand),
+        )
+        .expect("create command bridge");
+        let state = PortalState {
+            pending_replies: BTreeMap::new(),
+            next_seq: 1,
+            cmd_tx,
+            portal_sock: PathBuf::from("/tmp/portal.sock"),
+            settings: SettingsStore::from_theme(None),
+            portal_notifications: BTreeMap::new(),
+        };
+
+        let handler = PortalNotificationHandler;
+        assert_eq!(
+            handler.get_property(&state, "version"),
+            Ok(Value::Uint32(1))
+        );
+        assert_eq!(
+            handler.get_property(&state, "unknown"),
+            Err(PropertyError::UnknownProperty)
+        );
+        assert_eq!(
+            handler.get_all_properties(&state),
+            BTreeMap::from([("version".to_string(), Value::Uint32(1))])
+        );
+
+        let items = vec![
+            Value::DictEntry(
+                Box::new(Value::String("title".to_string())),
+                Box::new(Value::Variant(Box::new(Value::String(
+                    "Build finished".to_string(),
+                )))),
+            ),
+            Value::DictEntry(
+                Box::new(Value::String("body".to_string())),
+                Box::new(Value::Variant(Box::new(Value::String(
+                    "All tests passed".to_string(),
+                )))),
+            ),
+        ];
+        assert_eq!(
+            extract_portal_notification_fields(&items),
+            ("Build finished".to_string(), "All tests passed".to_string())
+        );
+
+        let missing_items = vec![Value::DictEntry(
+            Box::new(Value::String("title".to_string())),
+            Box::new(Value::Variant(Box::new(Value::Uint32(123)))),
+        )];
+        assert_eq!(
+            extract_portal_notification_fields(&missing_items),
+            (String::new(), String::new())
+        );
     }
 }
