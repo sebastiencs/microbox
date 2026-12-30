@@ -92,6 +92,20 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         }
     }
 
+    if spec.guest_config.wayland {
+        if spec.wayland_socket.is_none() || spec.wl_proxy_binary_path.is_none() {
+            return Err(
+                "wayland_socket and wl_proxy_binary_path must be set when wayland is enabled"
+                    .to_string(),
+            );
+        }
+    } else if spec.wayland_socket.is_some() || spec.wl_proxy_binary_path.is_some() {
+        return Err(
+            "wayland_socket and wl_proxy_binary_path must be unset when wayland is disabled"
+                .to_string(),
+        );
+    }
+
     Ok(())
 }
 
@@ -133,6 +147,11 @@ fn run(args: Args) -> Result<(), VmmError> {
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
+    let wl_proxy_bytes = spec
+        .wl_proxy_binary_path
+        .as_deref()
+        .map(std::fs::read)
+        .transpose()?;
     let config_bytes = serde_json::to_vec(&spec.guest_config)?;
 
     let stdin = std::io::stdin();
@@ -158,6 +177,9 @@ fn run(args: Args) -> Result<(), VmmError> {
     overlay.add_file(b"microbox-config.json", &config_bytes, 0o600, true)?;
     if let Some(ref cache_bytes) = ld_cache_bytes {
         overlay.add_file(b"microbox-ld.so.cache", cache_bytes, 0o644, true)?;
+    }
+    if let Some(ref proxy_bytes) = wl_proxy_bytes {
+        overlay.add_file(b"microbox-wl-proxy", proxy_bytes, 0o755, true)?;
     }
     overlay.set_exit_code_ioctl(true);
 
@@ -218,6 +240,12 @@ fn run(args: Args) -> Result<(), VmmError> {
             krun::NetFlags::empty(),
         )?;
         devices.add(net_dev);
+    }
+
+    if let Some(ref wl_sock) = spec.wayland_socket {
+        let mut gpu = krun::GpuDevice::new(krun::GpuCapset::CROSS_DOMAIN)?;
+        gpu.set_cross_domain_channel_path(krun::CrossDomainChannel::Wayland, Some(wl_sock))?;
+        devices.add(gpu);
     }
 
     let mut builder = krun::VmmBuilder::new();
@@ -407,6 +435,40 @@ mod tests {
         allowlist_valid.guest_config.network = allowlist_net;
         allowlist_valid.vsock_proxy_socket = Some(proxy_sock);
         assert!(validate_vmm_launch_spec(&allowlist_valid).is_ok());
+    }
+
+    #[test]
+    fn validate_vmm_launch_spec_enforces_wayland_invariants() {
+        let wl_sock = PathBuf::from("/tmp/test.wayland");
+        let wl_proxy = PathBuf::from("/usr/libexec/microbox-wl-proxy");
+
+        let mut disabled_with_socket = sample_spec();
+        disabled_with_socket.wayland_socket = Some(wl_sock.clone());
+        assert!(validate_vmm_launch_spec(&disabled_with_socket).is_err());
+
+        let mut disabled_with_proxy = sample_spec();
+        disabled_with_proxy.wl_proxy_binary_path = Some(wl_proxy.clone());
+        assert!(validate_vmm_launch_spec(&disabled_with_proxy).is_err());
+
+        let mut enabled_missing_both = sample_spec();
+        enabled_missing_both.guest_config.wayland = true;
+        assert!(validate_vmm_launch_spec(&enabled_missing_both).is_err());
+
+        let mut enabled_missing_proxy = sample_spec();
+        enabled_missing_proxy.guest_config.wayland = true;
+        enabled_missing_proxy.wayland_socket = Some(wl_sock.clone());
+        assert!(validate_vmm_launch_spec(&enabled_missing_proxy).is_err());
+
+        let mut enabled_missing_socket = sample_spec();
+        enabled_missing_socket.guest_config.wayland = true;
+        enabled_missing_socket.wl_proxy_binary_path = Some(wl_proxy.clone());
+        assert!(validate_vmm_launch_spec(&enabled_missing_socket).is_err());
+
+        let mut enabled_valid = sample_spec();
+        enabled_valid.guest_config.wayland = true;
+        enabled_valid.wayland_socket = Some(wl_sock);
+        enabled_valid.wl_proxy_binary_path = Some(wl_proxy);
+        assert!(validate_vmm_launch_spec(&enabled_valid).is_ok());
     }
 
     #[test]

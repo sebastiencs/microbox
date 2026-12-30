@@ -234,6 +234,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ffier"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faab99b0c8f19960b041f0721c9e0dca2e032e8930d1e4ea7c8eafebb85d595f"
+dependencies = [
+ "ffier-bridge",
+ "ffier-builtins",
+ "ffier-impl",
+ "ffier-rt",
+]
+
+[[package]]
+name = "ffier-bridge"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51924b669bfccb22db0e304e666a12fb1de742cbf725b4f84927885bad9c2fd4"
+dependencies = [
+ "ffier-rt",
+]
+
+[[package]]
+name = "ffier-builtins"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9282fde5de0d4304b672f34d5358017cb929e4a67d9cc3fd6d0be67f1647b474"
+dependencies = [
+ "ffier-impl",
+ "ffier-rt",
+]
+
+[[package]]
+name = "ffier-impl"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9b58f2b19b162a1cf128f1217db8d3e422ce6c2e6fc8c1b2787eff024e6b2fa"
+dependencies = [
+ "ffier-schema",
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "ffier-rt"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6b997a692b7db2b40bb71ed5303eae8bfac7116d404fadbed31c45d208a3eb1"
+
+[[package]]
+name = "ffier-schema"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12046b7d083709edf2b91d6c208c5c3705fe2208f12f5355f8633f8bce166a14"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -383,6 +453,7 @@ dependencies = [
  "crossbeam-channel",
  "imago",
  "krun-arch",
+ "krun-display",
  "krun-hvf",
  "krun-polly",
  "krun-utils",
@@ -395,11 +466,24 @@ dependencies = [
  "lru",
  "nix",
  "rand",
+ "rutabaga_gfx",
+ "thiserror 2.0.27",
  "virtio-bindings",
  "vm-fdt",
  "vm-memory",
  "vmm-sys-util",
  "windows-sys 0.61.2",
+ "zerocopy",
+]
+
+[[package]]
+name = "krun-display"
+version = "0.2.0-2.0.0"
+source = "git+https://github.com/containers/libkrun.git?rev=04d1f05277f7f14d3f2f1a9bcc8c85df5458e374#04d1f05277f7f14d3f2f1a9bcc8c85df5458e374"
+dependencies = [
+ "bitflags 2.13.3",
+ "ffier",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -503,6 +587,7 @@ dependencies = [
  "krun-arch-gen",
  "krun-cpuid",
  "krun-devices",
+ "krun-display",
  "krun-hvf",
  "krun-kernel",
  "krun-polly",
@@ -516,7 +601,7 @@ dependencies = [
  "log",
  "nix",
  "once_cell",
- "thiserror",
+ "thiserror 2.0.27",
  "vm-memory",
  "vmm-sys-util",
  "windows-sys 0.61.2",
@@ -543,6 +628,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -564,6 +655,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a73e2c2d89a95379363dcc3c623d9775d3b198f7c381291b665d6976a3828b8a"
 dependencies = [
  "hashbrown",
+]
+
+[[package]]
+name = "mach2"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
+
+[[package]]
+name = "magma-gpu"
+version = "0.1.91"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e18afe95d4966b78781c02551a84af97c97205220f7f7f4d3beab2284ea4d9"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "log",
+ "mach2",
+ "remain",
+ "rustix",
+ "thiserror 2.0.27",
+ "zerocopy",
 ]
 
 [[package]]
@@ -600,7 +713,7 @@ dependencies = [
  "libc",
  "microbox-core",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -610,7 +723,7 @@ dependencies = [
  "kdl",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -621,7 +734,7 @@ dependencies = [
  "libkrun",
  "microbox-core",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -783,12 +896,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "remain"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b297d1baead74bf76361e49ed016060bd829633361b68500d2e7ea3e66ab6a4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags 2.13.3",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rutabaga_gfx"
+version = "0.1.90"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "log",
+ "magma-gpu",
+ "pkg-config",
+ "remain",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "zerocopy",
 ]
 
 [[package]]
@@ -904,11 +1059,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.27",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -988,7 +1163,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b55e753c7725603745cb32b2287ef7ef3da05c03c7702cda3fa8abe25ae0465"
 dependencies = [
  "libc",
- "thiserror",
+ "thiserror 2.0.27",
  "winapi",
 ]
 

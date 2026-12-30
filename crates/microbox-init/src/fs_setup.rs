@@ -7,7 +7,8 @@ use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::path::Path;
 
 use microbox_core::{
-    GuestLaunchConfig, GuestMount, GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
+    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, GuestMount,
+    GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER,
 };
 
 use crate::net::render_resolv_conf_for_network;
@@ -55,6 +56,17 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
         env.insert("https_proxy".to_string(), proxy_url);
         env.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
         env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
+    }
+
+    if cfg.wayland {
+        env.insert(
+            "XDG_RUNTIME_DIR".to_string(),
+            GUEST_XDG_RUNTIME_DIR.to_string(),
+        );
+        env.insert(
+            "WAYLAND_DISPLAY".to_string(),
+            GUEST_WAYLAND_DISPLAY.to_string(),
+        );
     }
 
     for (key, value) in &cfg.env {
@@ -130,6 +142,15 @@ fn mount_guest_shares(mounts: &[GuestMount]) -> io::Result<()> {
 fn write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     fs::write(path, contents)?;
     fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+/// Stages the static `microbox-wl-proxy` binary into `/newroot/run/microbox-wl-proxy` (`0o755`).
+pub fn stage_wl_proxy_binary(wl_proxy_bytes: &[u8]) -> io::Result<()> {
+    write_mode(
+        Path::new("/newroot/run/microbox-wl-proxy"),
+        wl_proxy_bytes,
+        0o755,
+    )
 }
 
 fn create_char_node(path: &Path, major: u32, minor: u32, mode: libc::mode_t) -> io::Result<()> {
@@ -497,6 +518,55 @@ mod tests {
         assert_eq!(
             built.get("no_proxy").map(String::as_str),
             Some("localhost,127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn build_child_env_sets_wayland_vars_when_enabled() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("WAYLAND_DISPLAY".to_string(), "wayland-custom".to_string());
+
+        let mut cfg = GuestLaunchConfig {
+            rootfs_mode: RootfsMode::HostFiltered,
+            hostname: "devbox".to_string(),
+            machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+            command: vec!["/usr/bin/id".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            uid: SANDBOX_UID,
+            gid: SANDBOX_GID,
+            mounts: Vec::new(),
+            timezone_link: None,
+            has_ld_so_cache: false,
+            session_mode: true,
+            network: GuestNetworkConfig::None,
+            wayland: false,
+        };
+
+        let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert!(!disabled.contains_key("XDG_RUNTIME_DIR"));
+        assert!(!disabled.contains_key("WAYLAND_DISPLAY"));
+
+        cfg.wayland = true;
+        let enabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            enabled.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(GUEST_XDG_RUNTIME_DIR)
+        );
+        assert_eq!(
+            enabled.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some(GUEST_WAYLAND_DISPLAY)
+        );
+
+        cfg.env = overrides;
+        let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
+        assert_eq!(
+            overridden.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(GUEST_XDG_RUNTIME_DIR)
+        );
+        assert_eq!(
+            overridden.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("wayland-custom")
         );
     }
 }

@@ -9,7 +9,9 @@ use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use microbox_core::{GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL};
+use microbox_core::{
+    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
+};
 
 use crate::fs_setup::{
     build_child_env, mount_virtual_filesystems, path_to_cstring, pivot_to_newroot, setup_newroot,
@@ -230,6 +232,138 @@ pub(crate) fn resolve_executable(
     Ok(ResolvedExe::NotFound(127))
 }
 
+fn format_wait_status(status: libc::c_int) -> String {
+    if libc::WIFEXITED(status) {
+        format!("exit code {}", libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        format!("signal {}", libc::WTERMSIG(status))
+    } else {
+        format!("raw status {status}")
+    }
+}
+
+fn start_guest_wayland_proxy(uid: u32, gid: u32) -> io::Result<()> {
+    const WL_PROXY_BIN: &str = "/run/microbox-wl-proxy";
+
+    let user_parent = Path::new("/run/user");
+    fs::create_dir_all(user_parent)?;
+    fs::set_permissions(user_parent, fs::Permissions::from_mode(0o755))?;
+
+    let runtime_dir = Path::new(GUEST_XDG_RUNTIME_DIR);
+    fs::create_dir_all(runtime_dir)?;
+    fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+    let runtime_dir_c = path_to_cstring(runtime_dir)?;
+    if unsafe {
+        libc::chown(
+            runtime_dir_c.as_ptr(),
+            uid as libc::uid_t,
+            gid as libc::gid_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    for dri_node in ["/dev/dri/renderD128", "/dev/dri/card0"] {
+        match fs::set_permissions(dri_node, fs::Permissions::from_mode(0o666)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let socket_path = runtime_dir.join(GUEST_WAYLAND_DISPLAY);
+    let exe_cstr = to_cstring(WL_PROXY_BIN)?;
+    let arg_flag_cstr = to_cstring("--socket")?;
+    let arg_sock_cstr = path_to_cstring(&socket_path)?;
+    let argv_ptrs: [*const libc::c_char; 4] = [
+        exe_cstr.as_ptr(),
+        arg_flag_cstr.as_ptr(),
+        arg_sock_cstr.as_ptr(),
+        std::ptr::null(),
+    ];
+    let envp_ptrs: [*const libc::c_char; 1] = [std::ptr::null()];
+
+    let proxy_pid = unsafe { libc::fork() };
+    if proxy_pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if proxy_pid == 0 {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if dev_null < 0 {
+                libc::_exit(126);
+            }
+            if libc::dup2(dev_null, libc::STDIN_FILENO) < 0
+                || libc::dup2(dev_null, libc::STDOUT_FILENO) < 0
+                || libc::dup2(dev_null, libc::STDERR_FILENO) < 0
+            {
+                libc::_exit(126);
+            }
+            if dev_null > libc::STDERR_FILENO {
+                libc::close(dev_null);
+            }
+            let gid = gid as libc::gid_t;
+            let uid = uid as libc::uid_t;
+            if libc::setgroups(1, &gid) != 0 {
+                libc::_exit(126);
+            }
+            if libc::setgid(gid) != 0 {
+                libc::_exit(126);
+            }
+            if libc::setuid(uid) != 0 {
+                libc::_exit(126);
+            }
+            libc::execve(exe_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if socket_path.exists() {
+            return Ok(());
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(proxy_pid, &mut status, libc::WNOHANG) };
+        if waited == proxy_pid {
+            return Err(io::Error::other(format!(
+                "microbox-wl-proxy exited early ({})",
+                format_wait_status(status)
+            )));
+        }
+        if waited < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe {
+                let _ = libc::kill(proxy_pid, libc::SIGKILL);
+                loop {
+                    let mut kill_status: libc::c_int = 0;
+                    let rc = libc::waitpid(proxy_pid, &mut kill_status, 0);
+                    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for Wayland proxy socket {}",
+                    socket_path.display()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> {
     let config_bytes = fs::read("/microbox-config.json")
         .map_err(|e| format!("read /microbox-config.json: {e}"))?;
@@ -249,6 +383,12 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         None
     };
 
+    let wl_proxy_bytes = if cfg.wayland {
+        Some(fs::read("/microbox-wl-proxy").map_err(|e| format!("read /microbox-wl-proxy: {e}"))?)
+    } else {
+        None
+    };
+
     let host_bytes = cfg.hostname.as_bytes();
     if unsafe { libc::sethostname(host_bytes.as_ptr().cast(), host_bytes.len()) } < 0 {
         return Err(format!("sethostname: {}", io::Error::last_os_error()));
@@ -256,9 +396,17 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
 
     setup_newroot(&cfg, ld_so_cache.as_deref()).map_err(|e| format!("setup_newroot: {e}"))?;
     mount_virtual_filesystems().map_err(|e| format!("mount_virtual_filesystems: {e}"))?;
+    if let Some(ref proxy_bytes) = wl_proxy_bytes {
+        fs_setup::stage_wl_proxy_binary(proxy_bytes)
+            .map_err(|e| format!("stage_wl_proxy_binary: {e}"))?;
+    }
     pivot_to_newroot().map_err(|e| format!("pivot_to_newroot: {e}"))?;
     net::configure_guest_network(&cfg.network)
         .map_err(|e| format!("configure_guest_network: {e}"))?;
+    if cfg.wayland {
+        start_guest_wayland_proxy(cfg.uid, cfg.gid)
+            .map_err(|e| format!("start_guest_wayland_proxy: {e}"))?;
+    }
 
     wire_stdio(exit_code_fd).map_err(|e| format!("wire_stdio: {e}"))?;
     *stdio_wired = true;
