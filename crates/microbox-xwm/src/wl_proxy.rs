@@ -54,6 +54,10 @@ pub const XDG_TOPLEVEL_REQ_DESTROY: u16 = 0;
 pub const XDG_TOPLEVEL_REQ_SET_PARENT: u16 = 1;
 pub const XDG_TOPLEVEL_REQ_SET_TITLE: u16 = 2;
 pub const XDG_TOPLEVEL_REQ_SET_APP_ID: u16 = 3;
+pub const XDG_TOPLEVEL_REQ_MOVE: u16 = 5;
+pub const XDG_TOPLEVEL_REQ_RESIZE: u16 = 6;
+pub const XDG_TOPLEVEL_REQ_SET_MAX_SIZE: u16 = 7;
+pub const XDG_TOPLEVEL_REQ_SET_MIN_SIZE: u16 = 8;
 pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0;
 pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1;
 pub const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
@@ -63,6 +67,7 @@ pub const ZXDG_DECORATION_MANAGER_REQ_GET_TOPLEVEL_DECORATION: u16 = 1;
 
 pub const ZXDG_TOPLEVEL_DECORATION_REQ_DESTROY: u16 = 0;
 pub const ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE: u16 = 1;
+pub const ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE: u32 = 1;
 pub const ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 pub const WL_SURFACE_REQ_DESTROY: u16 = 0;
@@ -151,6 +156,16 @@ struct PopupState {
     has_pending_configure: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ToplevelParams<'a> {
+    pub title: &'a str,
+    pub app_id: &'a str,
+    pub parent_surface_id: Option<u32>,
+    pub client_side_decorations: bool,
+    pub min_size: (i32, i32),
+    pub max_size: (i32, i32),
+}
+
 #[derive(Debug, Clone)]
 struct ToplevelState {
     xdg_surface_id: u32,
@@ -193,6 +208,7 @@ pub struct WlProxyState {
     downstream_dmabuf_feedbacks: HashSet<u32>,
     keyboard_focused: bool,
     last_input_serial: Option<u32>,
+    last_pointer_button_serial: Option<u32>,
     last_selection_serial: Option<u32>,
     seat_id: Option<u32>,
     data_device_manager_id: Option<u32>,
@@ -241,6 +257,7 @@ impl WlProxyState {
             downstream_dmabuf_feedbacks: HashSet::new(),
             keyboard_focused: false,
             last_input_serial: None,
+            last_pointer_button_serial: None,
             last_selection_serial: None,
             seat_id: None,
             data_device_manager_id: None,
@@ -575,8 +592,14 @@ impl WlProxyState {
             }
 
             if self.downstream_pointers.contains(&msg.obj_id) {
-                if matches!(msg.opcode, WL_POINTER_EVT_ENTER | WL_POINTER_EVT_BUTTON) {
+                if msg.opcode == WL_POINTER_EVT_ENTER {
                     self.last_input_serial = Some(read_u32(&msg.payload, 0)?);
+                } else if msg.opcode == WL_POINTER_EVT_BUTTON {
+                    let serial = read_u32(&msg.payload, 0)?;
+                    self.last_input_serial = Some(serial);
+                    if read_u32(&msg.payload, 12)? == 1 {
+                        self.last_pointer_button_serial = Some(serial);
+                    }
                 }
                 match msg.opcode {
                     WL_POINTER_EVT_ENTER => {
@@ -987,14 +1010,12 @@ impl WlProxyState {
         positioner_id
     }
 
-    /// Creates an `xdg_surface` + `xdg_toplevel` (and optional server-side decoration)
+    /// Creates an `xdg_surface` + `xdg_toplevel` (and optional decoration)
     /// for `wl_surface_id`, returning upstream Wayland wire bytes.
     pub fn create_toplevel(
         &mut self,
         wl_surface_id: u32,
-        title: &str,
-        app_id: &str,
-        parent_surface_id: Option<u32>,
+        params: &ToplevelParams<'_>,
     ) -> Vec<u8> {
         let Some(xdg_wm_base_id) = self.xdg_wm_base_id else {
             return Vec::new();
@@ -1034,6 +1055,11 @@ impl WlProxyState {
             &payload,
         );
 
+        let decoration_mode = if params.client_side_decorations {
+            ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        } else {
+            ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        };
         let decoration_id = self.decoration_manager_id.map(|deco_mgr_id| {
             let deco_id = self.alloc_id();
             payload.clear();
@@ -1047,7 +1073,7 @@ impl WlProxyState {
             );
 
             payload.clear();
-            put_u32(&mut payload, ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE);
+            put_u32(&mut payload, decoration_mode);
             encode_wl_message(
                 &mut out,
                 deco_id,
@@ -1058,11 +1084,11 @@ impl WlProxyState {
         });
 
         payload.clear();
-        put_string(&mut payload, title);
+        put_string(&mut payload, params.title);
         encode_wl_message(&mut out, xdg_toplevel_id, XDG_TOPLEVEL_REQ_SET_TITLE, &payload);
 
         payload.clear();
-        put_string(&mut payload, app_id);
+        put_string(&mut payload, params.app_id);
         encode_wl_message(
             &mut out,
             xdg_toplevel_id,
@@ -1070,7 +1096,7 @@ impl WlProxyState {
             &payload,
         );
 
-        if let Some(parent_surf) = parent_surface_id
+        if let Some(parent_surf) = params.parent_surface_id
             && let Some(parent_state) = self.toplevels_by_surface.get(&parent_surf)
         {
             payload.clear();
@@ -1079,6 +1105,30 @@ impl WlProxyState {
                 &mut out,
                 xdg_toplevel_id,
                 XDG_TOPLEVEL_REQ_SET_PARENT,
+                &payload,
+            );
+        }
+
+        if params.min_size.0 > 0 || params.min_size.1 > 0 {
+            payload.clear();
+            put_i32(&mut payload, params.min_size.0.max(0));
+            put_i32(&mut payload, params.min_size.1.max(0));
+            encode_wl_message(
+                &mut out,
+                xdg_toplevel_id,
+                XDG_TOPLEVEL_REQ_SET_MIN_SIZE,
+                &payload,
+            );
+        }
+
+        if params.max_size.0 > 0 || params.max_size.1 > 0 {
+            payload.clear();
+            put_i32(&mut payload, params.max_size.0.max(0));
+            put_i32(&mut payload, params.max_size.1.max(0));
+            encode_wl_message(
+                &mut out,
+                xdg_toplevel_id,
+                XDG_TOPLEVEL_REQ_SET_MAX_SIZE,
                 &payload,
             );
         }
@@ -1132,6 +1182,103 @@ impl WlProxyState {
             &mut out,
             state.xdg_toplevel_id,
             XDG_TOPLEVEL_REQ_SET_APP_ID,
+            &payload,
+        );
+        out
+    }
+
+    pub fn update_toplevel_decoration_mode(&self, wl_surface_id: u32, client_side: bool) -> Vec<u8> {
+        let Some(deco_id) = self
+            .toplevels_by_surface
+            .get(&wl_surface_id)
+            .and_then(|state| state.decoration_id)
+        else {
+            return Vec::new();
+        };
+        let mode = if client_side {
+            ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        } else {
+            ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        };
+        let mut payload = Vec::with_capacity(4);
+        put_u32(&mut payload, mode);
+        let mut out = Vec::new();
+        encode_wl_message(
+            &mut out,
+            deco_id,
+            ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE,
+            &payload,
+        );
+        out
+    }
+
+    pub fn update_toplevel_size_hints(
+        &self,
+        wl_surface_id: u32,
+        min_size: (i32, i32),
+        max_size: (i32, i32),
+    ) -> Vec<u8> {
+        let Some(state) = self.toplevels_by_surface.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut payload = Vec::with_capacity(8);
+        put_i32(&mut payload, min_size.0.max(0));
+        put_i32(&mut payload, min_size.1.max(0));
+        encode_wl_message(
+            &mut out,
+            state.xdg_toplevel_id,
+            XDG_TOPLEVEL_REQ_SET_MIN_SIZE,
+            &payload,
+        );
+
+        payload.clear();
+        put_i32(&mut payload, max_size.0.max(0));
+        put_i32(&mut payload, max_size.1.max(0));
+        encode_wl_message(
+            &mut out,
+            state.xdg_toplevel_id,
+            XDG_TOPLEVEL_REQ_SET_MAX_SIZE,
+            &payload,
+        );
+
+        if !self.unconfigured_surfaces.contains_key(&wl_surface_id) {
+            encode_wl_message(&mut out, wl_surface_id, WL_SURFACE_REQ_COMMIT, &[]);
+        }
+        out
+    }
+
+    pub fn start_toplevel_move(&self, wl_surface_id: u32) -> Vec<u8> {
+        let Some(state) = self.toplevels_by_surface.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let (Some(seat_id), Some(serial)) = (self.seat_id, self.last_pointer_button_serial) else {
+            return Vec::new();
+        };
+        let mut payload = Vec::with_capacity(8);
+        put_u32(&mut payload, seat_id);
+        put_u32(&mut payload, serial);
+        let mut out = Vec::new();
+        encode_wl_message(&mut out, state.xdg_toplevel_id, XDG_TOPLEVEL_REQ_MOVE, &payload);
+        out
+    }
+
+    pub fn start_toplevel_resize(&self, wl_surface_id: u32, edges: u32) -> Vec<u8> {
+        let Some(state) = self.toplevels_by_surface.get(&wl_surface_id) else {
+            return Vec::new();
+        };
+        let (Some(seat_id), Some(serial)) = (self.seat_id, self.last_pointer_button_serial) else {
+            return Vec::new();
+        };
+        let mut payload = Vec::with_capacity(12);
+        put_u32(&mut payload, seat_id);
+        put_u32(&mut payload, serial);
+        put_u32(&mut payload, edges);
+        let mut out = Vec::new();
+        encode_wl_message(
+            &mut out,
+            state.xdg_toplevel_id,
+            XDG_TOPLEVEL_REQ_RESIZE,
             &payload,
         );
         out
@@ -1585,7 +1732,15 @@ mod tests {
         .unwrap();
 
         // Create toplevel for wl_surface#20 (with unmapped parent 999 omitted)
-        let create_bytes = proxy.create_toplevel(20, "xterm", "XTerm", Some(999));
+        let create_bytes = proxy.create_toplevel(
+            20,
+            &ToplevelParams {
+                title: "xterm",
+                app_id: "XTerm",
+                parent_surface_id: Some(999),
+                ..Default::default()
+            },
+        );
         let create_msgs = parse_all(&create_bytes);
         assert_eq!(create_msgs.len(), 9);
         assert_eq!(create_msgs[0].obj_id, 20);
@@ -1629,7 +1784,15 @@ mod tests {
         assert_eq!(create_msgs[8].opcode, WL_SURFACE_REQ_COMMIT);
 
         // Child toplevel with mapped parent 20 includes set_parent
-        let child_bytes = proxy.create_toplevel(21, "Dialog", "XTerm", Some(20));
+        let child_bytes = proxy.create_toplevel(
+            21,
+            &ToplevelParams {
+                title: "Dialog",
+                app_id: "XTerm",
+                parent_surface_id: Some(20),
+                ..Default::default()
+            },
+        );
         let child_msgs = parse_all(&child_bytes);
         assert_eq!(child_msgs.len(), 10);
         assert_eq!(child_msgs[8].opcode, XDG_TOPLEVEL_REQ_SET_PARENT);
@@ -1806,7 +1969,14 @@ mod tests {
         );
 
         // Create toplevel for wl_surface#20 and simulate compositor xdg_surface.configure
-        let create_bytes = proxy.create_toplevel(20, "App", "app", None);
+        let create_bytes = proxy.create_toplevel(
+            20,
+            &ToplevelParams {
+                title: "App",
+                app_id: "app",
+                ..Default::default()
+            },
+        );
         let create_msgs = parse_all(&create_bytes);
         let xdg_surface_id = read_u32(&create_msgs[2].payload, 0).unwrap();
 
@@ -1885,7 +2055,14 @@ mod tests {
         );
         proxy.process_downstream(&shell_req).unwrap();
 
-        let create_bytes = proxy.create_toplevel(parent_surface_id, "Parent", "app", None);
+        let create_bytes = proxy.create_toplevel(
+            parent_surface_id,
+            &ToplevelParams {
+                title: "Parent",
+                app_id: "app",
+                ..Default::default()
+            },
+        );
         let create_msgs = parse_all(&create_bytes);
         let parent_xdg_surface_id = read_u32(&create_msgs[2].payload, 0).unwrap();
         let parent_xdg_toplevel_id = read_u32(&create_msgs[3].payload, 0).unwrap();
@@ -1924,7 +2101,18 @@ mod tests {
         assert!(proxy.create_popup(20, 20, 0, 0, 100, 100).is_empty());
 
         let popup_bytes = proxy.create_popup(21, 20, 100, 50, 200, 300);
-        assert!(proxy.create_toplevel(21, "Nope", "app", None).is_empty());
+        assert!(
+            proxy
+                .create_toplevel(
+                    21,
+                    &ToplevelParams {
+                        title: "Nope",
+                        app_id: "app",
+                        ..Default::default()
+                    },
+                )
+                .is_empty()
+        );
         assert!(proxy.create_popup(21, 20, 0, 0, 10, 10).is_empty());
 
         let msgs = parse_all(&popup_bytes);
@@ -2947,5 +3135,153 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(52, WL_POINTER_EVT_MOTION)]
         );
+    }
+
+    #[test]
+    fn toplevel_csd_size_hints_and_interactive_move_resize() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 1, "xdg_wm_base", 5);
+        encode_global(&mut up, 2, 2, "zxdg_decoration_manager_v1", 1);
+        encode_global(&mut up, 2, 3, "wl_seat", 7);
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_up_msgs = parse_all(&syn_up);
+        let seat_id = read_u32(
+            &syn_up_msgs[2].payload,
+            read_string(&syn_up_msgs[2].payload, 4).unwrap().1 + 4,
+        )
+        .unwrap();
+
+        // Downstream binds wl_seat#50 and gets wl_pointer#52
+        let mut ds = Vec::new();
+        encode_bind(&mut ds, 2, 3, "wl_seat", 7, 50);
+        p.clear();
+        put_u32(&mut p, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &p);
+        proxy.process_downstream(&ds).unwrap();
+
+        // Create toplevel with CSD and min/max size hints
+        let create_bytes = proxy.create_toplevel(
+            20,
+            &ToplevelParams {
+                title: "VS Code",
+                app_id: "code",
+                parent_surface_id: None,
+                client_side_decorations: true,
+                min_size: (320, 240),
+                max_size: (1920, 1080),
+            },
+        );
+        let msgs = parse_all(&create_bytes);
+        assert_eq!(msgs.len(), 11);
+        let xdg_surface_id = read_u32(&msgs[2].payload, 0).unwrap();
+        let xdg_toplevel_id = read_u32(&msgs[3].payload, 0).unwrap();
+        let deco_id = read_u32(&msgs[4].payload, 0).unwrap();
+        assert_eq!(msgs[5].obj_id, deco_id);
+        assert_eq!(msgs[5].opcode, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE);
+        assert_eq!(
+            read_u32(&msgs[5].payload, 0).unwrap(),
+            ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        );
+        assert_eq!(msgs[8].obj_id, xdg_toplevel_id);
+        assert_eq!(msgs[8].opcode, XDG_TOPLEVEL_REQ_SET_MIN_SIZE);
+        assert_eq!(read_i32(&msgs[8].payload, 0).unwrap(), 320);
+        assert_eq!(read_i32(&msgs[8].payload, 4).unwrap(), 240);
+        assert_eq!(msgs[9].obj_id, xdg_toplevel_id);
+        assert_eq!(msgs[9].opcode, XDG_TOPLEVEL_REQ_SET_MAX_SIZE);
+        assert_eq!(read_i32(&msgs[9].payload, 0).unwrap(), 1920);
+        assert_eq!(read_i32(&msgs[9].payload, 4).unwrap(), 1080);
+        assert_eq!(msgs[10].obj_id, 20);
+        assert_eq!(msgs[10].opcode, WL_SURFACE_REQ_COMMIT);
+
+        // Live decoration toggle -> SERVER_SIDE, then back to CLIENT_SIDE
+        let ssd_msgs = parse_all(&proxy.update_toplevel_decoration_mode(20, false));
+        assert_eq!(ssd_msgs.len(), 1);
+        assert_eq!(ssd_msgs[0].obj_id, deco_id);
+        assert_eq!(ssd_msgs[0].opcode, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE);
+        assert_eq!(
+            read_u32(&ssd_msgs[0].payload, 0).unwrap(),
+            ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        );
+        assert!(proxy.update_toplevel_decoration_mode(999, true).is_empty());
+
+        // Size hint update before initial xdg_surface.configure omits wl_surface.commit
+        let pre_cfg = parse_all(&proxy.update_toplevel_size_hints(20, (-5, 100), (800, -1)));
+        assert_eq!(pre_cfg.len(), 2);
+        assert_eq!(pre_cfg[0].opcode, XDG_TOPLEVEL_REQ_SET_MIN_SIZE);
+        assert_eq!(read_i32(&pre_cfg[0].payload, 0).unwrap(), 0);
+        assert_eq!(read_i32(&pre_cfg[0].payload, 4).unwrap(), 100);
+        assert_eq!(pre_cfg[1].opcode, XDG_TOPLEVEL_REQ_SET_MAX_SIZE);
+        assert_eq!(read_i32(&pre_cfg[1].payload, 0).unwrap(), 800);
+        assert_eq!(read_i32(&pre_cfg[1].payload, 4).unwrap(), 0);
+
+        // Initial xdg_surface.configure removes surface 20 from unconfigured_surfaces
+        let mut cfg = Vec::new();
+        p.clear();
+        put_u32(&mut p, 77);
+        encode_wl_message(&mut cfg, xdg_surface_id, XDG_SURFACE_EVT_CONFIGURE, &p);
+        proxy.process_upstream(&cfg, Vec::new()).unwrap();
+
+        // Post-configure size hint update appends wl_surface.commit
+        let post_cfg = parse_all(&proxy.update_toplevel_size_hints(20, (400, 300), (0, 0)));
+        assert_eq!(post_cfg.len(), 3);
+        assert_eq!(post_cfg[0].opcode, XDG_TOPLEVEL_REQ_SET_MIN_SIZE);
+        assert_eq!(post_cfg[1].opcode, XDG_TOPLEVEL_REQ_SET_MAX_SIZE);
+        assert_eq!(post_cfg[2].obj_id, 20);
+        assert_eq!(post_cfg[2].opcode, WL_SURFACE_REQ_COMMIT);
+
+        // No button press serial yet -> move/resize return empty
+        assert!(proxy.start_toplevel_move(20).is_empty());
+        assert!(proxy.start_toplevel_resize(20, 10).is_empty());
+
+        // Pointer button release (state = 0) does NOT record last_pointer_button_serial
+        let mut up_rel = Vec::new();
+        p.clear();
+        put_u32(&mut p, 500);
+        put_u32(&mut p, 0);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_rel, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_rel, Vec::new()).unwrap();
+        assert!(proxy.start_toplevel_move(20).is_empty());
+
+        // Pointer button press (state = 1, serial = 501) records serial, and subsequent release (502) keeps 501
+        let mut up_press_rel = Vec::new();
+        p.clear();
+        put_u32(&mut p, 501);
+        put_u32(&mut p, 1);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 1);
+        encode_wl_message(&mut up_press_rel, 52, WL_POINTER_EVT_BUTTON, &p);
+        p.clear();
+        put_u32(&mut p, 502);
+        put_u32(&mut p, 2);
+        put_u32(&mut p, 272);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_press_rel, 52, WL_POINTER_EVT_BUTTON, &p);
+        proxy.process_upstream(&up_press_rel, Vec::new()).unwrap();
+
+        let move_msgs = parse_all(&proxy.start_toplevel_move(20));
+        assert_eq!(move_msgs.len(), 1);
+        assert_eq!(move_msgs[0].obj_id, xdg_toplevel_id);
+        assert_eq!(move_msgs[0].opcode, XDG_TOPLEVEL_REQ_MOVE);
+        assert_eq!(read_u32(&move_msgs[0].payload, 0).unwrap(), seat_id);
+        assert_eq!(read_u32(&move_msgs[0].payload, 4).unwrap(), 501);
+
+        let resize_msgs = parse_all(&proxy.start_toplevel_resize(20, 10));
+        assert_eq!(resize_msgs.len(), 1);
+        assert_eq!(resize_msgs[0].obj_id, xdg_toplevel_id);
+        assert_eq!(resize_msgs[0].opcode, XDG_TOPLEVEL_REQ_RESIZE);
+        assert_eq!(read_u32(&resize_msgs[0].payload, 0).unwrap(), seat_id);
+        assert_eq!(read_u32(&resize_msgs[0].payload, 4).unwrap(), 501);
+        assert_eq!(read_u32(&resize_msgs[0].payload, 8).unwrap(), 10);
+        assert!(proxy.start_toplevel_move(999).is_empty());
+        assert!(proxy.start_toplevel_resize(999, 10).is_empty());
     }
 }

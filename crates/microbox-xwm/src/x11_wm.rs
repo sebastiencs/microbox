@@ -14,7 +14,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::wl_proxy::WlProxyState;
+use crate::wl_proxy::{ToplevelParams, WlProxyState};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -33,6 +33,8 @@ pub struct X11Atoms {
     pub wm_transient_for: Atom,
     pub wm_state: Atom,
     pub wm_hints: Atom,
+    pub wm_normal_hints: Atom,
+    pub motif_wm_hints: Atom,
     pub net_wm_window_type: Atom,
     pub net_wm_window_type_menu: Atom,
     pub net_wm_window_type_popup_menu: Atom,
@@ -40,9 +42,11 @@ pub struct X11Atoms {
     pub net_wm_window_type_tooltip: Atom,
     pub net_wm_window_type_combo: Atom,
     pub net_wm_window_type_dnd: Atom,
+    pub net_wm_window_type_splash: Atom,
     pub net_supported: Atom,
     pub net_supporting_wm_check: Atom,
     pub net_active_window: Atom,
+    pub net_wm_moveresize: Atom,
     pub clipboard: Atom,
     pub targets: Atom,
     pub string: Atom,
@@ -67,6 +71,8 @@ impl X11Atoms {
         let wm_transient_for = conn.intern_atom(false, b"WM_TRANSIENT_FOR").map_err(map_send)?;
         let wm_state = conn.intern_atom(false, b"WM_STATE").map_err(map_send)?;
         let wm_hints = conn.intern_atom(false, b"WM_HINTS").map_err(map_send)?;
+        let wm_normal_hints = conn.intern_atom(false, b"WM_NORMAL_HINTS").map_err(map_send)?;
+        let motif_wm_hints = conn.intern_atom(false, b"_MOTIF_WM_HINTS").map_err(map_send)?;
         let net_wm_window_type = conn
             .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
             .map_err(map_send)?;
@@ -88,11 +94,15 @@ impl X11Atoms {
         let net_wm_window_type_dnd = conn
             .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DND")
             .map_err(map_send)?;
+        let net_wm_window_type_splash = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_SPLASH")
+            .map_err(map_send)?;
         let net_supported = conn.intern_atom(false, b"_NET_SUPPORTED").map_err(map_send)?;
         let net_supporting_wm_check = conn
             .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
             .map_err(map_send)?;
         let net_active_window = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map_err(map_send)?;
+        let net_wm_moveresize = conn.intern_atom(false, b"_NET_WM_MOVERESIZE").map_err(map_send)?;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD").map_err(map_send)?;
         let targets = conn.intern_atom(false, b"TARGETS").map_err(map_send)?;
         let string = conn.intern_atom(false, b"STRING").map_err(map_send)?;
@@ -145,6 +155,14 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("WM_HINTS", e))?
                 .atom,
+            wm_normal_hints: wm_normal_hints
+                .reply()
+                .map_err(|e| map_reply("WM_NORMAL_HINTS", e))?
+                .atom,
+            motif_wm_hints: motif_wm_hints
+                .reply()
+                .map_err(|e| map_reply("_MOTIF_WM_HINTS", e))?
+                .atom,
             net_wm_window_type: net_wm_window_type
                 .reply()
                 .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE", e))?
@@ -173,6 +191,10 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_DND", e))?
                 .atom,
+            net_wm_window_type_splash: net_wm_window_type_splash
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_WINDOW_TYPE_SPLASH", e))?
+                .atom,
             net_supported: net_supported
                 .reply()
                 .map_err(|e| map_reply("_NET_SUPPORTED", e))?
@@ -184,6 +206,10 @@ impl X11Atoms {
             net_active_window: net_active_window
                 .reply()
                 .map_err(|e| map_reply("_NET_ACTIVE_WINDOW", e))?
+                .atom,
+            net_wm_moveresize: net_wm_moveresize
+                .reply()
+                .map_err(|e| map_reply("_NET_WM_MOVERESIZE", e))?
                 .atom,
             clipboard: clipboard
                 .reply()
@@ -222,6 +248,10 @@ struct X11WindowState {
     supports_take_focus: bool,
     no_input: bool,
     window_type_is_popup: bool,
+    is_splash: bool,
+    client_side_decorations: bool,
+    min_size: (i32, i32),
+    max_size: (i32, i32),
     toplevel_created: bool,
     popup_created: bool,
     popup_parent: Option<Window>,
@@ -398,6 +428,7 @@ impl<C: Connection> X11Wm<C> {
                 atoms.net_supporting_wm_check,
                 atoms.net_wm_name,
                 atoms.net_active_window,
+                atoms.net_wm_moveresize,
             ],
         )
         .map_err(|e| format!("X11 set _NET_SUPPORTED on root failed: {e}"))?;
@@ -787,7 +818,9 @@ impl<C: Connection> X11Wm<C> {
                     let (supports_delete_window, supports_take_focus) =
                         self.read_wm_protocols(e.window)?;
                     let no_input = self.read_wm_hints_no_input(e.window)?;
-                    let window_type_is_popup = self.read_window_type_is_popup(e.window)?;
+                    let client_side_decorations = self.read_motif_csd(e.window)?;
+                    let (min_size, max_size) = self.read_normal_hints_min_max(e.window)?;
+                    let (window_type_is_popup, is_splash) = self.read_window_type(e.window)?;
 
                     let state = self.windows.entry(e.window).or_default();
                     state.mapped = true;
@@ -798,7 +831,11 @@ impl<C: Connection> X11Wm<C> {
                     state.supports_delete_window = supports_delete_window;
                     state.supports_take_focus = supports_take_focus;
                     state.no_input = no_input;
+                    state.client_side_decorations = client_side_decorations;
+                    state.min_size = min_size;
+                    state.max_size = max_size;
                     state.window_type_is_popup = window_type_is_popup;
+                    state.is_splash = is_splash;
 
                     self.conn
                         .change_window_attributes(
@@ -821,13 +858,14 @@ impl<C: Connection> X11Wm<C> {
                     }
                     if e.override_redirect {
                         let transient_for = self.read_transient_for(e.window)?;
-                        let window_type_is_popup = self.read_window_type_is_popup(e.window)?;
+                        let (window_type_is_popup, is_splash) = self.read_window_type(e.window)?;
                         let geom = self.get_geometry_best_effort(e.window)?;
                         let state = self.windows.entry(e.window).or_default();
                         state.override_redirect = true;
                         state.mapped = true;
                         state.transient_for = transient_for;
                         state.window_type_is_popup = window_type_is_popup;
+                        state.is_splash = is_splash;
                         if let Some(geom) = geom {
                             state.x = geom.x;
                             state.y = geom.y;
@@ -909,6 +947,22 @@ impl<C: Connection> X11Wm<C> {
                                 wl_proxy,
                             ));
                         }
+                    } else if e.type_ == self.atoms.net_wm_moveresize
+                        && let Some(state) = self.windows.get(&e.window)
+                        && state.toplevel_created
+                        && let Some(wl_surface_id) = state.wl_surface_id
+                    {
+                        const RESIZE_EDGES: [u32; 8] = [5, 1, 9, 8, 10, 2, 6, 4];
+                        match data32[2] {
+                            8 => out.extend_from_slice(&wl_proxy.start_toplevel_move(wl_surface_id)),
+                            dir @ 0..=7 => {
+                                let edges = RESIZE_EDGES[dir as usize];
+                                out.extend_from_slice(
+                                    &wl_proxy.start_toplevel_resize(wl_surface_id, edges),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::PropertyNotify(e) => {
@@ -959,10 +1013,51 @@ impl<C: Connection> X11Wm<C> {
                         if let Some(state) = self.windows.get_mut(&e.window) {
                             state.no_input = no_input;
                         }
+                    } else if e.atom == self.atoms.motif_wm_hints {
+                        let csd = self.read_motif_csd(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.client_side_decorations = csd;
+                            if state.toplevel_created
+                                && let Some(wl_surface_id) = state.wl_surface_id
+                            {
+                                out.extend_from_slice(
+                                    &wl_proxy.update_toplevel_decoration_mode(wl_surface_id, csd),
+                                );
+                            }
+                        }
+                    } else if e.atom == self.atoms.wm_normal_hints {
+                        let (min_size, max_size) = self.read_normal_hints_min_max(e.window)?;
+                        if let Some(state) = self.windows.get_mut(&e.window) {
+                            state.min_size = min_size;
+                            state.max_size = max_size;
+                            if state.toplevel_created
+                                && let Some(wl_surface_id) = state.wl_surface_id
+                            {
+                                let (eff_min, eff_max) = Self::effective_size_hints(state);
+                                out.extend_from_slice(&wl_proxy.update_toplevel_size_hints(
+                                    wl_surface_id,
+                                    eff_min,
+                                    eff_max,
+                                ));
+                            }
+                        }
                     } else if e.atom == self.atoms.net_wm_window_type {
-                        let is_popup = self.read_window_type_is_popup(e.window)?;
+                        let (is_popup, is_splash) = self.read_window_type(e.window)?;
                         if let Some(state) = self.windows.get_mut(&e.window) {
                             state.window_type_is_popup = is_popup;
+                            let splash_changed = state.is_splash != is_splash;
+                            state.is_splash = is_splash;
+                            if splash_changed
+                                && state.toplevel_created
+                                && let Some(wl_surface_id) = state.wl_surface_id
+                            {
+                                let (eff_min, eff_max) = Self::effective_size_hints(state);
+                                out.extend_from_slice(&wl_proxy.update_toplevel_size_hints(
+                                    wl_surface_id,
+                                    eff_min,
+                                    eff_max,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1375,8 +1470,18 @@ impl<C: Connection> X11Wm<C> {
             .and_then(|parent_win| self.windows.get(&parent_win).and_then(|p| p.wl_surface_id));
         let title = state.title.clone();
         let app_id = state.app_id.clone();
+        let client_side_decorations = state.client_side_decorations;
+        let (min_size, max_size) = Self::effective_size_hints(state);
 
-        let bytes = wl_proxy.create_toplevel(wl_surface_id, &title, &app_id, parent_surface_id);
+        let params = ToplevelParams {
+            title: &title,
+            app_id: &app_id,
+            parent_surface_id,
+            client_side_decorations,
+            min_size,
+            max_size,
+        };
+        let bytes = wl_proxy.create_toplevel(wl_surface_id, &params);
         if !bytes.is_empty()
             && let Some(state) = self.windows.get_mut(&win)
         {
@@ -1626,7 +1731,63 @@ impl<C: Connection> X11Wm<C> {
         Ok((flags & 1 != 0) && input == 0)
     }
 
-    fn read_window_type_is_popup(&self, window: Window) -> Result<bool, String> {
+    fn read_motif_csd(&self, window: Window) -> Result<bool, String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.motif_wm_hints,
+            AtomEnum::ANY.into(),
+            5,
+        )?
+        else {
+            return Ok(false);
+        };
+        if reply.format != 32 || reply.value.len() < 12 {
+            return Ok(false);
+        }
+        let Some(mut iter) = reply.value32() else {
+            return Ok(false);
+        };
+        let flags = iter.next().unwrap_or(0);
+        let _functions = iter.next().unwrap_or(0);
+        let decorations = iter.next().unwrap_or(0);
+        Ok((flags & 2) != 0 && decorations == 0)
+    }
+
+    fn read_normal_hints_min_max(&self, window: Window) -> Result<((i32, i32), (i32, i32)), String> {
+        let Some(reply) = self.get_property_best_effort(
+            window,
+            self.atoms.wm_normal_hints,
+            AtomEnum::ANY.into(),
+            18,
+        )?
+        else {
+            return Ok(((0, 0), (0, 0)));
+        };
+        if reply.format != 32 || reply.value.len() < 36 {
+            return Ok(((0, 0), (0, 0)));
+        }
+        let Some(iter) = reply.value32() else {
+            return Ok(((0, 0), (0, 0)));
+        };
+        let vals: Vec<u32> = iter.take(9).collect();
+        if vals.len() < 9 {
+            return Ok(((0, 0), (0, 0)));
+        }
+        let flags = vals[0];
+        let min_size = if flags & (1 << 4) != 0 {
+            ((vals[5] as i32).max(0), (vals[6] as i32).max(0))
+        } else {
+            (0, 0)
+        };
+        let max_size = if flags & (1 << 5) != 0 {
+            ((vals[7] as i32).max(0), (vals[8] as i32).max(0))
+        } else {
+            (0, 0)
+        };
+        Ok((min_size, max_size))
+    }
+
+    fn read_window_type(&self, window: Window) -> Result<(bool, bool), String> {
         let Some(reply) = self.get_property_best_effort(
             window,
             self.atoms.net_wm_window_type,
@@ -1634,19 +1795,36 @@ impl<C: Connection> X11Wm<C> {
             64,
         )?
         else {
-            return Ok(false);
+            return Ok((false, false));
         };
-        let Some(mut iter) = reply.value32() else {
-            return Ok(false);
+        let Some(iter) = reply.value32() else {
+            return Ok((false, false));
         };
-        Ok(iter.any(|atom| {
-            atom == self.atoms.net_wm_window_type_menu
+        let mut is_popup = false;
+        let mut is_splash = false;
+        for atom in iter {
+            if atom == self.atoms.net_wm_window_type_menu
                 || atom == self.atoms.net_wm_window_type_popup_menu
                 || atom == self.atoms.net_wm_window_type_dropdown_menu
                 || atom == self.atoms.net_wm_window_type_tooltip
                 || atom == self.atoms.net_wm_window_type_combo
                 || atom == self.atoms.net_wm_window_type_dnd
-        }))
+            {
+                is_popup = true;
+            } else if atom == self.atoms.net_wm_window_type_splash {
+                is_splash = true;
+            }
+        }
+        Ok((is_popup, is_splash))
+    }
+
+    fn effective_size_hints(state: &X11WindowState) -> ((i32, i32), (i32, i32)) {
+        if state.is_splash && state.width > 0 && state.height > 0 {
+            let fixed = (i32::from(state.width), i32::from(state.height));
+            (fixed, fixed)
+        } else {
+            (state.min_size, state.max_size)
+        }
     }
 }
 
@@ -1702,14 +1880,17 @@ mod tests {
     use crate::wl_proxy::{
         WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE, WL_DATA_DEVICE_REQ_SET_SELECTION,
         WL_DATA_SOURCE_REQ_OFFER, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY,
-        WL_KEYBOARD_EVT_ENTER, WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND,
-        WL_SEAT_REQ_GET_KEYBOARD, WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT,
-        XDG_POPUP_REQ_DESTROY, XDG_POPUP_REQ_REPOSITION, XDG_POSITIONER_REQ_DESTROY,
-        XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE,
-        XDG_SURFACE_REQ_DESTROY, XDG_SURFACE_REQ_GET_POPUP, XDG_SURFACE_REQ_GET_TOPLEVEL,
-        XDG_TOPLEVEL_REQ_DESTROY, XDG_TOPLEVEL_REQ_SET_APP_ID, XDG_TOPLEVEL_REQ_SET_PARENT,
+        WL_KEYBOARD_EVT_ENTER, WL_POINTER_EVT_BUTTON, WL_REGISTRY_EVT_GLOBAL,
+        WL_REGISTRY_REQ_BIND, WL_SEAT_REQ_GET_KEYBOARD, WL_SEAT_REQ_GET_POINTER,
+        WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT, XDG_POPUP_REQ_DESTROY,
+        XDG_POPUP_REQ_REPOSITION, XDG_POSITIONER_REQ_DESTROY,
+        XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE, XDG_SURFACE_REQ_DESTROY,
+        XDG_SURFACE_REQ_GET_POPUP, XDG_SURFACE_REQ_GET_TOPLEVEL, XDG_TOPLEVEL_REQ_DESTROY,
+        XDG_TOPLEVEL_REQ_MOVE, XDG_TOPLEVEL_REQ_RESIZE, XDG_TOPLEVEL_REQ_SET_APP_ID,
+        XDG_TOPLEVEL_REQ_SET_MAX_SIZE, XDG_TOPLEVEL_REQ_SET_MIN_SIZE, XDG_TOPLEVEL_REQ_SET_PARENT,
         XDG_TOPLEVEL_REQ_SET_TITLE, XDG_WM_BASE_REQ_CREATE_POSITIONER,
-        XDG_WM_BASE_REQ_GET_XDG_SURFACE,
+        XDG_WM_BASE_REQ_GET_XDG_SURFACE, ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE,
+        ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE,
     };
 
     #[derive(Debug, Clone)]
@@ -2247,10 +2428,10 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 29 InternAtom (27 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
+        // 33 InternAtom (31 X11Atoms + WM_S0 + _NET_WM_CM_S0) + ChangeWindowAttributes(root)
         // + CreateWindow(check) + 5 ChangeProperty + SetSelectionOwner(WM_S0)
         // + SetSelectionOwner(_NET_WM_CM_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 29);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 33);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -2770,6 +2951,8 @@ mod tests {
         wm.conn().set_prop_error(0x600, atoms.wm_transient_for, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_protocols, 3);
         wm.conn().set_prop_error(0x600, atoms.wm_hints, 3);
+        wm.conn().set_prop_error(0x600, atoms.motif_wm_hints, 3);
+        wm.conn().set_prop_error(0x600, atoms.wm_normal_hints, 3);
         wm.conn().set_prop_error(0x600, atoms.net_wm_window_type, 3);
 
         let mut err_ev = [0u8; 32];
@@ -4199,5 +4382,257 @@ mod tests {
         );
         let st501 = wm.windows.get(&0x501).unwrap();
         assert_eq!((st501.x, st501.y, st501.width, st501.height), (40, 60, 320, 240));
+    }
+
+    #[test]
+    fn motif_csd_normal_hints_and_moveresize_forward_to_wayland() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let atoms = *wm.atoms();
+        let init_reqs = wm.conn().take_requests();
+
+        // _NET_SUPPORTED includes _NET_WM_MOVERESIZE
+        let net_supported_req = init_reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == 0x100
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.net_supported
+            })
+            .expect("_NET_SUPPORTED should be set on root");
+        let num_atoms =
+            u32::from_ne_bytes(net_supported_req.bytes[20..24].try_into().unwrap()) as usize;
+        let supported: Vec<Atom> = net_supported_req.bytes[24..24 + num_atoms * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!(supported.contains(&atoms.net_wm_moveresize));
+
+        // Setup wl_proxy with xdg_wm_base, zxdg_decoration_manager_v1, wl_seat, and pointer press serial
+        let mut wl_proxy = WlProxyState::new();
+        let mut req = Vec::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "xdg_wm_base", 5),
+            (2, "zxdg_decoration_manager_v1", 1),
+            (3, "wl_seat", 7),
+        ] {
+            let mut g = Vec::new();
+            put_u32(&mut g, name);
+            put_string(&mut g, iface);
+            put_u32(&mut g, ver);
+            encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        }
+        wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+
+        let mut ds = Vec::new();
+        let mut bp = Vec::new();
+        put_u32(&mut bp, 3);
+        put_string(&mut bp, "wl_seat");
+        put_u32(&mut bp, 7);
+        put_u32(&mut bp, 50);
+        encode_wl_message(&mut ds, 2, WL_REGISTRY_REQ_BIND, &bp);
+        bp.clear();
+        put_u32(&mut bp, 52);
+        encode_wl_message(&mut ds, 50, WL_SEAT_REQ_GET_POINTER, &bp);
+        wl_proxy.process_downstream(&ds).unwrap();
+
+        let mut btn_ev = Vec::new();
+        bp.clear();
+        put_u32(&mut bp, 777); // serial
+        put_u32(&mut bp, 10); // time
+        put_u32(&mut bp, 272); // BTN_LEFT
+        put_u32(&mut bp, 1); // pressed
+        encode_wl_message(&mut btn_ev, 52, WL_POINTER_EVT_BUTTON, &bp);
+        wl_proxy.process_upstream(&btn_ev, Vec::new()).unwrap();
+
+        // 1. Window 0x500 with _MOTIF_WM_HINTS.decorations == 0 and WM_NORMAL_HINTS PMinSize|PMaxSize
+        wm.conn().set_prop_u32(
+            0x500,
+            atoms.motif_wm_hints,
+            atoms.motif_wm_hints,
+            &[2, 0, 0, 0, 0],
+        );
+        wm.conn().set_prop_u32(
+            0x500,
+            atoms.wm_normal_hints,
+            atoms.wm_normal_hints,
+            &[(1 << 4) | (1 << 5), 0, 0, 0, 0, 320, 240, 1600, 900],
+        );
+        wm.on_wl_surface_serial(60, 600, &mut wl_proxy);
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x500,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x500,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([600, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let create_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let toplevel_id = read_u32(&create_msgs[3].payload, 0).unwrap();
+        let deco_id = read_u32(&create_msgs[4].payload, 0).unwrap();
+        assert_eq!(create_msgs[5].obj_id, deco_id);
+        assert_eq!(create_msgs[5].opcode, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE);
+        assert_eq!(
+            read_u32(&create_msgs[5].payload, 0).unwrap(),
+            ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        );
+        let min_msg = create_msgs
+            .iter()
+            .find(|m| m.obj_id == toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_MIN_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&min_msg.payload, 0).unwrap(), 320);
+        assert_eq!(read_i32(&min_msg.payload, 4).unwrap(), 240);
+        let max_msg = create_msgs
+            .iter()
+            .find(|m| m.obj_id == toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_MAX_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&max_msg.payload, 0).unwrap(), 1600);
+        assert_eq!(read_i32(&max_msg.payload, 4).unwrap(), 900);
+
+        // 2. Live PropertyNotify updates for _MOTIF_WM_HINTS (SSD) and WM_NORMAL_HINTS
+        wm.conn().set_prop_u32(
+            0x500,
+            atoms.motif_wm_hints,
+            atoms.motif_wm_hints,
+            &[2, 0, 1, 0, 0],
+        );
+        wm.conn().set_prop_u32(
+            0x500,
+            atoms.wm_normal_hints,
+            atoms.wm_normal_hints,
+            &[1 << 4, 0, 0, 0, 0, 400, 300, 999, 999],
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x500,
+                atom: atoms.motif_wm_hints,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            PropertyNotifyEvent {
+                response_type: 28,
+                sequence: 0,
+                window: 0x500,
+                atom: atoms.wm_normal_hints,
+                time: 0,
+                state: Property::NEW_VALUE,
+            }
+            .into(),
+        );
+        let prop_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(prop_msgs[0].obj_id, deco_id);
+        assert_eq!(prop_msgs[0].opcode, ZXDG_TOPLEVEL_DECORATION_REQ_SET_MODE);
+        assert_eq!(
+            read_u32(&prop_msgs[0].payload, 0).unwrap(),
+            ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        );
+        assert_eq!(prop_msgs[1].opcode, XDG_TOPLEVEL_REQ_SET_MIN_SIZE);
+        assert_eq!(read_i32(&prop_msgs[1].payload, 0).unwrap(), 400);
+        assert_eq!(read_i32(&prop_msgs[1].payload, 4).unwrap(), 300);
+        assert_eq!(prop_msgs[2].opcode, XDG_TOPLEVEL_REQ_SET_MAX_SIZE);
+        assert_eq!(read_i32(&prop_msgs[2].payload, 0).unwrap(), 0);
+        assert_eq!(read_i32(&prop_msgs[2].payload, 4).unwrap(), 0);
+
+        // 3. _NET_WM_MOVERESIZE ClientMessage: move (8), bottom-right resize (4 -> 10), top-left resize (0 -> 5), cancel (11)
+        for dir in [8u32, 4, 0, 11] {
+            wm.conn().push_event(
+                ClientMessageEvent::new(
+                    32,
+                    0x500,
+                    atoms.net_wm_moveresize,
+                    ClientMessageData::from([100, 100, dir, 1, 1]),
+                )
+                .into(),
+            );
+        }
+        let mr_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(mr_msgs.len(), 3);
+        assert_eq!(mr_msgs[0].obj_id, toplevel_id);
+        assert_eq!(mr_msgs[0].opcode, XDG_TOPLEVEL_REQ_MOVE);
+        assert_eq!(read_u32(&mr_msgs[0].payload, 4).unwrap(), 777);
+        assert_eq!(mr_msgs[1].obj_id, toplevel_id);
+        assert_eq!(mr_msgs[1].opcode, XDG_TOPLEVEL_REQ_RESIZE);
+        assert_eq!(read_u32(&mr_msgs[1].payload, 4).unwrap(), 777);
+        assert_eq!(read_u32(&mr_msgs[1].payload, 8).unwrap(), 10);
+        assert_eq!(mr_msgs[2].obj_id, toplevel_id);
+        assert_eq!(mr_msgs[2].opcode, XDG_TOPLEVEL_REQ_RESIZE);
+        assert_eq!(read_u32(&mr_msgs[2].payload, 8).unwrap(), 5);
+
+        // 4. _NET_WM_WINDOW_TYPE_SPLASH locks min_size and max_size to initial window geometry (480x320)
+        wm.conn().set_prop_u32(
+            0x501,
+            atoms.net_wm_window_type,
+            u32::from(AtomEnum::ATOM),
+            &[atoms.net_wm_window_type_splash],
+        );
+        wm.on_wl_surface_serial(61, 601, &mut wl_proxy);
+        wm.conn().push_event(
+            CreateNotifyEvent {
+                response_type: 16,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x501,
+                x: 0,
+                y: 0,
+                width: 480,
+                height: 320,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            MapRequestEvent {
+                response_type: 20,
+                sequence: 0,
+                parent: 0x100,
+                window: 0x501,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x501,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([601, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let splash_msgs = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        let splash_toplevel_id = read_u32(&splash_msgs[3].payload, 0).unwrap();
+        let splash_min = splash_msgs
+            .iter()
+            .find(|m| m.obj_id == splash_toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_MIN_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&splash_min.payload, 0).unwrap(), 480);
+        assert_eq!(read_i32(&splash_min.payload, 4).unwrap(), 320);
+        let splash_max = splash_msgs
+            .iter()
+            .find(|m| m.obj_id == splash_toplevel_id && m.opcode == XDG_TOPLEVEL_REQ_SET_MAX_SIZE)
+            .unwrap();
+        assert_eq!(read_i32(&splash_max.payload, 0).unwrap(), 480);
+        assert_eq!(read_i32(&splash_max.payload, 4).unwrap(), 320);
     }
 }
