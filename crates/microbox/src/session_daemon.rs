@@ -27,6 +27,7 @@ use crate::net_proxy::ProxyBridgeRuntime;
 use crate::portal_bridge::{PortalBridgeConfig, PortalBridgeRuntime};
 use crate::ring_accept::{UnixAcceptId, UnixAcceptModel, bind_unix_listener_0600};
 use crate::supervisor::{SupervisorError, create_spec_memfd, io_err};
+use crate::wayland_dnd_proxy::WaylandDndProxyGuard;
 use crate::{audio_bridge, net_pasta, wayland_ctx};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -707,6 +708,19 @@ pub fn run_supervisor(
         }
         None => (None, None),
     };
+    let wl_dnd_guard = match (
+        spec.guest_config.wayland,
+        spec.wayland_socket.clone(),
+        spec.grants_dir.clone(),
+    ) {
+        (true, Some(upstream_wl), Some(grants_dir)) => {
+            let dnd_proxy_sock = runtime_dir.join(format!("{profile}.wl-dnd.sock"));
+            let guard = WaylandDndProxyGuard::start(&upstream_wl, &dnd_proxy_sock, grants_dir)?;
+            spec.wayland_socket = Some(guard.socket_path().to_path_buf());
+            Some(guard)
+        }
+        _ => None,
+    };
 
     let ring = IoUringState::<SupervisorState>::try_new()
         .map_err(|e| io_err("create io_uring ring", e))?;
@@ -831,6 +845,7 @@ pub fn run_supervisor(
     kill_vmm_if_alive(vmm_pid, &vmm_exited);
     let _ = wait_for_vmm_exit_flag(&vmm_exited, Duration::from_secs(1));
     let _ = reaper_handle.join();
+    drop(wl_dnd_guard);
 
     Ok(())
 }

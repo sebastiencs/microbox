@@ -1,21 +1,33 @@
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use microbox_core::GUEST_GRANTS_DIR;
 
 use crate::portal_bridge::decode_file_uri;
 use crate::supervisor::{SupervisorError, io_err};
 
-#[allow(dead_code)]
 pub const MAX_DND_URI_LIST_BYTES: usize = 64 * 1024;
-#[allow(dead_code)]
 pub const MAX_DND_FILES: usize = 100;
-#[allow(dead_code)]
 pub const MAX_DND_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+const MAX_CMSG_FDS: usize = 64;
+const MAX_CONCURRENT_DND_TRANSFERS: usize = 8;
+const MAX_CONCURRENT_WL_CONNS: usize = 64;
+const DND_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DND_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_POLL_TIMEOUT_MS: i32 = 100;
+const MAX_PARSE_BUF_BYTES: usize = 256 * 1024;
+const MAX_DROP_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 const WL_DISPLAY_ID: u32 = 1;
 const WL_DISPLAY_OP_GET_REGISTRY: u16 = 1;
@@ -83,7 +95,6 @@ fn sanitize_basename(raw: &str) -> String {
 }
 
 /// Encodes a local path as an RFC 8089 `file://` URI using uppercase percent-encoding.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_file_uri(path: &Path) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = path.as_os_str().as_bytes();
@@ -103,7 +114,6 @@ pub fn encode_file_uri(path: &Path) -> String {
 
 /// Stages a single host regular file read-only (`0o400`, `O_NOFOLLOW | create_new`) into
 /// `grants_dir` and returns `(guest_path, copied_bytes)` under `/run/microbox-grants`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn stage_granted_dnd_file(
     grants_dir: &Path,
     host_file: &Path,
@@ -188,7 +198,6 @@ pub fn stage_granted_dnd_file(
 
 /// Rewrites a host `text/uri-list` payload by staging regular `file://` targets read-only into
 /// `grants_dir`, preserving `#` comments and non-`file://` URIs, and enforcing file/byte caps.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn rewrite_dnd_uri_list(
     raw_uri_list: &[u8],
     grants_dir: &Path,
@@ -273,7 +282,6 @@ fn read_wl_string(payload: &[u8], pos: &mut usize) -> Option<String> {
 
 /// Tracks Wayland wire object IDs to identify active drag-and-drop `wl_data_offer::receive`
 /// calls for `text/uri-list`.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Default)]
 pub struct DndWireTracker {
     registries: HashSet<u32>,
@@ -284,12 +292,10 @@ pub struct DndWireTracker {
 }
 
 impl DndWireTracker {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
         Self::default()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn observe_c2s_message(&mut self, msg_bytes: &[u8]) {
         let Some((obj_id, op, payload)) = parse_wl_header(msg_bytes) else {
             return;
@@ -349,7 +355,6 @@ impl DndWireTracker {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn observe_s2c_message(&mut self, msg_bytes: &[u8]) {
         let Some((obj_id, op, payload)) = parse_wl_header(msg_bytes) else {
             return;
@@ -406,7 +411,6 @@ impl DndWireTracker {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_dnd_uri_list_receive(&self, msg_bytes: &[u8]) -> bool {
         let Some((obj_id, op, payload)) = parse_wl_header(msg_bytes) else {
             return false;
@@ -419,6 +423,716 @@ impl DndWireTracker {
             return false;
         };
         pos == payload.len() && mime_type == DND_MIME_TYPE_URI_LIST
+    }
+}
+
+struct ActiveSlotGuard(Arc<AtomicUsize>);
+
+impl ActiveSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SocketPathGuard(Option<PathBuf>);
+
+impl SocketPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SocketPathGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and produced two distinct open file descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn recv_with_fds(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut cmsg_buf = [0u64; 64];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    let n = loop {
+        cmsg_buf.fill(0);
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1 as _;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+
+        let rc = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+
+        let mut fds = Vec::new();
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !cmsg.is_null() {
+            unsafe {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let cmsg_len = (*cmsg).cmsg_len as usize;
+                    if cmsg_len >= hdr_len {
+                        let data_len = cmsg_len - hdr_len;
+                        let num_fds = data_len / std::mem::size_of::<RawFd>();
+                        let data_ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                        for i in 0..num_fds {
+                            let raw_fd = std::ptr::read_unaligned(data_ptr.add(i));
+                            fds.push(OwnedFd::from_raw_fd(raw_fd));
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            drop(fds);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ancillary control data truncated",
+            ));
+        }
+
+        break (rc as usize, fds);
+    };
+    Ok(n)
+}
+
+fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    if fds.len() > MAX_CMSG_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many ancillary FDs",
+        ));
+    }
+
+    let mut cmsg_buf = [0u64; 64];
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1 as _;
+
+    if !fds.is_empty() {
+        let fd_bytes = std::mem::size_of_val(fds);
+        let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes as _) } as usize;
+        if cmsg_space > std::mem::size_of_val(&cmsg_buf) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ancillary control buffer too small",
+            ));
+        }
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_space as _;
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        if cmsg.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
+        unsafe {
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as _) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                fd_bytes,
+            );
+        }
+    }
+
+    loop {
+        let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+fn send_all_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    let mut sent = 0usize;
+    let mut fds_sent = fds.is_empty();
+    while sent < data.len() {
+        let attached = if !fds_sent { fds } else { &[] };
+        match send_with_fds(fd, &data[sent..], attached) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendmsg wrote 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                fds_sent = true;
+                sent += n;
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, PROXY_POLL_TIMEOUT_MS) };
+                if rc < 0 {
+                    let poll_err = io::Error::last_os_error();
+                    if poll_err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(poll_err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn read_host_dnd_pipe(
+    host_read_fd: RawFd,
+    stop: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let mut raw_uri_list = Vec::new();
+    let deadline = Instant::now() + DND_READ_TIMEOUT;
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if raw_uri_list.len() >= MAX_DND_URI_LIST_BYTES {
+            break;
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+
+        let timeout_ms = remaining
+            .min(Duration::from_millis(PROXY_POLL_TIMEOUT_MS as u64))
+            .as_millis()
+            .max(1) as i32;
+        let mut pfd = libc::pollfd {
+            fd: host_read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+            && (pfd.revents & libc::POLLIN) == 0
+        {
+            return None;
+        }
+
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            loop {
+                let cap_left = MAX_DND_URI_LIST_BYTES.saturating_sub(raw_uri_list.len());
+                if cap_left == 0 {
+                    return Some(raw_uri_list);
+                }
+                let to_read = cap_left.min(chunk.len());
+                let n = unsafe {
+                    libc::read(
+                        host_read_fd,
+                        chunk.as_mut_ptr().cast::<libc::c_void>(),
+                        to_read,
+                    )
+                };
+                if n > 0 {
+                    raw_uri_list.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    return Some(raw_uri_list);
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        if (pfd.revents & libc::POLLHUP) != 0 {
+                            return Some(raw_uri_list);
+                        }
+                        break;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(raw_uri_list)
+}
+
+fn write_client_dnd_pipe(client_write_fd: RawFd, data: &[u8], stop: &AtomicBool) {
+    let deadline = Instant::now() + DND_WRITE_TIMEOUT;
+    let mut written = 0usize;
+
+    while written < data.len() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+
+        let timeout_ms = remaining
+            .min(Duration::from_millis(PROXY_POLL_TIMEOUT_MS as u64))
+            .as_millis()
+            .max(1) as i32;
+        let mut pfd = libc::pollfd {
+            fd: client_write_fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLOUT) != 0 {
+            loop {
+                let slice = &data[written..];
+                let n = unsafe {
+                    libc::write(
+                        client_write_fd,
+                        slice.as_ptr().cast::<libc::c_void>(),
+                        slice.len(),
+                    )
+                };
+                if n > 0 {
+                    written += n as usize;
+                    if written >= data.len() {
+                        break;
+                    }
+                } else if n == 0 {
+                    return;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_dnd_rewrite_worker(
+    host_read_fd: OwnedFd,
+    client_write_fd: OwnedFd,
+    grants_dir: PathBuf,
+    active_transfers: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) {
+    let Some(transfer_guard) =
+        ActiveSlotGuard::try_acquire(&active_transfers, MAX_CONCURRENT_DND_TRANSFERS)
+    else {
+        return;
+    };
+
+    let _ = thread::Builder::new()
+        .name("microbox-wl-dnd-xfer".to_string())
+        .spawn(move || {
+            let _guard = transfer_guard;
+            if set_nonblocking(host_read_fd.as_raw_fd()).is_err()
+                || set_nonblocking(client_write_fd.as_raw_fd()).is_err()
+            {
+                return;
+            }
+            let Some(raw_uri_list) = read_host_dnd_pipe(host_read_fd.as_raw_fd(), &stop) else {
+                return;
+            };
+            drop(host_read_fd);
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let rewritten = rewrite_dnd_uri_list(
+                &raw_uri_list,
+                &grants_dir,
+                MAX_DND_FILES,
+                MAX_DND_TOTAL_BYTES,
+            );
+            write_client_dnd_pipe(client_write_fd.as_raw_fd(), &rewritten, &stop);
+            drop(client_write_fd);
+        });
+}
+
+fn drain_wl_messages(parse_buf: &mut Vec<u8>, new_bytes: &[u8], mut on_msg: impl FnMut(&[u8])) {
+    if parse_buf.len().saturating_add(new_bytes.len()) > MAX_PARSE_BUF_BYTES {
+        parse_buf.clear();
+        if new_bytes.len() > MAX_PARSE_BUF_BYTES {
+            return;
+        }
+    }
+    parse_buf.extend_from_slice(new_bytes);
+
+    while parse_buf.len() >= 8 {
+        let word1 = u32::from_ne_bytes(parse_buf[4..8].try_into().unwrap());
+        let msg_len = (word1 >> 16) as usize;
+        if msg_len < 8 || msg_len % 4 != 0 {
+            parse_buf.clear();
+            break;
+        }
+        if parse_buf.len() < msg_len {
+            break;
+        }
+        on_msg(&parse_buf[..msg_len]);
+        parse_buf.drain(..msg_len);
+    }
+}
+
+fn run_client_proxy(
+    client: UnixStream,
+    upstream: UnixStream,
+    grants_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_transfers: Arc<AtomicUsize>,
+) {
+    let client_fd = client.as_raw_fd();
+    let upstream_fd = upstream.as_raw_fd();
+    let mut tracker = DndWireTracker::new();
+    let mut c2s_parse_buf = Vec::new();
+    let mut s2c_parse_buf = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    while !stop.load(Ordering::Acquire) {
+        let mut pfds = [
+            libc::pollfd {
+                fd: client_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: upstream_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, PROXY_POLL_TIMEOUT_MS) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        let client_revents = pfds[0].revents;
+        let upstream_revents = pfds[1].revents;
+        if ((client_revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            && (client_revents & libc::POLLIN) == 0)
+            || ((upstream_revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                && (upstream_revents & libc::POLLIN) == 0)
+        {
+            break;
+        }
+
+        if (client_revents & libc::POLLIN) != 0 {
+            let Ok((n, fds)) = recv_with_fds(client_fd, &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+
+            let mut matched_dnd_uri_receive = false;
+            drain_wl_messages(&mut c2s_parse_buf, &buf[..n], |msg| {
+                if tracker.is_dnd_uri_list_receive(msg) {
+                    matched_dnd_uri_receive = true;
+                }
+                tracker.observe_c2s_message(msg);
+            });
+
+            if matched_dnd_uri_receive && fds.len() == 1 {
+                let client_write_fd = fds.into_iter().next().unwrap();
+                let Ok((host_read_fd, host_write_fd)) = create_cloexec_pipe() else {
+                    break;
+                };
+                let send_res =
+                    send_all_with_fds(upstream_fd, &buf[..n], &[host_write_fd.as_raw_fd()]);
+                drop(host_write_fd);
+                if send_res.is_err() {
+                    break;
+                }
+                spawn_dnd_rewrite_worker(
+                    host_read_fd,
+                    client_write_fd,
+                    grants_dir.clone(),
+                    Arc::clone(&active_transfers),
+                    Arc::clone(&stop),
+                );
+            } else {
+                let raw_fds: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+                if send_all_with_fds(upstream_fd, &buf[..n], &raw_fds).is_err() {
+                    break;
+                }
+            }
+        }
+
+        if (upstream_revents & libc::POLLIN) != 0 {
+            let Ok((n, fds)) = recv_with_fds(upstream_fd, &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+
+            drain_wl_messages(&mut s2c_parse_buf, &buf[..n], |msg| {
+                tracker.observe_s2c_message(msg);
+            });
+
+            let raw_fds: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+            if send_all_with_fds(client_fd, &buf[..n], &raw_fds).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Host-side Wayland socket proxy that intercepts drag-and-drop `text/uri-list` transfers and
+/// stages host `file://` targets read-only into `grants_dir`.
+pub struct WaylandDndProxyGuard {
+    proxy_sock: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_transfers: Arc<AtomicUsize>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl WaylandDndProxyGuard {
+    /// Binds `proxy_sock` (mode 0o600), spawns the host DnD proxy accept loop forwarding to
+    /// `upstream_wl_sock`, and stages host `file://` DnD URIs read-only into `grants_dir`.
+    pub fn start(
+        upstream_wl_sock: &Path,
+        proxy_sock: &Path,
+        grants_dir: PathBuf,
+    ) -> Result<Self, SupervisorError> {
+        match fs::remove_file(proxy_sock) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(io_err(
+                    format!(
+                        "remove stale Wayland DnD proxy socket `{}`",
+                        proxy_sock.display()
+                    ),
+                    err,
+                ));
+            }
+        }
+
+        let listener = UnixListener::bind(proxy_sock).map_err(|e| {
+            io_err(
+                format!("bind Wayland DnD proxy socket `{}`", proxy_sock.display()),
+                e,
+            )
+        })?;
+        let mut sock_guard = SocketPathGuard::new(proxy_sock.to_path_buf());
+
+        fs::set_permissions(proxy_sock, Permissions::from_mode(0o600)).map_err(|e| {
+            io_err(
+                format!(
+                    "set permissions on Wayland DnD proxy socket `{}`",
+                    proxy_sock.display()
+                ),
+                e,
+            )
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| io_err("set Wayland DnD proxy listener nonblocking", e))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_transfers = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let accept_stop = Arc::clone(&stop);
+        let accept_transfers = Arc::clone(&active_transfers);
+        let upstream_path = upstream_wl_sock.to_path_buf();
+
+        let accept_thread = thread::Builder::new()
+            .name("microbox-wl-dnd-accept".to_string())
+            .spawn(move || {
+                let listener_fd = listener.as_raw_fd();
+                while !accept_stop.load(Ordering::Acquire) {
+                    let mut pfd = libc::pollfd {
+                        fd: listener_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, PROXY_POLL_TIMEOUT_MS) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if rc == 0 {
+                        continue;
+                    }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                        && (pfd.revents & libc::POLLIN) == 0
+                    {
+                        break;
+                    }
+
+                    loop {
+                        if accept_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match listener.accept() {
+                            Ok((client_stream, _)) => {
+                                let Some(conn_guard) = ActiveSlotGuard::try_acquire(
+                                    &active_conns,
+                                    MAX_CONCURRENT_WL_CONNS,
+                                ) else {
+                                    continue;
+                                };
+                                let Ok(upstream_stream) = UnixStream::connect(&upstream_path) else {
+                                    continue;
+                                };
+                                let conn_grants = grants_dir.clone();
+                                let conn_stop = Arc::clone(&accept_stop);
+                                let conn_transfers = Arc::clone(&accept_transfers);
+                                let _ = thread::Builder::new()
+                                    .name("microbox-wl-dnd-conn".to_string())
+                                    .spawn(move || {
+                                        let _conn_guard = conn_guard;
+                                        run_client_proxy(
+                                            client_stream,
+                                            upstream_stream,
+                                            conn_grants,
+                                            conn_stop,
+                                            conn_transfers,
+                                        );
+                                    });
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                    }
+                }
+            })
+            .map_err(|e| io_err("spawn Wayland DnD proxy accept thread", e))?;
+
+        sock_guard.disarm();
+        Ok(Self {
+            proxy_sock: proxy_sock.to_path_buf(),
+            stop,
+            active_transfers,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.proxy_sock
+    }
+}
+
+impl Drop for WaylandDndProxyGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let deadline = Instant::now() + MAX_DROP_DRAIN_WAIT;
+        while self.active_transfers.load(Ordering::Acquire) > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        let _ = fs::remove_file(&self.proxy_sock);
     }
 }
 
@@ -644,5 +1358,226 @@ mod tests {
 
         tracker.observe_c2s_message(&encode_wl_msg(dnd_offer_2, 2, &[]));
         assert!(!tracker.is_dnd_uri_list_receive(&recv_uri_msg_2));
+    }
+
+    fn recv_next_wl_msg(
+        stream: &UnixStream,
+        read_buf: &mut Vec<u8>,
+        fds_out: &mut Vec<OwnedFd>,
+    ) -> (u32, u16, Vec<u8>) {
+        loop {
+            if read_buf.len() >= 8 {
+                let obj_id = u32::from_ne_bytes(read_buf[0..4].try_into().unwrap());
+                let word1 = u32::from_ne_bytes(read_buf[4..8].try_into().unwrap());
+                let size = (word1 >> 16) as usize;
+                let opcode = (word1 & 0xffff) as u16;
+                assert!(size >= 8 && size % 4 == 0, "invalid msg size {size}");
+                if read_buf.len() >= size {
+                    let payload = read_buf[8..size].to_vec();
+                    read_buf.drain(..size);
+                    return (obj_id, opcode, payload);
+                }
+            }
+
+            let mut chunk = [0u8; 4096];
+            let (n, fds) = recv_with_fds(stream.as_raw_fd(), &mut chunk).expect("recv_with_fds");
+            assert!(n > 0, "unexpected EOF on Wayland test socket");
+            read_buf.extend_from_slice(&chunk[..n]);
+            fds_out.extend(fds);
+        }
+    }
+
+    #[test]
+    fn wayland_dnd_proxy_intercepts_and_rewrites_dnd_file_uri_end_to_end() {
+        let tmp = TempDir::new("e2e");
+        let host_sock = tmp.path().join("host-wl.sock");
+        let proxy_sock = tmp.path().join("proxy-wl.sock");
+        let grants_dir = tmp.path().join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+
+        let host_file = tmp.path().join("secret doc.txt");
+        fs::write(&host_file, b"top-secret-dnd-payload").unwrap();
+
+        let server_listener = UnixListener::bind(&host_sock).expect("bind mock host socket");
+        let guard = WaylandDndProxyGuard::start(&host_sock, &proxy_sock, grants_dir.clone())
+            .expect("start WaylandDndProxyGuard");
+        assert_eq!(
+            fs::metadata(guard.socket_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let expected_host_uri_list = format!("{}\r\nhttps://example.com\r\n", encode_file_uri(&host_file));
+        let server_handle = thread::spawn(move || {
+            let (server_stream, _) = server_listener.accept().expect("accept upstream");
+            let mut s_buf = Vec::new();
+            let mut s_fds = Vec::new();
+
+            // 1. wl_display::get_registry(new_id=2)
+            let (obj, op, p) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (1, 1));
+            assert_eq!(u32::from_ne_bytes(p[0..4].try_into().unwrap()), 2);
+
+            // 2. S->C wl_registry::global(name=7, "wl_data_device_manager", version=3)
+            let mut p = Vec::new();
+            push_wl_u32(&mut p, 7);
+            push_wl_string(&mut p, "wl_data_device_manager");
+            push_wl_u32(&mut p, 3);
+            send_all_with_fds(server_stream.as_raw_fd(), &encode_wl_msg(2, 0, &p), &[]).unwrap();
+
+            // 3. C->S wl_registry::bind(name=7, "wl_data_device_manager", version=3, new_id=3)
+            let (obj, op, _) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (2, 0));
+
+            // 4. C->S wl_data_device_manager::get_data_device(new_id=4, seat=10)
+            let (obj, op, _) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (3, 1));
+
+            // 5. S->C wl_data_device::enter(serial=1, surface=20, x=0, y=0, offer_id=0xff000001)
+            let dnd_offer_id = 0xff00_0001u32;
+            let mut p = Vec::new();
+            push_wl_u32(&mut p, 1);
+            push_wl_u32(&mut p, 20);
+            push_wl_u32(&mut p, 0);
+            push_wl_u32(&mut p, 0);
+            push_wl_u32(&mut p, dnd_offer_id);
+            send_all_with_fds(server_stream.as_raw_fd(), &encode_wl_msg(4, 1, &p), &[]).unwrap();
+
+            // 6. Coalesced set_actions (op 4) + receive("text/uri-list", fd) + wl_display::sync
+            let (obj, op, _) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (dnd_offer_id, 4));
+            let (obj, op, p) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (dnd_offer_id, 1));
+            let mut pos = 0;
+            assert_eq!(read_wl_string(&p, &mut pos).as_deref(), Some("text/uri-list"));
+            let (obj, op, p) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (1, 0));
+            assert_eq!(u32::from_ne_bytes(p[0..4].try_into().unwrap()), 5);
+
+            assert_eq!(s_fds.len(), 1);
+            let mut host_pipe = File::from(s_fds.remove(0));
+            host_pipe
+                .write_all(expected_host_uri_list.as_bytes())
+                .expect("write host uri list to pipe");
+            drop(host_pipe);
+
+            // 7. Non-DnD offer receive("text/plain", fd) passes through untouched.
+            let (obj, op, p) = recv_next_wl_msg(&server_stream, &mut s_buf, &mut s_fds);
+            assert_eq!((obj, op), (0xff00_0002, 1));
+            let mut pos = 0;
+            assert_eq!(read_wl_string(&p, &mut pos).as_deref(), Some("text/plain"));
+            assert_eq!(s_fds.len(), 1);
+            let mut plain_pipe = File::from(s_fds.remove(0));
+            plain_pipe
+                .write_all(b"raw-plain-text-unchanged")
+                .expect("write plain text to pipe");
+            drop(plain_pipe);
+        });
+
+        let client = UnixStream::connect(guard.socket_path()).expect("connect proxy socket");
+        let mut c_buf = Vec::new();
+        let mut c_fds = Vec::new();
+
+        // 1. get_registry(new_id=2)
+        let mut p = Vec::new();
+        push_wl_u32(&mut p, 2);
+        send_all_with_fds(client.as_raw_fd(), &encode_wl_msg(1, 1, &p), &[]).unwrap();
+
+        // 2. Receive wl_registry::global
+        let (obj, op, _) = recv_next_wl_msg(&client, &mut c_buf, &mut c_fds);
+        assert_eq!((obj, op), (2, 0));
+
+        // 3. bind(name=7, "wl_data_device_manager", version=3, new_id=3)
+        p.clear();
+        push_wl_u32(&mut p, 7);
+        push_wl_string(&mut p, "wl_data_device_manager");
+        push_wl_u32(&mut p, 3);
+        push_wl_u32(&mut p, 3);
+        send_all_with_fds(client.as_raw_fd(), &encode_wl_msg(2, 0, &p), &[]).unwrap();
+
+        // 4. get_data_device(new_id=4, seat=10)
+        p.clear();
+        push_wl_u32(&mut p, 4);
+        push_wl_u32(&mut p, 10);
+        send_all_with_fds(client.as_raw_fd(), &encode_wl_msg(3, 1, &p), &[]).unwrap();
+
+        // 5. Wait for wl_data_device::enter(offer_id=0xff000001)
+        let (obj, op, _) = recv_next_wl_msg(&client, &mut c_buf, &mut c_fds);
+        assert_eq!((obj, op), (4, 1));
+
+        // 6. Send coalesced set_actions + receive("text/uri-list", fd) + wl_display::sync
+        let dnd_offer_id = 0xff00_0001u32;
+        let (client_read_fd, client_write_fd) = create_cloexec_pipe().expect("pipe2");
+        let mut coalesced = Vec::new();
+        p.clear();
+        push_wl_u32(&mut p, 1);
+        push_wl_u32(&mut p, 1);
+        coalesced.extend_from_slice(&encode_wl_msg(dnd_offer_id, 4, &p));
+
+        p.clear();
+        push_wl_string(&mut p, "text/uri-list");
+        coalesced.extend_from_slice(&encode_wl_msg(dnd_offer_id, 1, &p));
+
+        p.clear();
+        push_wl_u32(&mut p, 5);
+        coalesced.extend_from_slice(&encode_wl_msg(1, 0, &p));
+
+        send_all_with_fds(
+            client.as_raw_fd(),
+            &coalesced,
+            &[client_write_fd.as_raw_fd()],
+        )
+        .unwrap();
+        drop(client_write_fd);
+
+        let mut rewritten = Vec::new();
+        File::from(client_read_fd)
+            .read_to_end(&mut rewritten)
+            .expect("read rewritten uri list");
+        let rewritten_str = std::str::from_utf8(&rewritten).expect("valid utf-8");
+        let lines: Vec<&str> = rewritten_str.split("\r\n").collect();
+        assert_eq!(lines.len(), 3, "unexpected rewritten output: {rewritten_str:?}");
+        assert!(lines[0].starts_with("file:///run/microbox-grants/"));
+        assert!(lines[0].ends_with("-secret_doc.txt"));
+        assert_eq!(lines[1], "https://example.com");
+        assert_eq!(lines[2], "");
+
+        let staged_name = lines[0].rsplit('/').next().unwrap();
+        assert_eq!(staged_name.split('-').next().unwrap().len(), 16);
+        let staged_host_path = grants_dir.join(staged_name);
+        assert_eq!(
+            fs::read(&staged_host_path).unwrap(),
+            b"top-secret-dnd-payload"
+        );
+        assert_eq!(
+            fs::metadata(&staged_host_path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
+        // 7. Non-DnD offer receive("text/plain", fd)
+        let (plain_read_fd, plain_write_fd) = create_cloexec_pipe().expect("pipe2");
+        p.clear();
+        push_wl_string(&mut p, "text/plain");
+        send_all_with_fds(
+            client.as_raw_fd(),
+            &encode_wl_msg(0xff00_0002, 1, &p),
+            &[plain_write_fd.as_raw_fd()],
+        )
+        .unwrap();
+        drop(plain_write_fd);
+
+        let mut plain_out = Vec::new();
+        File::from(plain_read_fd)
+            .read_to_end(&mut plain_out)
+            .expect("read plain payload");
+        assert_eq!(plain_out, b"raw-plain-text-unchanged");
+
+        drop(client);
+        server_handle.join().expect("server thread join");
+        drop(guard);
+        assert!(!proxy_sock.exists(), "proxy socket should be unlinked on Drop");
     }
 }
