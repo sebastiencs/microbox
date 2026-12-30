@@ -131,6 +131,15 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    if (spec.guest_config.camera || spec.guest_config.screen_cast)
+        != spec.pw_proxy_binary_path.is_some()
+    {
+        return Err(
+            "pw_proxy_binary_path must be set if and only if guest_config.camera or guest_config.screen_cast is enabled"
+                .to_string(),
+        );
+    }
+
     if spec.gpu_drm != spec.guest_config.gpu {
         return Err(format!(
             "gpu_drm ({}) must match guest_config.gpu ({})",
@@ -260,6 +269,11 @@ fn run(args: Args) -> Result<(), VmmError> {
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
+    let pw_proxy_bytes = spec
+        .pw_proxy_binary_path
+        .as_deref()
+        .map(std::fs::read)
+        .transpose()?;
     let config_bytes = serde_json::to_vec(&spec.guest_config)?;
 
     let stdin = std::io::stdin();
@@ -294,6 +308,9 @@ fn run(args: Args) -> Result<(), VmmError> {
     }
     if let Some(ref bytes) = xwm_bytes {
         overlay.add_file(b"microbox-xwm", bytes, 0o755, true)?;
+    }
+    if let Some(ref bytes) = pw_proxy_bytes {
+        overlay.add_file(b"microbox-pw-proxy", bytes, 0o755, true)?;
     }
     overlay.set_exit_code_ioctl(true);
 
@@ -491,6 +508,7 @@ mod tests {
             portal_binary_path: None,
             xwm_binary_path: None,
             pw_socket: None,
+            pw_proxy_binary_path: None,
         }
     }
 
@@ -676,15 +694,18 @@ mod tests {
     #[test]
     fn validate_vmm_launch_spec_enforces_pipewire_invariants() {
         let pw_sock = PathBuf::from("/tmp/test.pw.sock");
+        let pw_proxy = PathBuf::from("/usr/libexec/microbox-pw-proxy");
 
         let mut camera_without_wayland = sample_spec();
         camera_without_wayland.guest_config.camera = true;
         camera_without_wayland.pw_socket = Some(pw_sock.clone());
+        camera_without_wayland.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&camera_without_wayland).is_err());
 
         let mut screen_cast_without_wayland = sample_spec();
         screen_cast_without_wayland.guest_config.screen_cast = true;
         screen_cast_without_wayland.pw_socket = Some(pw_sock.clone());
+        screen_cast_without_wayland.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&screen_cast_without_wayland).is_err());
 
         let mut wayland_valid = sample_spec();
@@ -698,28 +719,47 @@ mod tests {
         extra_pw_sock.pw_socket = Some(pw_sock.clone());
         assert!(validate_vmm_launch_spec(&extra_pw_sock).is_err());
 
+        let mut extra_pw_proxy = wayland_valid.clone();
+        extra_pw_proxy.pw_proxy_binary_path = Some(pw_proxy.clone());
+        assert!(validate_vmm_launch_spec(&extra_pw_proxy).is_err());
+
         let mut camera_missing_sock = wayland_valid.clone();
         camera_missing_sock.guest_config.camera = true;
+        camera_missing_sock.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&camera_missing_sock).is_err());
+
+        let mut camera_missing_proxy = wayland_valid.clone();
+        camera_missing_proxy.guest_config.camera = true;
+        camera_missing_proxy.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&camera_missing_proxy).is_err());
 
         let mut screen_cast_missing_sock = wayland_valid.clone();
         screen_cast_missing_sock.guest_config.screen_cast = true;
+        screen_cast_missing_sock.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&screen_cast_missing_sock).is_err());
+
+        let mut screen_cast_missing_proxy = wayland_valid.clone();
+        screen_cast_missing_proxy.guest_config.screen_cast = true;
+        screen_cast_missing_proxy.pw_socket = Some(pw_sock.clone());
+        assert!(validate_vmm_launch_spec(&screen_cast_missing_proxy).is_err());
 
         let mut camera_valid = wayland_valid.clone();
         camera_valid.guest_config.camera = true;
         camera_valid.pw_socket = Some(pw_sock.clone());
+        camera_valid.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&camera_valid).is_ok());
 
         let mut screen_cast_valid = wayland_valid.clone();
         screen_cast_valid.guest_config.screen_cast = true;
         screen_cast_valid.pw_socket = Some(pw_sock.clone());
+        screen_cast_valid.pw_proxy_binary_path = Some(pw_proxy.clone());
         assert!(validate_vmm_launch_spec(&screen_cast_valid).is_ok());
 
         let mut both_valid = wayland_valid;
         both_valid.guest_config.camera = true;
         both_valid.guest_config.screen_cast = true;
         both_valid.pw_socket = Some(pw_sock);
+        both_valid.pw_proxy_binary_path = Some(pw_proxy);
         assert!(validate_vmm_launch_spec(&both_valid).is_ok());
     }
 

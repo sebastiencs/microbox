@@ -236,6 +236,10 @@ struct RunArgs {
     #[arg(long = "xwm", value_name = "PATH")]
     xwm: Option<PathBuf>,
 
+    /// Path to the static microbox-pw-proxy binary.
+    #[arg(long = "pw-proxy", value_name = "PATH")]
+    pw_proxy: Option<PathBuf>,
+
     /// Path to the static microbox-init binary.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
@@ -842,6 +846,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let pw_socket = (profile.camera || profile.screen_cast)
         .then(|| profile_pw_path(&runtime_dir, &profile.name))
         .transpose()?;
+    let pw_proxy_bin = (profile.camera || profile.screen_cast)
+        .then(|| resolve_binary("microbox-pw-proxy", args.pw_proxy, "MICROBOX_PW_PROXY"))
+        .transpose()?;
 
     let spec = build_launch_spec(
         &profile,
@@ -866,6 +873,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         &host_user_share,
         resolved_flatpak.as_ref(),
         pw_socket,
+        pw_proxy_bin,
     )?;
 
     spawn_detached_supervisor(
@@ -1058,6 +1066,8 @@ mod tests {
             "/usr/libexec/microbox-portal",
             "--xwm",
             "/usr/libexec/microbox-xwm",
+            "--pw-proxy",
+            "/usr/libexec/microbox-pw-proxy",
             "--",
             "/usr/bin/sh",
             "-c",
@@ -1109,6 +1119,10 @@ mod tests {
         assert_eq!(
             args.xwm,
             Some(PathBuf::from("/usr/libexec/microbox-xwm"))
+        );
+        assert_eq!(
+            args.pw_proxy,
+            Some(PathBuf::from("/usr/libexec/microbox-pw-proxy"))
         );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
         assert!(!args.desktop);

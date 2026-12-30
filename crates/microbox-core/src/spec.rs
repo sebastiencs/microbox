@@ -32,6 +32,7 @@ pub const GUEST_GRANTS_DIR: &str = "/run/microbox-grants";
 pub const GUEST_SHIM_BIN_DIR: &str = "/run/microbox-bin";
 pub const GUEST_THEME_JSON_PATH: &str = "/run/microbox-theme.json";
 pub const GUEST_PORTAL_READY_PATH: &str = "/run/user/1000/microbox-portal.ready";
+pub const GUEST_PW_CONTROL_SOCK: &str = "/run/user/1000/microbox-pw-control.sock";
 pub const GUEST_USER_SHARE_DIR: &str = "/run/microbox-user-share";
 pub const GUEST_HOST_USR_DIR: &str = "/run/host-usr";
 pub const GUEST_FONTCONFIG_FILE: &str = "/run/microbox-fonts.conf";
@@ -182,6 +183,8 @@ pub struct VmmLaunchSpec {
     pub xwm_binary_path: Option<PathBuf>,
     #[serde(default)]
     pub pw_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub pw_proxy_binary_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -278,6 +281,7 @@ mod tests {
             portal_binary_path: None,
             xwm_binary_path: None,
             pw_socket: None,
+            pw_proxy_binary_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -308,6 +312,8 @@ mod tests {
         pw_vmm_spec.guest_config.camera = true;
         pw_vmm_spec.guest_config.screen_cast = true;
         pw_vmm_spec.pw_socket = Some(PathBuf::from("/run/user/1000/microbox/dev.pw.sock"));
+        pw_vmm_spec.pw_proxy_binary_path =
+            Some(PathBuf::from("/usr/libexec/microbox-pw-proxy"));
         let pw_vmm_json =
             serde_json::to_string(&pw_vmm_spec).expect("serialize pipewire VmmLaunchSpec");
         let pw_vmm_decoded: VmmLaunchSpec =
@@ -318,6 +324,10 @@ mod tests {
         assert_eq!(
             pw_vmm_decoded.pw_socket,
             Some(PathBuf::from("/run/user/1000/microbox/dev.pw.sock"))
+        );
+        assert_eq!(
+            pw_vmm_decoded.pw_proxy_binary_path,
+            Some(PathBuf::from("/usr/libexec/microbox-pw-proxy"))
         );
 
         let mut gpu_vmm_spec = wayland_vmm_spec.clone();
@@ -501,6 +511,7 @@ mod tests {
             portal_binary_path: None,
             xwm_binary_path: None,
             pw_socket: None,
+            pw_proxy_binary_path: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -560,6 +571,7 @@ mod tests {
             portal_binary_path: None,
             xwm_binary_path: None,
             pw_socket: None,
+            pw_proxy_binary_path: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

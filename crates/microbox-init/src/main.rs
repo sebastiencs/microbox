@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use microbox_core::{
     ClipboardPolicy, GUEST_DBUS_SOCKET, GUEST_HOST_USR_DIR, GUEST_PORTAL_SOCKET,
-    GUEST_PULSE_SOCKET, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR,
-    GpuBackend, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL, MAX_OAUTH_HTTP_BYTES, PortalRequest,
-    PortalResponse, SANDBOX_HOME, VSOCK_AUDIO_PORT, VSOCK_PORTAL_PORT, read_json_frame,
-    write_json_frame,
+    GUEST_PULSE_SOCKET, GUEST_PW_CONTROL_SOCK, GUEST_THEME_JSON_PATH, GUEST_WAYLAND_DISPLAY,
+    GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, KRUN_EXIT_CODE_IOCTL,
+    MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse, SANDBOX_HOME, VSOCK_AUDIO_PORT,
+    VSOCK_PORTAL_PORT, read_json_frame, write_json_frame,
 };
 
 use crate::fs_setup::{
@@ -858,6 +858,21 @@ fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
     Ok(())
 }
 
+fn spawn_guest_pw_proxy(uid: u32, gid: u32) -> io::Result<Option<PendingDaemon>> {
+    const PW_PROXY_BIN: &str = "/run/microbox-pw-proxy";
+
+    spawn_guest_daemon_with_ready_pipe(
+        "microbox-pw-proxy",
+        Path::new(PW_PROXY_BIN),
+        &["--control-sock", GUEST_PW_CONTROL_SOCK],
+        &[],
+        ReadyFdArg::Separate("--ready-fd"),
+        uid,
+        gid,
+    )
+    .map(Some)
+}
+
 fn spawn_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<Option<PendingDaemon>> {
     const DBUS_DAEMON_BIN: &str = "/usr/bin/dbus-daemon";
     const DBUS_CONF_PATH: &str = "/run/microbox-dbus-session.conf";
@@ -981,6 +996,15 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         None
     };
 
+    let pw_proxy_bytes = if cfg.camera || cfg.screen_cast {
+        Some(
+            fs::read("/microbox-pw-proxy")
+                .map_err(|e| format!("read /microbox-pw-proxy: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let init_bytes = if cfg.open_uri {
         Some(fs::read("/microbox-init").map_err(|e| format!("read /microbox-init: {e}"))?)
     } else {
@@ -1005,6 +1029,10 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     }
     if let Some(ref bytes) = xwm_bytes {
         fs_setup::stage_xwm_binary(bytes).map_err(|e| format!("stage_xwm_binary: {e}"))?;
+    }
+    if let Some(ref bytes) = pw_proxy_bytes {
+        fs_setup::stage_pw_proxy_binary(bytes)
+            .map_err(|e| format!("stage microbox-pw-proxy: {e}"))?;
     }
     if let Some(ref shim_bytes) = init_bytes {
         fs_setup::stage_xdg_open_shim(shim_bytes)
@@ -1056,6 +1084,12 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         {
             wave1.push(daemon);
         }
+    }
+    if (cfg.camera || cfg.screen_cast)
+        && let Some(daemon) = spawn_guest_pw_proxy(cfg.uid, cfg.gid)
+            .map_err(|e| format!("spawn_guest_pw_proxy: {e}"))?
+    {
+        wave1.push(daemon);
     }
     let mut dbus_started = false;
     if dbus_portal_enabled {

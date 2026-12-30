@@ -354,6 +354,15 @@ pub fn stage_xwm_binary(xwm_bytes: &[u8]) -> io::Result<()> {
     write_mode(Path::new("/newroot/run/microbox-xwm"), xwm_bytes, 0o755)
 }
 
+/// Stages the static `microbox-pw-proxy` binary into `/newroot/run/microbox-pw-proxy` (`0o755`).
+pub fn stage_pw_proxy_binary(pw_proxy_bytes: &[u8]) -> io::Result<()> {
+    write_mode(
+        Path::new("/newroot/run/microbox-pw-proxy"),
+        pw_proxy_bytes,
+        0o755,
+    )
+}
+
 /// Writes serialized `ThemeSnapshot` JSON to `/run/microbox-theme.json` (`0o644`).
 pub fn write_theme_json(theme: &ThemeSnapshot) -> io::Result<()> {
     let bytes = serde_json::to_vec(theme).map_err(io::Error::other)?;
