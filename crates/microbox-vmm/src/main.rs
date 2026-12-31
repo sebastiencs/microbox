@@ -606,6 +606,7 @@ mod tests {
         let passt_cfg = VmmNetConfig {
             passt_socket: PathBuf::from("/tmp/test.passt"),
             mac: [0x02, 0x12, 0x34, 0x56, 0x78, 0x9a],
+            allow_lan: false,
         };
         let proxy_sock = PathBuf::from("/tmp/test.proxy");
         let static_net = GuestNetworkConfig::StaticIpv4 {

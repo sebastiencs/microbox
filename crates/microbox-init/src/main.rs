@@ -1337,17 +1337,17 @@ where
     let mut iter = args.into_iter().skip(1);
     let first = iter
         .next()
-        .ok_or_else(|| "usage: xdg-open [--] <http(s)-uri>".to_string())?
+        .ok_or_else(|| "usage: xdg-open [--] <http(s)|mailto-uri>".to_string())?
         .into();
     let uri_os = if first == "--" {
         iter.next()
-            .ok_or_else(|| "usage: xdg-open [--] <http(s)-uri>".to_string())?
+            .ok_or_else(|| "usage: xdg-open [--] <http(s)|mailto-uri>".to_string())?
             .into()
     } else {
         first
     };
     if iter.next().is_some() {
-        return Err("usage: xdg-open [--] <http(s)-uri>".to_string());
+        return Err("usage: xdg-open [--] <http(s)|mailto-uri>".to_string());
     }
 
     let uri = uri_os
@@ -1359,10 +1359,30 @@ where
     if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("URI must not contain whitespace or control characters".to_string());
     }
+    if let Some(mailto_rest) = uri.strip_prefix("mailto:") {
+        let (addr_part, _query) = mailto_rest.split_once('?').unwrap_or((mailto_rest, ""));
+        if addr_part.is_empty() || addr_part.contains(['/', '\\']) {
+            return Err("mailto: URI must include a valid recipient address".to_string());
+        }
+        let mut count = 0usize;
+        for recipient in addr_part.split(',') {
+            count += 1;
+            let Some((local, domain)) = recipient.split_once('@') else {
+                return Err("mailto: recipient must be in local@domain form".to_string());
+            };
+            if local.is_empty() || domain.is_empty() || domain.contains('@') {
+                return Err("mailto: recipient must be in local@domain form".to_string());
+            }
+        }
+        if count == 0 {
+            return Err("mailto: URI must include a recipient address".to_string());
+        }
+        return Ok(uri);
+    }
     let rest = uri
         .strip_prefix("https://")
         .or_else(|| uri.strip_prefix("http://"))
-        .ok_or_else(|| "only http:// and https:// URIs are supported".to_string())?;
+        .ok_or_else(|| "only http://, https://, and mailto: URIs are supported".to_string())?;
     let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host_part.is_empty() {
         return Err("URI must include a non-empty host".to_string());
@@ -1529,7 +1549,11 @@ fn run_xdg_open_shim() -> i32 {
         }
     };
 
-    let oauth_port = extract_oauth_redirect_port(&uri);
+    let oauth_port = if uri.starts_with("mailto:") {
+        None
+    } else {
+        extract_oauth_redirect_port(&uri)
+    };
     let req = PortalRequest::OpenUri { uri, oauth_port };
     if let Err(err) = write_json_frame(&mut stream, &req) {
         eprintln!("xdg-open: send request: {err}");
@@ -1617,6 +1641,18 @@ mod tests {
             parse_xdg_open_uri(["/run/microbox-bin/xdg-open", "--", "http://localhost:8080"]),
             Ok("http://localhost:8080".to_string())
         );
+        assert_eq!(
+            parse_xdg_open_uri(["xdg-open", "mailto:alice@example.com"]),
+            Ok("mailto:alice@example.com".to_string())
+        );
+        assert_eq!(
+            parse_xdg_open_uri([
+                "/run/microbox-bin/xdg-open",
+                "--",
+                "mailto:alice@example.com?subject=Hello%20World"
+            ]),
+            Ok("mailto:alice@example.com?subject=Hello%20World".to_string())
+        );
 
         assert!(parse_xdg_open_uri(["xdg-open"]).is_err());
         assert!(parse_xdg_open_uri(["xdg-open", "--"]).is_err());
@@ -1626,6 +1662,12 @@ mod tests {
         assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/bad url"]).is_err());
         assert!(parse_xdg_open_uri(["xdg-open", "https://example.com/\n"]).is_err());
         assert!(parse_xdg_open_uri(["xdg-open", "https://"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:notanemail"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:@example.com"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:alice@"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:alice@example.com/bad"]).is_err());
+        assert!(parse_xdg_open_uri(["xdg-open", "mailto:alice@example.com\n"]).is_err());
     }
 
     #[test]

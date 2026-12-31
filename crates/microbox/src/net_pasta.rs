@@ -15,7 +15,18 @@ const PASST_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PASTA_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Renders the `nftables` egress filter loaded inside `pasta`'s isolated network namespace.
-pub fn render_nftables_rules(dns_forward_ip: &str) -> String {
+pub fn render_nftables_rules(dns_forward_ip: &str, allow_lan: bool) -> String {
+    let (v4_reject_set, v6_reject_set) = if allow_lan {
+        (
+            "0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4",
+            "::/128, ::1/128, ::ffff:0:0/96, fe80::/10, ff00::/8",
+        )
+    } else {
+        (
+            "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4",
+            "::/128, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8",
+        )
+    };
     format!(
         "\
 table inet microbox_egress {{
@@ -23,8 +34,8 @@ table inet microbox_egress {{
         type filter hook output priority 0; policy accept;
         ip daddr {dns_forward_ip} udp dport 53 accept;
         ip daddr {dns_forward_ip} tcp dport 53 accept;
-        ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} reject;
-        ip6 daddr {{ ::/128, ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }} reject;
+        ip daddr {{ {v4_reject_set} }} reject;
+        ip6 daddr {{ {v6_reject_set} }} reject;
     }}
 }}
 "
@@ -97,12 +108,15 @@ fn render_pasta_script(
     dns_forward_ip: &str,
 ) -> String {
     format!(
-        "set -eu\nPATH=\"${{PATH:-/usr/bin:/bin}}:/usr/sbin:/sbin\"\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-ra --no-ndp --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {dns_forward_ip}\n"
+        "set -eu\nPATH=\"${{PATH:-/usr/bin:/bin}}:/usr/sbin:/sbin\"\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {dns_forward_ip}\n"
     )
 }
 
 /// Spawns `pasta` with an isolated user+netns, applies `nftables` egress isolation, and execs `passt` in a nested unprivileged userns.
-pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, SupervisorError> {
+pub fn spawn_isolated_internet(
+    passt_sock: &Path,
+    allow_lan: bool,
+) -> Result<PastaNetGuard, SupervisorError> {
     match fs::remove_file(passt_sock) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -116,7 +130,7 @@ pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, Super
 
     let guest_ip = format_ipv4(GUEST_NET_IP);
     let gateway_ip = format_ipv4(GUEST_NET_GATEWAY);
-    let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
+    let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP, allow_lan);
     let script = render_pasta_script(&rules, &guest_ip, &gateway_ip, PASTA_DNS_FORWARD_IP);
 
     let child = Command::new("pasta")
@@ -190,7 +204,7 @@ mod tests {
 
     #[test]
     fn render_nftables_rules_allows_dns_and_blocks_lan_and_tailscale() {
-        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
+        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP, false);
 
         assert!(
             !rules.contains("oifname \"lo\" accept"),
@@ -224,12 +238,54 @@ mod tests {
     }
 
     #[test]
+    fn render_nftables_rules_allow_lan_permits_private_and_blocks_host_local() {
+        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP, true);
+
+        assert!(rules.contains("ip daddr 169.254.53.1 udp dport 53 accept;"));
+        assert!(rules.contains("ip daddr 169.254.53.1 tcp dport 53 accept;"));
+
+        for allowed in [
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+        ] {
+            assert!(
+                !rules.contains(allowed),
+                "expected allow-lan nftables rules to omit `{allowed}`"
+            );
+        }
+
+        for still_blocked in [
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+            "::/128",
+            "::1/128",
+            "::ffff:0:0/96",
+            "fe80::/10",
+            "ff00::/8",
+        ] {
+            assert!(
+                rules.contains(still_blocked),
+                "expected allow-lan nftables rules to keep blocking `{still_blocked}`"
+            );
+        }
+    }
+
+    #[test]
     fn render_pasta_script_prepends_sbin_to_path_before_nft() {
-        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
+        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP, false);
         let script = render_pasta_script(&rules, "10.0.2.15", "10.0.2.2", PASTA_DNS_FORWARD_IP);
         let path_line = r#"PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin""#;
         let path_pos = script.find(path_line).expect("PATH fallback line present");
         let nft_pos = script.find("nft -f -").expect("nft invocation present");
         assert!(path_pos < nft_pos, "PATH must be updated before calling nft");
+        assert!(!script.contains("--no-ra"));
+        assert!(!script.contains("--no-ndp"));
+        assert!(script.contains("--no-dhcp --no-dhcpv6 --no-dhcp-search"));
     }
 }

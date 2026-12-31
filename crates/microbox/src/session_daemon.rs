@@ -686,7 +686,10 @@ pub fn run_supervisor(
     remove_if_exists(&vsock_path)?;
 
     let _pasta_guard = match spec.net {
-        Some(ref net_cfg) => Some(net_pasta::spawn_isolated_internet(&net_cfg.passt_socket)?),
+        Some(ref net_cfg) => Some(net_pasta::spawn_isolated_internet(
+            &net_cfg.passt_socket,
+            net_cfg.allow_lan,
+        )?),
         None => None,
     };
     let signal_fd = block_termination_signals_signalfd()?;

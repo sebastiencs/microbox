@@ -59,8 +59,8 @@ pub struct PortalBridgeConfig {
     pub pw_handle: Option<PwBridgeHandle>,
 }
 
-/// Validates that an `OpenUri` target is an `http://` or `https://` URL with a non-empty host,
-/// bounded length, and no whitespace or ASCII control characters.
+/// Validates that an `OpenUri` target is an `http://`, `https://`, or `mailto:` URI with a
+/// non-empty host or recipient address, bounded length, and no whitespace or ASCII control characters.
 pub fn validate_open_uri(uri: &str) -> Result<(), String> {
     if uri.len() > MAX_OPEN_URI_LEN {
         return Err(format!("URI exceeds {MAX_OPEN_URI_LEN} bytes"));
@@ -75,10 +75,30 @@ pub fn validate_open_uri(uri: &str) -> Result<(), String> {
     {
         return Err("URI must not contain control characters or whitespace".to_string());
     }
+    if let Some(mailto_rest) = uri.strip_prefix("mailto:") {
+        let (addr_part, _query) = mailto_rest.split_once('?').unwrap_or((mailto_rest, ""));
+        if addr_part.is_empty() || addr_part.contains(['/', '\\']) {
+            return Err("mailto: URI must include a valid recipient address".to_string());
+        }
+        let mut count = 0usize;
+        for recipient in addr_part.split(',') {
+            count += 1;
+            let Some((local, domain)) = recipient.split_once('@') else {
+                return Err("mailto: recipient must be in local@domain form".to_string());
+            };
+            if local.is_empty() || domain.is_empty() || domain.contains('@') {
+                return Err("mailto: recipient must be in local@domain form".to_string());
+            }
+        }
+        if count == 0 {
+            return Err("mailto: URI must include a recipient address".to_string());
+        }
+        return Ok(());
+    }
     let rest = uri
         .strip_prefix("https://")
         .or_else(|| uri.strip_prefix("http://"))
-        .ok_or_else(|| "URI must start with http:// or https://".to_string())?;
+        .ok_or_else(|| "URI must start with http://, https://, or mailto:".to_string())?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if host_port.is_empty() {
@@ -2775,6 +2795,9 @@ mod tests {
         assert!(validate_open_uri("https://example.com/oauth?code=123&state=abc#frag").is_ok());
         assert!(validate_open_uri("http://127.0.0.1:8080/callback").is_ok());
         assert!(validate_open_uri("http://[::1]:9000/cb").is_ok());
+        assert!(validate_open_uri("mailto:alice@example.com").is_ok());
+        assert!(validate_open_uri("mailto:alice@example.com?subject=Hello%20World").is_ok());
+        assert!(validate_open_uri("mailto:alice@example.com,bob@example.org?cc=carol@example.net").is_ok());
 
         for bad in [
             "",
@@ -2794,6 +2817,16 @@ mod tests {
             "https://example.com/with\rreturn",
             "https://example.com/with\0nul",
             "https://example.com/with\x7fdel",
+            "mailto:",
+            "mailto:?subject=hi",
+            "mailto:notanemail",
+            "mailto:@example.com",
+            "mailto:alice@",
+            "mailto:alice@bob@example.com",
+            "mailto:alice@example.com,",
+            "mailto:alice@example.com/bad",
+            "mailto:alice@example.com\\bad",
+            "mailto:alice@example.com\n",
         ] {
             assert!(
                 validate_open_uri(bad).is_err(),

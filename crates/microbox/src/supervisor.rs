@@ -778,7 +778,11 @@ pub fn build_launch_spec(
                     gateway: GUEST_NET_GATEWAY,
                     dns: GUEST_NET_GATEWAY,
                 },
-                Some(VmmNetConfig { passt_socket, mac }),
+                Some(VmmNetConfig {
+                    passt_socket,
+                    mac,
+                    allow_lan: profile.allow_lan,
+                }),
                 None,
             )
         }
@@ -1121,6 +1125,7 @@ mod tests {
             env,
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            allow_lan: false,
             wayland: false,
             gpu: false,
             gpu_backend: GpuBackend::Venus,
@@ -1288,6 +1293,7 @@ mod tests {
             env: BTreeMap::new(),
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            allow_lan: false,
             wayland: false,
             gpu: false,
             gpu_backend: GpuBackend::Venus,
@@ -1436,6 +1442,7 @@ mod tests {
             env: BTreeMap::new(),
             network: NetworkMode::None,
             allow_hosts: Vec::new(),
+            allow_lan: false,
             wayland: false,
             gpu: false,
             gpu_backend: GpuBackend::Venus,
@@ -1586,6 +1593,7 @@ mod tests {
             Some(VmmNetConfig {
                 passt_socket: tmp.path().join("a.passt"),
                 mac: [0x02, 0x23, 0x45, 0x67, 0x89, 0xab],
+                allow_lan: false,
             })
         );
         assert_eq!(inet_spec.vsock_proxy_socket, None);

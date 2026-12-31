@@ -96,6 +96,7 @@ pub struct Profile {
     pub env: BTreeMap<String, String>,
     pub network: NetworkMode, // default: Internet
     pub allow_hosts: Vec<String>,
+    pub allow_lan: bool,            // default: false
     pub wayland: bool,              // default: false
     pub gpu: bool,                  // default: false
     pub gpu_backend: GpuBackend,    // default: Venus
@@ -128,6 +129,7 @@ impl Profile {
             env: BTreeMap::new(),
             network: NetworkMode::Internet,
             allow_hosts: Vec::new(),
+            allow_lan: false,
             wayland: false,
             gpu: false,
             gpu_backend: GpuBackend::Venus,
@@ -431,6 +433,12 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         return Err(ProfileError::InvalidValue {
             field: "allow-hosts",
             reason: "network \"allowlist\" requires at least one allow-hosts entry".into(),
+        });
+    }
+    if profile.allow_lan && profile.network != NetworkMode::Internet {
+        return Err(ProfileError::InvalidValue {
+            field: "allow-lan",
+            reason: "allow-lan requires network \"internet\"".to_string(),
         });
     }
 
@@ -846,9 +854,10 @@ mod kdl_parser {
             let directive = node.name().value();
             match directive {
                 "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "flatpak" | "home"
-                | "network" | "desktop" | "wayland" | "gpu" | "gpu-backend" | "clipboard"
-                | "audio" | "microphone" | "open-uri" | "notifications" | "file-chooser"
-                | "user-fonts" | "user-themes" | "xwayland" | "camera" | "screen-cast" => {
+                | "network" | "allow-lan" | "desktop" | "wayland" | "gpu" | "gpu-backend"
+                | "clipboard" | "audio" | "microphone" | "open-uri" | "notifications"
+                | "file-chooser" | "user-fonts" | "user-themes" | "xwayland" | "camera"
+                | "screen-cast" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -922,6 +931,9 @@ mod kdl_parser {
                                     });
                                 }
                             };
+                        }
+                        "allow-lan" => {
+                            profile.allow_lan = single_bool_arg(node, "allow-lan")?;
                         }
                         "desktop" => {
                             desktop_enabled = single_bool_arg(node, "desktop")?;
@@ -1088,6 +1100,7 @@ mod tests {
         assert!(minimal.env.is_empty());
         assert_eq!(minimal.network, NetworkMode::Internet);
         assert!(minimal.allow_hosts.is_empty());
+        assert!(!minimal.allow_lan);
         assert!(!minimal.wayland);
         assert!(!minimal.gpu);
         assert_eq!(minimal.gpu_backend, GpuBackend::Venus);
@@ -1212,6 +1225,7 @@ mod tests {
             "rootfs \"host-filtered\"\nrootfs \"/tmp/r\"",
             "home \"/tmp/h1\"\nhome \"/tmp/h2\"",
             "network \"none\"\nnetwork \"internet\"",
+            "allow-lan #true\nallow-lan #false",
             "wayland #true\nwayland #false",
             "gpu #true\ngpu #false",
             "gpu-backend \"venus\"\ngpu-backend \"drm\"",
@@ -1240,6 +1254,11 @@ mod tests {
             "memory-mib 127",
             "memory-mib 4294967296",
             "network \"bridged\"",
+            "allow-lan \"true\"",
+            "allow-lan 1",
+            "allow-lan",
+            "allow-lan #true #false",
+            "allow-lan #true { child 1; }",
             "workdir \"relative/path\"",
             "workdir \"/workspace/../escape\"",
             "workdir \"/workspace/./sub\"",
@@ -1812,6 +1831,58 @@ mod tests {
                 field: "flatpak",
                 ..
             }
+        ));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_allow_lan_parses_and_requires_internet_network() {
+        let p = parse_profile_kdl(
+            "lan-box",
+            r#"
+                command "/usr/bin/sh"
+                allow-lan #true
+            "#,
+        )
+        .expect("allow-lan #true parses");
+        assert!(p.allow_lan);
+        validate_profile(&p).expect("allow-lan #true validates with default network internet");
+
+        let p_off = parse_profile_kdl(
+            "lan-off",
+            r#"
+                command "/usr/bin/sh"
+                allow-lan #false
+            "#,
+        )
+        .expect("allow-lan #false parses");
+        assert!(!p_off.allow_lan);
+
+        let mut none_lan = parse_profile_kdl(
+            "none-lan",
+            r#"
+                command "/usr/bin/sh"
+                network "none"
+                allow-lan #true
+            "#,
+        )
+        .expect("network none + allow-lan parses before validation");
+        assert!(matches!(
+            validate_profile(&none_lan),
+            Err(ProfileError::InvalidValue {
+                field: "allow-lan",
+                ..
+            })
+        ));
+
+        none_lan.network = NetworkMode::Allowlist;
+        none_lan.allow_hosts = vec!["example.com".to_string()];
+        assert!(matches!(
+            validate_profile(&none_lan),
+            Err(ProfileError::InvalidValue {
+                field: "allow-lan",
+                ..
+            })
         ));
     }
 }

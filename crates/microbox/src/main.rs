@@ -160,6 +160,10 @@ struct RunArgs {
     #[arg(long = "allow-host", value_name = "PATTERN")]
     allow_hosts: Vec<String>,
 
+    /// Allow egress to LAN/Tailscale private IP ranges (RFC1918, CGNAT, ULA) in `--net internet` mode.
+    #[arg(long = "allow-lan")]
+    allow_lan: bool,
+
     /// Set an environment variable inside the guest (`KEY=VAL`, repeatable).
     #[arg(long = "env", short = 'e', value_name = "KEY=VAL")]
     env_vars: Vec<String>,
@@ -271,6 +275,10 @@ struct RunArgs {
     /// Disable screen-cast portal access (overrides profile settings).
     #[arg(long = "no-screen-cast", conflicts_with = "screen_cast")]
     no_screen_cast: bool,
+
+    /// Block egress to LAN/Tailscale private IP ranges (overrides profile settings).
+    #[arg(long = "no-allow-lan", conflicts_with = "allow_lan")]
+    no_allow_lan: bool,
 
     /// Stage a host file into /run/microbox-grants and append its guest path to the command (repeatable).
     #[arg(long = "grant", value_name = "HOST_FILE")]
@@ -809,6 +817,9 @@ fn apply_negation_flags(profile: &mut Profile, args: &RunArgs) {
     if args.no_screen_cast {
         profile.screen_cast = false;
     }
+    if args.no_allow_lan {
+        profile.allow_lan = false;
+    }
 }
 
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
@@ -819,6 +830,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || !args.mounts.is_empty()
         || args.net.is_some()
         || !args.allow_hosts.is_empty()
+        || args.allow_lan
         || args.wayland
         || args.gpu
         || args.gpu_backend.is_some()
@@ -844,7 +856,8 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.no_user_themes
         || args.no_xwayland
         || args.no_camera
-        || args.no_screen_cast;
+        || args.no_screen_cast
+        || args.no_allow_lan;
     let (mut profile, explicit) = load_or_synthesize_profile(&args)?;
 
     if args.desktop {
@@ -877,6 +890,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     profile
         .allow_hosts
         .extend(args.allow_hosts.iter().map(|h| h.to_ascii_lowercase()));
+    if args.allow_lan {
+        profile.allow_lan = true;
+    }
     if args.wayland {
         profile.wayland = true;
     }
@@ -1404,6 +1420,52 @@ mod tests {
         );
         assert_eq!(args.cmd, vec!["/usr/bin/sh", "-c", "echo hi"]);
         assert!(!args.desktop);
+
+        let lan_cli = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "lanbox",
+            "--allow-lan",
+            "--",
+            "/usr/bin/sh",
+        ])
+        .expect("parse run --allow-lan");
+        let Commands::Run(lan_args) = lan_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(lan_args.allow_lan);
+        assert!(!lan_args.no_allow_lan);
+
+        let no_lan_cli = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "lanbox",
+            "--no-allow-lan",
+            "--",
+            "/usr/bin/sh",
+        ])
+        .expect("parse run --no-allow-lan");
+        let Commands::Run(no_lan_args) = no_lan_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(no_lan_args.no_allow_lan);
+        let mut no_lan_profile = Profile::with_defaults("lanbox");
+        no_lan_profile.allow_lan = true;
+        apply_negation_flags(&mut no_lan_profile, &no_lan_args);
+        assert!(!no_lan_profile.allow_lan);
+
+        assert!(
+            Cli::try_parse_from([
+                "microbox",
+                "run",
+                "lanbox",
+                "--allow-lan",
+                "--no-allow-lan",
+                "--",
+                "/usr/bin/sh",
+            ])
+            .is_err()
+        );
 
         let desktop_cli =
             Cli::try_parse_from(["microbox", "run", "gui", "--desktop", "--", "firefox"])

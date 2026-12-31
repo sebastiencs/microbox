@@ -58,6 +58,8 @@ pub enum GuestNetworkConfig {
 pub struct VmmNetConfig {
     pub passt_socket: PathBuf,
     pub mac: [u8; 6],
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +551,7 @@ mod tests {
             net: Some(VmmNetConfig {
                 passt_socket: PathBuf::from("/run/user/1000/microbox/dev.passt"),
                 mac: [0x02, 0x12, 0x34, 0x56, 0x78, 0x9a],
+                allow_lan: false,
             }),
             vsock_proxy_socket: None,
             wayland_socket: None,
