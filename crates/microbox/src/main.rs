@@ -1,3 +1,4 @@
+mod amdgpu_virtio;
 mod audio_bridge;
 mod desktop;
 mod doctor;
@@ -422,6 +423,9 @@ struct SupervisorArgs {
 
     #[arg(long)]
     ready_fd: Option<RawFd>,
+
+    #[arg(long)]
+    virglrenderer_lib_dir: Option<PathBuf>,
 }
 
 fn parse_env_arg(raw: &str) -> Result<(String, String), SupervisorError> {
@@ -1056,6 +1060,7 @@ fn spawn_detached_supervisor(
     sock_path: &Path,
     allow_hosts: &[String],
     allow_microphone: bool,
+    virglrenderer_lib_dir: Option<&Path>,
 ) -> Result<(), SupervisorError> {
     let memfd = create_spec_memfd(spec)?;
     let (read_fd, write_fd) = create_ready_pipe()?;
@@ -1078,6 +1083,9 @@ fn spawn_detached_supervisor(
     }
     if allow_microphone {
         cmd.arg("--microphone");
+    }
+    if let Some(dir) = virglrenderer_lib_dir {
+        cmd.arg("--virglrenderer-lib-dir").arg(dir);
     }
     let sup_log_path = sock_path.with_extension("supervisor.log");
     if let Some(parent) = sup_log_path.parent() {
@@ -1376,6 +1384,12 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         return run_exec_over_socket_with_options(&sock_path, exec_params, send_stdin);
     }
 
+    let gpu_backend_explicit = explicit.gpu_backend || args.gpu_backend.is_some();
+    let gpu_res = amdgpu_virtio::resolve_for_boot(&mut profile, gpu_backend_explicit);
+    if let Some(ref warn) = gpu_res.warning {
+        eprintln!("{warn}");
+    }
+
     if !files_to_stage.is_empty() {
         profile.file_chooser = true;
     }
@@ -1503,6 +1517,9 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
     if dbus_portal_enabled {
         spec.secrets_key_path = Some(ensure_secrets_key(&state_dir)?);
     }
+    if let Some(ref bundle) = gpu_res.bundle {
+        amdgpu_virtio::apply_guest_bundle(&mut spec, &mut exec_params.env, bundle);
+    }
 
     spawn_detached_supervisor(
         &profile.name,
@@ -1511,6 +1528,10 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         &sock_path,
         &profile.allow_hosts,
         profile.microphone,
+        gpu_res
+            .bundle
+            .as_ref()
+            .map(|b| b.virglrenderer_lib_dir.as_path()),
     )?;
     stage_cli_files(
         &grants_dir_path,
@@ -1742,6 +1763,7 @@ fn main() -> ExitCode {
             args.allow_hosts,
             args.microphone,
             args.ready_fd,
+            args.virglrenderer_lib_dir,
         )
         .map(|()| 0),
     };
@@ -2060,6 +2082,7 @@ mod tests {
             vec!["api.anthropic.com", "*.github.com"]
         );
         assert!(!sup_args.microphone);
+        assert_eq!(sup_args.virglrenderer_lib_dir, None);
 
         let sup_mic_cli = Cli::try_parse_from([
             "microbox",
@@ -2071,12 +2094,18 @@ mod tests {
             "--spec-fd",
             "5",
             "--microphone",
+            "--virglrenderer-lib-dir",
+            "/opt/amdgpu-virtio/virglrenderer",
         ])
-        .expect("parse __supervisor --microphone");
+        .expect("parse __supervisor --microphone --virglrenderer-lib-dir");
         let Commands::Supervisor(sup_mic_args) = sup_mic_cli.command else {
             panic!("expected Commands::Supervisor");
         };
         assert!(sup_mic_args.microphone);
+        assert_eq!(
+            sup_mic_args.virglrenderer_lib_dir,
+            Some(PathBuf::from("/opt/amdgpu-virtio/virglrenderer"))
+        );
     }
 
     #[test]

@@ -247,6 +247,73 @@ fn check_pulse_socket() -> CheckResult {
     check_pulse_socket_with(crate::audio_bridge::resolve_host_pulse_socket())
 }
 
+fn check_amdgpu_virtio_with(
+    host_is_amdgpu: bool,
+    bundle: Option<(&crate::amdgpu_virtio::AmdgpuVirtioBundle, crate::amdgpu_virtio::BundleHealth)>,
+) -> CheckResult {
+    use crate::amdgpu_virtio::BundleHealth;
+
+    match bundle {
+        Some((b, BundleHealth::Healthy)) => CheckResult {
+            name: "amdgpu-virtio",
+            status: CheckStatus::Ok,
+            detail: format!("{} (ready for AMD --gpu-backend drm)", b.root.display()),
+            required: false,
+        },
+        Some((b, BundleHealth::Incomplete { missing_files })) => {
+            let first = missing_files
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            CheckResult {
+                name: "amdgpu-virtio",
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} is incomplete (missing {} file(s), e.g. {}; re-run scripts/build-amdgpu-virtio.sh)",
+                    b.root.display(),
+                    missing_files.len(),
+                    first
+                ),
+                required: false,
+            }
+        }
+        Some((b, BundleHealth::Stale { missing_libs })) => CheckResult {
+            name: "amdgpu-virtio",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{} has missing shared libraries ({}; re-run scripts/build-amdgpu-virtio.sh)",
+                b.root.display(),
+                missing_libs.join(", ")
+            ),
+            required: false,
+        },
+        None if host_is_amdgpu => CheckResult {
+            name: "amdgpu-virtio",
+            status: CheckStatus::Warn,
+            detail: "not installed (optional; run scripts/build-amdgpu-virtio.sh for AMD native context + VA-API HW video decode)".to_string(),
+            required: false,
+        },
+        None => CheckResult {
+            name: "amdgpu-virtio",
+            status: CheckStatus::Ok,
+            detail: "not needed (no amdgpu render node detected)".to_string(),
+            required: false,
+        },
+    }
+}
+
+fn check_amdgpu_virtio() -> CheckResult {
+    let host_is_amdgpu = crate::amdgpu_virtio::host_has_amdgpu();
+    let discovered = crate::amdgpu_virtio::discover_bundle().map(|b| {
+        let health = crate::amdgpu_virtio::check_bundle_health(&b);
+        (b, health)
+    });
+    check_amdgpu_virtio_with(
+        host_is_amdgpu,
+        discovered.as_ref().map(|(b, h)| (b, h.clone())),
+    )
+}
+
 pub fn doctor_exit_code(results: &[CheckResult]) -> i32 {
     if results
         .iter()
@@ -316,6 +383,7 @@ pub fn run_doctor() -> i32 {
         check_wayland_display(),
         check_pipewire_socket(),
         check_pulse_socket(),
+        check_amdgpu_virtio(),
     ];
 
     print!("{}", format_doctor_report(&results));
@@ -489,5 +557,74 @@ mod tests {
         assert!(report.contains("[warn] pulseaudio:"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_amdgpu_virtio_with_covers_healthy_incomplete_stale_missing_amd_and_non_amd() {
+        use crate::amdgpu_virtio::{AmdgpuVirtioBundle, BundleHealth};
+
+        let bundle = AmdgpuVirtioBundle {
+            root: PathBuf::from("/opt/amdgpu-virtio"),
+            virglrenderer_lib_dir: PathBuf::from("/opt/amdgpu-virtio/virglrenderer"),
+            mesa_dir: PathBuf::from("/opt/amdgpu-virtio/mesa"),
+        };
+
+        let healthy = check_amdgpu_virtio_with(true, Some((&bundle, BundleHealth::Healthy)));
+        assert_eq!(healthy.name, "amdgpu-virtio");
+        assert!(!healthy.required);
+        assert_eq!(healthy.status, CheckStatus::Ok);
+        assert!(healthy.detail.contains("/opt/amdgpu-virtio"));
+        assert!(healthy.detail.contains("--gpu-backend drm"));
+
+        let incomplete = check_amdgpu_virtio_with(
+            true,
+            Some((
+                &bundle,
+                BundleHealth::Incomplete {
+                    missing_files: vec![
+                        PathBuf::from("mesa/lib64/libvulkan_radeon.so"),
+                        PathBuf::from("mesa/lib64/gbm/dri_gbm.so"),
+                    ],
+                },
+            )),
+        );
+        assert_eq!(incomplete.name, "amdgpu-virtio");
+        assert!(!incomplete.required);
+        assert_eq!(incomplete.status, CheckStatus::Warn);
+        assert!(incomplete.detail.contains("/opt/amdgpu-virtio"));
+        assert!(incomplete.detail.contains("2"));
+        assert!(incomplete.detail.contains("mesa/lib64/libvulkan_radeon.so"));
+        assert!(incomplete.detail.contains("scripts/build-amdgpu-virtio.sh"));
+
+        let stale = check_amdgpu_virtio_with(
+            true,
+            Some((
+                &bundle,
+                BundleHealth::Stale {
+                    missing_libs: vec![
+                        "libLLVM.so.23.1".to_string(),
+                        "libdrm_amdgpu.so.1".to_string(),
+                    ],
+                },
+            )),
+        );
+        assert_eq!(stale.name, "amdgpu-virtio");
+        assert!(!stale.required);
+        assert_eq!(stale.status, CheckStatus::Warn);
+        assert!(stale.detail.contains("/opt/amdgpu-virtio"));
+        assert!(stale.detail.contains("libLLVM.so.23.1, libdrm_amdgpu.so.1"));
+        assert!(stale.detail.contains("scripts/build-amdgpu-virtio.sh"));
+
+        let missing_amd = check_amdgpu_virtio_with(true, None);
+        assert_eq!(missing_amd.name, "amdgpu-virtio");
+        assert!(!missing_amd.required);
+        assert_eq!(missing_amd.status, CheckStatus::Warn);
+        assert!(missing_amd.detail.contains("scripts/build-amdgpu-virtio.sh"));
+
+        let missing_non_amd = check_amdgpu_virtio_with(false, None);
+        assert_eq!(missing_non_amd.name, "amdgpu-virtio");
+        assert!(!missing_non_amd.required);
+        assert_eq!(missing_non_amd.status, CheckStatus::Ok);
+        assert!(missing_non_amd.detail.contains("not needed"));
     }
 }

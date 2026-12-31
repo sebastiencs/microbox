@@ -150,11 +150,12 @@ impl Profile {
     }
 }
 
-/// Tracks which resource fields were explicitly set in a KDL profile.
+/// Tracks which resource and GPU backend fields were explicitly set in a KDL profile.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ExplicitProfileFields {
     pub vcpus: bool,
     pub memory_mib: bool,
+    pub gpu_backend: bool,
 }
 
 /// Returns the host's available logical CPU count, clamped to `1..=255` (fallback `2`).
@@ -1089,6 +1090,7 @@ mod kdl_parser {
         let explicit = ExplicitProfileFields {
             vcpus: seen_singletons.contains("vcpus"),
             memory_mib: seen_singletons.contains("memory-mib"),
+            gpu_backend: seen_singletons.contains("gpu-backend"),
         };
 
         Ok((profile, explicit))
@@ -1982,5 +1984,25 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_explicit_gpu_backend_flag_tracks_presence() {
+        let (_, omitted) =
+            parse_profile_kdl_with_explicit("omitted", "gpu #true\n").expect("omitted parses");
+        assert!(!omitted.gpu_backend);
+
+        let (venus_prof, venus_exp) =
+            parse_profile_kdl_with_explicit("venus", "gpu #true\ngpu-backend \"venus\"\n")
+                .expect("explicit venus parses");
+        assert!(venus_exp.gpu_backend);
+        assert_eq!(venus_prof.gpu_backend, GpuBackend::Venus);
+
+        let (drm_prof, drm_exp) =
+            parse_profile_kdl_with_explicit("drm", "gpu #true\ngpu-backend \"drm\"\n")
+                .expect("explicit drm parses");
+        assert!(drm_exp.gpu_backend);
+        assert_eq!(drm_prof.gpu_backend, GpuBackend::Drm);
     }
 }
