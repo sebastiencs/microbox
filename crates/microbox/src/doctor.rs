@@ -49,6 +49,26 @@ fn check_kvm() -> CheckResult {
     }
 }
 
+fn check_libkrunfw() -> CheckResult {
+    let handle = unsafe { libc::dlopen(c"libkrunfw.so.6".as_ptr(), libc::RTLD_LAZY) };
+    if !handle.is_null() {
+        unsafe { libc::dlclose(handle) };
+        CheckResult {
+            name: "libkrunfw.so.6",
+            status: CheckStatus::Ok,
+            detail: "libkrunfw.so.6 found".to_string(),
+            required: true,
+        }
+    } else {
+        CheckResult {
+            name: "libkrunfw.so.6",
+            status: CheckStatus::Fail,
+            detail: "libkrunfw.so.6 not found (run scripts/build-libkrunfw6.sh or scripts/build-libkrunfw-tiny.sh)".to_string(),
+            required: true,
+        }
+    }
+}
+
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
@@ -195,6 +215,38 @@ fn check_pipewire_socket() -> CheckResult {
     check_pipewire_socket_from(runtime_dir.as_deref())
 }
 
+fn check_pulse_socket_with(
+    resolved: Result<PathBuf, crate::supervisor::SupervisorError>,
+) -> CheckResult {
+    match resolved {
+        Ok(path) if path.exists() => CheckResult {
+            name: "pulseaudio",
+            status: CheckStatus::Ok,
+            detail: path.display().to_string(),
+            required: false,
+        },
+        Ok(path) => CheckResult {
+            name: "pulseaudio",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{} not found (--audio / --microphone will be unavailable)",
+                path.display()
+            ),
+            required: false,
+        },
+        Err(err) => CheckResult {
+            name: "pulseaudio",
+            status: CheckStatus::Warn,
+            detail: format!("{err} (--audio / --microphone will be unavailable)"),
+            required: false,
+        },
+    }
+}
+
+fn check_pulse_socket() -> CheckResult {
+    check_pulse_socket_with(crate::audio_bridge::resolve_host_pulse_socket())
+}
+
 pub fn doctor_exit_code(results: &[CheckResult]) -> i32 {
     if results
         .iter()
@@ -246,6 +298,7 @@ pub fn run_doctor() -> i32 {
     let sbin_dirs = [Path::new("/usr/sbin"), Path::new("/sbin")];
     let results = vec![
         check_kvm(),
+        check_libkrunfw(),
         check_helper_binary("microbox-vmm", "MICROBOX_VMM", true),
         check_helper_binary("microbox-init", "MICROBOX_INIT", true),
         check_helper_binary("microbox-wl-proxy", "MICROBOX_WL_PROXY", false),
@@ -259,9 +312,10 @@ pub fn run_doctor() -> i32 {
         check_command_in_path("dbus-daemon", &[]),
         check_command_in_path("Xwayland", &[]),
         check_command_in_path("zenity", &[]),
-        check_command_in_path("gdbus", &[]),
+        check_command_in_path("xdg-open", &[]),
         check_wayland_display(),
         check_pipewire_socket(),
+        check_pulse_socket(),
     ];
 
     print!("{}", format_doctor_report(&results));
@@ -376,6 +430,63 @@ mod tests {
         let ok_res = check_wayland_display_with(Ok(present_sock.clone()));
         assert_eq!(ok_res.status, CheckStatus::Ok);
         assert_eq!(ok_res.detail, present_sock.display().to_string());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_pulse_socket_and_libkrunfw_format_cleanly() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-doctor-pulse-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let missing_pulse = root.join("pulse-native");
+        let warn_missing = check_pulse_socket_with(Ok(missing_pulse.clone()));
+        assert_eq!(warn_missing.name, "pulseaudio");
+        assert_eq!(warn_missing.status, CheckStatus::Warn);
+        assert!(!warn_missing.required);
+        assert!(warn_missing.detail.contains("--audio"));
+        assert!(warn_missing.detail.contains("--microphone"));
+
+        let warn_err = check_pulse_socket_with(Err(crate::supervisor::SupervisorError::Protocol(
+            "PULSE_SERVER and XDG_RUNTIME_DIR are unset or empty".to_string(),
+        )));
+        assert_eq!(warn_err.status, CheckStatus::Warn);
+        assert!(warn_err.detail.contains("--audio"));
+
+        let present_pulse = root.join("native");
+        fs::write(&present_pulse, b"").unwrap();
+        let ok_pulse = check_pulse_socket_with(Ok(present_pulse.clone()));
+        assert_eq!(ok_pulse.status, CheckStatus::Ok);
+        assert_eq!(ok_pulse.detail, present_pulse.display().to_string());
+
+        let libkrunfw_res = check_libkrunfw();
+        assert_eq!(libkrunfw_res.name, "libkrunfw.so.6");
+        assert!(libkrunfw_res.required);
+        assert!(matches!(
+            libkrunfw_res.status,
+            CheckStatus::Ok | CheckStatus::Fail
+        ));
+
+        let report = format_doctor_report(&[
+            CheckResult {
+                name: "libkrunfw.so.6",
+                status: CheckStatus::Fail,
+                detail: "libkrunfw.so.6 not found (run scripts/build-libkrunfw6.sh or scripts/build-libkrunfw-tiny.sh)".to_string(),
+                required: true,
+            },
+            ok_pulse,
+            warn_missing,
+        ]);
+        assert!(report.contains("[fail] libkrunfw.so.6:"));
+        assert!(report.contains("[ok]   pulseaudio:"));
+        assert!(report.contains("[warn] pulseaudio:"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1557,9 +1557,9 @@ struct PortalBinaries {
 impl Default for PortalBinaries {
     fn default() -> Self {
         Self {
-            xdg_open: PathBuf::from("/usr/bin/xdg-open"),
-            gdbus: PathBuf::from("/usr/bin/gdbus"),
-            zenity: PathBuf::from("/usr/bin/zenity"),
+            xdg_open: PathBuf::from("xdg-open"),
+            gdbus: PathBuf::from("gdbus"),
+            zenity: PathBuf::from("zenity"),
             prefer_dbus: true,
         }
     }
@@ -4285,5 +4285,14 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         watcher.join();
+    }
+
+    #[test]
+    fn portal_binaries_default_resolves_via_path() {
+        let bins = PortalBinaries::default();
+        assert_eq!(bins.xdg_open, PathBuf::from("xdg-open"));
+        assert_eq!(bins.gdbus, PathBuf::from("gdbus"));
+        assert_eq!(bins.zenity, PathBuf::from("zenity"));
+        assert!(bins.prefer_dbus);
     }
 }
