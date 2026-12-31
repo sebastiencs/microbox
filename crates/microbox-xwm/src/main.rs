@@ -427,6 +427,11 @@ impl XwmModel {
                         }
                     }
                 }
+                WlProxyEvent::DndSourceActions { source_actions } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.handle_wayland_dnd_source_actions(source_actions);
+                    }
+                }
                 WlProxyEvent::DndMotion { time, x, y } => {
                     if let Some(ref mut x11_wm) = state.x11_wm
                         && let Err(err) = x11_wm.handle_wayland_dnd_motion(time, x, y)

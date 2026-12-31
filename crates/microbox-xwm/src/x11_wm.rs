@@ -1080,6 +1080,14 @@ impl<C: Connection> X11Wm<C> {
         Ok(Vec::new())
     }
 
+    /// Updates `source_actions` on the active Xdnd session when
+    /// `wl_data_offer.source_actions` arrives after `wl_data_device.enter`.
+    pub fn handle_wayland_dnd_source_actions(&mut self, source_actions: u32) {
+        if let Some(ref mut active) = self.active_xdnd {
+            active.source_actions = source_actions;
+        }
+    }
+
     /// Handles a Wayland `wl_data_device.motion` DnD event, sending `XdndPosition`.
     pub fn handle_wayland_dnd_motion(&mut self, time: u32, x: i32, y: i32) -> Result<(), String> {
         let Some(ref dnd) = self.active_xdnd else {
@@ -1608,7 +1616,10 @@ impl<C: Connection> X11Wm<C> {
                             && let Some(ref mut active) = self.active_xdnd
                             && data32[0] == active.target_window
                         {
-                            let accepted = (data32[1] & 1) != 0;
+                            if active.dropped {
+                                continue;
+                            }
+                            let accepted = (data32[1] & 1) != 0 && !active.mime_types.is_empty();
                             let action_atom = data32[4];
                             active.last_accepted = accepted;
                             let (dnd_actions, preferred) = if !accepted {
@@ -1641,10 +1652,9 @@ impl<C: Connection> X11Wm<C> {
                             out.extend_from_slice(&wl_proxy.accept_dnd_offer(active.serial, mime));
                             out.extend_from_slice(&wl_proxy.set_dnd_actions(dnd_actions, preferred));
                         } else if e.type_ == self.atoms.xdnd_finished
-                            && self
-                                .active_xdnd
-                                .as_ref()
-                                .is_some_and(|active| data32[0] == active.target_window)
+                            && self.active_xdnd.as_ref().is_some_and(|active| {
+                                active.dropped && data32[0] == active.target_window
+                            })
                         {
                             let active = self.active_xdnd.take().expect("active_xdnd is Some");
                             let accepted = active.xdnd_version < 5 || (data32[1] & 1) != 0;
@@ -2955,7 +2965,7 @@ mod tests {
         read_string, read_u32,
     };
     use crate::wl_proxy::{
-        WL_DATA_DEVICE_EVT_DATA_OFFER, WL_DATA_DEVICE_EVT_ENTER,
+        WL_DATA_DEVICE_EVT_DATA_OFFER, WL_DATA_DEVICE_EVT_DROP, WL_DATA_DEVICE_EVT_ENTER,
         WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
         WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE, WL_DATA_DEVICE_REQ_SET_SELECTION,
         WL_DATA_OFFER_EVT_OFFER, WL_DATA_OFFER_EVT_SOURCE_ACTIONS, WL_DATA_OFFER_REQ_ACCEPT,
@@ -7385,7 +7395,11 @@ mod tests {
             WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
         );
 
-        // handle_wayland_dnd_drop -> sends XdndDrop
+        // Wayland wl_data_device.drop -> handle_wayland_dnd_drop -> sends XdndDrop
+        let mut up_drop = Vec::new();
+        encode_wl_message(&mut up_drop, dd_id, WL_DATA_DEVICE_EVT_DROP, &[]);
+        let (_, _, _, drop_wl_ev) = wl_proxy.process_upstream(&up_drop, Vec::new()).unwrap();
+        assert!(matches!(drop_wl_ev.as_slice(), [WlProxyEvent::DndDrop]));
         let drop_syn = wm.handle_wayland_dnd_drop(&mut wl_proxy).unwrap();
         assert!(drop_syn.is_empty());
         let drop_reqs = wm.conn().take_requests();
@@ -7530,6 +7544,10 @@ mod tests {
             .into(),
         );
         wm.drain_events(&mut wl_proxy).unwrap();
+        let mut up_drop2 = Vec::new();
+        encode_wl_message(&mut up_drop2, dd_id, WL_DATA_DEVICE_EVT_DROP, &[]);
+        let (_, _, _, drop_wl_ev2) = wl_proxy.process_upstream(&up_drop2, Vec::new()).unwrap();
+        assert!(matches!(drop_wl_ev2.as_slice(), [WlProxyEvent::DndDrop]));
         wm.handle_wayland_dnd_drop(&mut wl_proxy).unwrap();
         wm.conn().push_event(
             ClientMessageEvent::new(
@@ -7544,5 +7562,244 @@ mod tests {
         assert_eq!(rej_wl.len(), 1);
         assert_eq!(rej_wl[0].obj_id, 0xFF00_0021);
         assert_eq!(rej_wl[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+    }
+
+    #[test]
+    fn xdnd_post_enter_source_actions_and_finish_guards() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let atoms = *wm.atoms();
+
+        let mut wl_proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "wl_seat", 7),
+            (2, "wl_data_device_manager", 3),
+            (3, "xdg_wm_base", 5),
+        ] {
+            let mut g = Vec::new();
+            put_u32(&mut g, name);
+            put_string(&mut g, iface);
+            put_u32(&mut g, ver);
+            encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        }
+        let (_, syn_init, _, _) = wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+        let dd_id = read_u32(&parse_all_wl(&syn_init)[2].payload, 0).unwrap();
+
+        let serial: u64 = 0x1111_2222_3333_4444;
+        assert!(wm.on_wl_surface_serial(20, serial, &mut wl_proxy).is_empty());
+        wm.conn().set_prop_u32(
+            0x200,
+            atoms.xdnd_aware,
+            Atom::from(AtomEnum::ATOM),
+            &[5],
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x200,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([
+                    (serial & 0xFFFF_FFFF) as u32,
+                    (serial >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                ]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().take_requests();
+
+        // Enter without pre-enter source_actions.
+        let mut up_dnd = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0050);
+        encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_string(&mut p, "text/plain");
+        encode_wl_message(&mut up_dnd, 0xFF00_0050, WL_DATA_OFFER_EVT_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 200);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 0);
+        put_i32(&mut p, 0);
+        put_u32(&mut p, 0xFF00_0050);
+        encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+        let (_, _, _, ev) = wl_proxy.process_upstream(&up_dnd, Vec::new()).unwrap();
+        let WlProxyEvent::DndEnter {
+            wl_surface_id,
+            serial: enter_serial,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        } = ev.into_iter().next().unwrap()
+        else {
+            panic!("expected DndEnter");
+        };
+        assert_eq!(source_actions, 0);
+        wm.handle_wayland_dnd_enter(
+            &mut wl_proxy,
+            wl_surface_id,
+            enter_serial,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        )
+        .unwrap();
+
+        // Post-enter WL_DATA_OFFER_EVT_SOURCE_ACTIONS updates active_xdnd.source_actions.
+        let mut up_act = Vec::new();
+        p.clear();
+        put_u32(
+            &mut p,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
+        );
+        encode_wl_message(&mut up_act, 0xFF00_0050, WL_DATA_OFFER_EVT_SOURCE_ACTIONS, &p);
+        let (_, _, _, ev_act) = wl_proxy.process_upstream(&up_act, Vec::new()).unwrap();
+        assert_eq!(ev_act.len(), 1);
+        let WlProxyEvent::DndSourceActions { source_actions } = ev_act[0] else {
+            panic!("expected DndSourceActions");
+        };
+        wm.handle_wayland_dnd_source_actions(source_actions);
+        assert_eq!(
+            wm.active_xdnd.as_ref().unwrap().source_actions,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        );
+
+        // Premature XdndFinished before XdndDrop must be ignored (no finish/destroy, drag stays active).
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_finished,
+                ClientMessageData::from([0x200, 1, atoms.xdnd_action_move, 0, 0]),
+            )
+            .into(),
+        );
+        let premature_wl = wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(premature_wl.is_empty());
+        assert!(wm.active_xdnd.is_some());
+
+        // Pre-drop XdndStatus(accepted=1, Move) uses updated source_actions (COPY | MOVE).
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_status,
+                ClientMessageData::from([0x200, 1, 0, 0, atoms.xdnd_action_move]),
+            )
+            .into(),
+        );
+        let status_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(status_wl.len(), 2);
+        assert_eq!(status_wl[0].opcode, WL_DATA_OFFER_REQ_ACCEPT);
+        assert_eq!(status_wl[1].opcode, WL_DATA_OFFER_REQ_SET_ACTIONS);
+        assert_eq!(
+            read_u32(&status_wl[1].payload, 0).unwrap(),
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        );
+        assert_eq!(
+            read_u32(&status_wl[1].payload, 4).unwrap(),
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        );
+
+        // Drop transitions active_xdnd.dropped = true and marks wl_proxy offer dropped.
+        let mut up_drop = Vec::new();
+        encode_wl_message(&mut up_drop, dd_id, WL_DATA_DEVICE_EVT_DROP, &[]);
+        let (_, _, _, drop_ev) = wl_proxy.process_upstream(&up_drop, Vec::new()).unwrap();
+        assert!(matches!(drop_ev.as_slice(), [WlProxyEvent::DndDrop]));
+        wm.handle_wayland_dnd_drop(&mut wl_proxy).unwrap();
+        assert!(wm.active_xdnd.as_ref().unwrap().dropped);
+
+        // Late XdndStatus(accepted=0) after XdndDrop must be ignored completely.
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_status,
+                ClientMessageData::from([0x200, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let late_status_wl = wm.drain_events(&mut wl_proxy).unwrap();
+        assert!(late_status_wl.is_empty());
+
+        // Subsequent XdndFinished(accepted=1) still sends FINISH + DESTROY cleanly.
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_finished,
+                ClientMessageData::from([0x200, 1, atoms.xdnd_action_move, 0, 0]),
+            )
+            .into(),
+        );
+        let fin_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(fin_wl.len(), 2);
+        assert_eq!(fin_wl[0].opcode, WL_DATA_OFFER_REQ_FINISH);
+        assert_eq!(fin_wl[1].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // Empty mime_types forces XdndStatus accepted=false (accept(None) + set_actions(0, 0)).
+        let mut up_empty = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0051);
+        encode_wl_message(&mut up_empty, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 201);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 0);
+        put_i32(&mut p, 0);
+        put_u32(&mut p, 0xFF00_0051);
+        encode_wl_message(&mut up_empty, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+        let (_, _, _, ev_empty) = wl_proxy.process_upstream(&up_empty, Vec::new()).unwrap();
+        let WlProxyEvent::DndEnter {
+            wl_surface_id,
+            serial: s_empty,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        } = ev_empty.into_iter().next().unwrap()
+        else {
+            panic!("expected DndEnter");
+        };
+        assert!(mime_types.is_empty());
+        wm.handle_wayland_dnd_enter(
+            &mut wl_proxy,
+            wl_surface_id,
+            s_empty,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        )
+        .unwrap();
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_status,
+                ClientMessageData::from([0x200, 1, 0, 0, atoms.xdnd_action_copy]),
+            )
+            .into(),
+        );
+        let empty_status_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(empty_status_wl.len(), 2);
+        assert_eq!(empty_status_wl[0].opcode, WL_DATA_OFFER_REQ_ACCEPT);
+        assert_eq!(read_u32(&empty_status_wl[0].payload, 4).unwrap(), 0);
+        assert_eq!(empty_status_wl[1].opcode, WL_DATA_OFFER_REQ_SET_ACTIONS);
+        assert_eq!(read_u32(&empty_status_wl[1].payload, 0).unwrap(), 0);
+        assert_eq!(read_u32(&empty_status_wl[1].payload, 4).unwrap(), 0);
+        assert!(!wm.active_xdnd.as_ref().unwrap().last_accepted);
     }
 }

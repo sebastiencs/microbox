@@ -273,6 +273,9 @@ pub enum WlProxyEvent {
         mime_types: Vec<String>,
         source_actions: u32,
     },
+    DndSourceActions {
+        source_actions: u32,
+    },
     DndMotion {
         time: u32,
         x: i32,
@@ -320,6 +323,8 @@ struct DndOfferState {
     wl_surface_id: u32,
     mime_types: Vec<String>,
     dropped: bool,
+    accepted_mime: bool,
+    accepted_actions: u32,
 }
 
 #[derive(Default)]
@@ -1078,6 +1083,7 @@ impl WlProxyState {
                     let x_fixed = read_i32(&msg.payload, 8)?;
                     let y_fixed = read_i32(&msg.payload, 12)?;
                     let offer_id = read_u32(&msg.payload, 16)?;
+                    let had_prior_offer = self.dnd_offer.is_some();
                     if let Some(prev) = self.dnd_offer.take() {
                         encode_wl_message(
                             &mut synthetic_to_upstream,
@@ -1099,6 +1105,8 @@ impl WlProxyState {
                             wl_surface_id,
                             mime_types: mime_types.clone(),
                             dropped: false,
+                            accepted_mime: false,
+                            accepted_actions: 0,
                         });
                         let scale = self.scale_for_surface(wl_surface_id);
                         let x = scale_wl_fixed(x_fixed, scale) >> 8;
@@ -1111,6 +1119,8 @@ impl WlProxyState {
                             mime_types,
                             source_actions,
                         });
+                    } else if had_prior_offer {
+                        events.push(WlProxyEvent::DndLeave);
                     }
                 } else if kind == SelectionKind::Clipboard
                     && msg.opcode == WL_DATA_DEVICE_EVT_MOTION
@@ -1208,7 +1218,17 @@ impl WlProxyState {
                     && msg.opcode == WL_DATA_OFFER_EVT_SOURCE_ACTIONS
                 {
                     let actions = read_u32(&msg.payload, 0)?;
-                    self.pending_source_actions.insert(msg.obj_id, actions);
+                    if self
+                        .dnd_offer
+                        .as_ref()
+                        .is_some_and(|dnd| dnd.offer_id == msg.obj_id)
+                    {
+                        events.push(WlProxyEvent::DndSourceActions {
+                            source_actions: actions,
+                        });
+                    } else {
+                        self.pending_source_actions.insert(msg.obj_id, actions);
+                    }
                 }
                 continue;
             }
@@ -2282,10 +2302,11 @@ impl WlProxyState {
         Some(out)
     }
 
-    pub fn accept_dnd_offer(&self, serial: u32, mime_type: Option<&str>) -> Vec<u8> {
-        let Some(ref dnd) = self.dnd_offer else {
+    pub fn accept_dnd_offer(&mut self, serial: u32, mime_type: Option<&str>) -> Vec<u8> {
+        let Some(ref mut dnd) = self.dnd_offer else {
             return Vec::new();
         };
+        dnd.accepted_mime = mime_type.is_some();
         let mut payload = Vec::new();
         put_u32(&mut payload, serial);
         match mime_type {
@@ -2297,12 +2318,17 @@ impl WlProxyState {
         out
     }
 
-    pub fn set_dnd_actions(&self, dnd_actions: u32, preferred_action: u32) -> Vec<u8> {
+    pub fn set_dnd_actions(&mut self, dnd_actions: u32, preferred_action: u32) -> Vec<u8> {
         if self.ddm_version < 3 {
             return Vec::new();
         }
-        let Some(ref dnd) = self.dnd_offer else {
+        let Some(ref mut dnd) = self.dnd_offer else {
             return Vec::new();
+        };
+        dnd.accepted_actions = if dnd_actions != 0 && preferred_action != 0 {
+            preferred_action
+        } else {
+            0
         };
         let mut payload = Vec::with_capacity(8);
         put_u32(&mut payload, dnd_actions);
@@ -2326,12 +2352,17 @@ impl WlProxyState {
         Some(out)
     }
 
-    pub fn finish_dnd_offer(&mut self, dropped: bool) -> Vec<u8> {
+    pub fn finish_dnd_offer(&mut self, accepted: bool) -> Vec<u8> {
         let Some(dnd) = self.dnd_offer.take() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if dropped && self.ddm_version >= 3 {
+        if accepted
+            && dnd.dropped
+            && dnd.accepted_mime
+            && dnd.accepted_actions != 0
+            && self.ddm_version >= 3
+        {
             encode_wl_message(&mut out, dnd.offer_id, WL_DATA_OFFER_REQ_FINISH, &[]);
         }
         encode_wl_message(&mut out, dnd.offer_id, WL_DATA_OFFER_REQ_DESTROY, &[]);
@@ -3461,6 +3492,166 @@ mod tests {
         }
         let (down_del, _, _, _) = proxy.process_upstream(&up_del, Vec::new()).unwrap();
         assert!(down_del.is_empty());
+    }
+
+    #[test]
+    fn dnd_post_enter_source_actions_and_null_enter_leave() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 10, "wl_seat", 7);
+        encode_global(&mut up, 2, 11, "wl_data_device_manager", 3);
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        let syn_msgs = parse_all(&syn_up);
+        let dd_id = read_u32(&syn_msgs[2].payload, 0).unwrap();
+
+        // Enter before source_actions arrives.
+        let mut up_enter = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0030);
+        encode_wl_message(&mut up_enter, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_string(&mut p, "text/plain");
+        encode_wl_message(&mut up_enter, 0xFF00_0030, WL_DATA_OFFER_EVT_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, 55);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 0);
+        put_i32(&mut p, 0);
+        put_u32(&mut p, 0xFF00_0030);
+        encode_wl_message(&mut up_enter, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+        let (_, _, _, ev_enter) = proxy.process_upstream(&up_enter, Vec::new()).unwrap();
+        assert!(matches!(
+            ev_enter.as_slice(),
+            [WlProxyEvent::DndEnter {
+                source_actions: 0,
+                ..
+            }]
+        ));
+
+        // Post-enter WL_DATA_OFFER_EVT_SOURCE_ACTIONS emits DndSourceActions.
+        let mut up_actions = Vec::new();
+        p.clear();
+        put_u32(
+            &mut p,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
+        );
+        encode_wl_message(
+            &mut up_actions,
+            0xFF00_0030,
+            WL_DATA_OFFER_EVT_SOURCE_ACTIONS,
+            &p,
+        );
+        let (_, _, _, ev_actions) = proxy.process_upstream(&up_actions, Vec::new()).unwrap();
+        assert!(matches!(
+            ev_actions.as_slice(),
+            [WlProxyEvent::DndSourceActions { source_actions: 3 }]
+        ));
+
+        // Null-offer enter destroys prior offer and emits DndLeave.
+        let mut up_null_enter = Vec::new();
+        p.clear();
+        put_u32(&mut p, 56);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 0);
+        put_i32(&mut p, 0);
+        put_u32(&mut p, 0);
+        encode_wl_message(&mut up_null_enter, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+        let (_, syn_null, _, ev_null) = proxy.process_upstream(&up_null_enter, Vec::new()).unwrap();
+        assert!(matches!(ev_null.as_slice(), [WlProxyEvent::DndLeave]));
+        let syn_null_msgs = parse_all(&syn_null);
+        assert_eq!(syn_null_msgs.len(), 1);
+        assert_eq!(syn_null_msgs[0].obj_id, 0xFF00_0030);
+        assert_eq!(syn_null_msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // Null-offer enter with no prior offer does not emit DndLeave.
+        let (_, syn_null2, _, ev_null2) =
+            proxy.process_upstream(&up_null_enter, Vec::new()).unwrap();
+        assert!(syn_null2.is_empty());
+        assert!(ev_null2.is_empty());
+    }
+
+    #[test]
+    fn finish_dnd_offer_guards_against_invalid_finish() {
+        let mut proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        encode_global(&mut up, 2, 10, "wl_seat", 7);
+        encode_global(&mut up, 2, 11, "wl_data_device_manager", 3);
+        let (_, syn_up, _, _) = proxy.process_upstream(&up, Vec::new()).unwrap();
+        let dd_id = read_u32(&parse_all(&syn_up)[2].payload, 0).unwrap();
+
+        let enter_offer = |proxy: &mut WlProxyState, offer_id: u32, with_drop: bool| {
+            let mut up_dnd = Vec::new();
+            let mut buf = Vec::new();
+            put_u32(&mut buf, offer_id);
+            encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &buf);
+            buf.clear();
+            put_string(&mut buf, "text/plain");
+            encode_wl_message(&mut up_dnd, offer_id, WL_DATA_OFFER_EVT_OFFER, &buf);
+            buf.clear();
+            put_u32(&mut buf, 1);
+            put_u32(&mut buf, 20);
+            put_i32(&mut buf, 0);
+            put_i32(&mut buf, 0);
+            put_u32(&mut buf, offer_id);
+            encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_ENTER, &buf);
+            if with_drop {
+                encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_DROP, &[]);
+            }
+            proxy.process_upstream(&up_dnd, Vec::new()).unwrap();
+        };
+
+        // 1. Not dropped: finish_dnd_offer(true) must only send destroy.
+        enter_offer(&mut proxy, 0xFF00_0040, false);
+        proxy.accept_dnd_offer(1, Some("text/plain"));
+        proxy.set_dnd_actions(
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+        );
+        let msgs = parse_all(&proxy.finish_dnd_offer(true));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // 2. Dropped, but MIME not accepted (None): must only send destroy.
+        enter_offer(&mut proxy, 0xFF00_0041, true);
+        proxy.accept_dnd_offer(1, None);
+        proxy.set_dnd_actions(
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+        );
+        let msgs = parse_all(&proxy.finish_dnd_offer(true));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // 3. Dropped and MIME accepted, but preferred action is 0: must only send destroy.
+        enter_offer(&mut proxy, 0xFF00_0042, true);
+        proxy.accept_dnd_offer(1, Some("text/plain"));
+        proxy.set_dnd_actions(0, 0);
+        let msgs = parse_all(&proxy.finish_dnd_offer(true));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // 4. Dropped, MIME accepted, action set, but accepted=false: must only send destroy.
+        enter_offer(&mut proxy, 0xFF00_0043, true);
+        proxy.accept_dnd_offer(1, Some("text/plain"));
+        proxy.set_dnd_actions(
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+        );
+        let msgs = parse_all(&proxy.finish_dnd_offer(false));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
     }
 
     #[test]
