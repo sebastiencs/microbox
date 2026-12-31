@@ -9,3 +9,8 @@ edition = "2024"
 libc = "0.2.192"
 microbox-core = { path = "../microbox-core", default-features = false }
 serde_json = "1.0.157"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"

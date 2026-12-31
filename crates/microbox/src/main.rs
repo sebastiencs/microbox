@@ -1,5 +1,6 @@
 mod audio_bridge;
 mod desktop;
+mod doctor;
 mod flatpak;
 mod net_pasta;
 mod net_proxy;
@@ -73,6 +74,8 @@ enum Commands {
     Logs(LogsArgs),
     /// Generate an XDG .desktop launcher for a profile.
     Desktop(DesktopArgs),
+    /// Check host prerequisites and helper binaries.
+    Doctor,
     /// Internal per-profile Session VM supervisor daemon.
     #[command(name = "__supervisor", hide = true)]
     Supervisor(SupervisorArgs),
@@ -1292,6 +1295,7 @@ fn main() -> ExitCode {
         Commands::Stop(args) => stop_command(args).map(|()| 0),
         Commands::Logs(args) => run_logs(args).map(|()| 0),
         Commands::Desktop(args) => desktop_command(args).map(|()| 0),
+        Commands::Doctor => Ok(doctor::run_doctor()),
         Commands::Supervisor(args) => run_supervisor(
             &args.profile,
             &args.vmm,
@@ -1565,6 +1569,9 @@ mod tests {
 
         let ps_cli = Cli::try_parse_from(["microbox", "ps"]).expect("parse ps");
         assert!(matches!(ps_cli.command, Commands::Ps));
+
+        let doctor_cli = Cli::try_parse_from(["microbox", "doctor"]).expect("parse doctor");
+        assert!(matches!(doctor_cli.command, Commands::Doctor));
 
         let stop_cli = Cli::try_parse_from(["microbox", "stop", "devbox"]).expect("parse stop");
         let Commands::Stop(stop_args) = stop_cli.command else {
