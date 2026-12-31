@@ -122,13 +122,7 @@ pub fn validate_open_uri(uri: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves a guest `/home/sandbox` path onto the host profile's `home_dir`, rejecting
-/// traversals, invalid path components, and symlink escapes outside `home_dir`.
-pub fn resolve_guest_home_path_on_host(
-    home_dir: &Path,
-    guest_path: &str,
-    open_parent_if_file: bool,
-) -> Result<PathBuf, String> {
+fn validate_guest_path_basics(guest_path: &str) -> Result<(), String> {
     if guest_path.is_empty() {
         return Err("guest path must not be empty".to_string());
     }
@@ -140,6 +134,17 @@ pub fn resolve_guest_home_path_on_host(
     {
         return Err("guest path must not contain control characters".to_string());
     }
+    Ok(())
+}
+
+/// Resolves a guest `/home/sandbox` path onto the host profile's `home_dir`, rejecting
+/// traversals, invalid path components, and symlink escapes outside `home_dir`.
+pub fn resolve_guest_home_path_on_host(
+    home_dir: &Path,
+    guest_path: &str,
+    open_parent_if_file: bool,
+) -> Result<PathBuf, String> {
+    validate_guest_path_basics(guest_path)?;
 
     let sandbox_home_prefix = format!("{SANDBOX_HOME}/");
     let rel_str = if guest_path == SANDBOX_HOME {
@@ -847,6 +852,14 @@ impl FileGrantWatcher {
             .expect("file grant watcher targets lock poisoned")
             .insert(staged_name, dest_host_file);
         Ok(())
+    }
+
+    fn lookup(&self, staged_name: &str) -> Option<PathBuf> {
+        self.targets
+            .lock()
+            .expect("file grant watcher targets lock poisoned")
+            .get(staged_name)
+            .cloned()
     }
 
     fn join(&self) {
@@ -2178,23 +2191,79 @@ fn spawn_xdg_open(xdg_open: &Path, target: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
-fn open_guest_home_target(
+/// Resolves a guest `/run/microbox-grants/<staged_name>` path back to its host target via
+/// `FileGrantWatcher`, rejecting unknown, empty, traversal, or multi-segment paths.
+fn resolve_guest_grant_path_on_host(
+    file_watcher: &FileGrantWatcher,
+    guest_path: &str,
+    open_parent_if_file: bool,
+) -> Result<PathBuf, String> {
+    validate_guest_path_basics(guest_path)?;
+
+    let grants_prefix = format!("{GUEST_GRANTS_DIR}/");
+    let Some(staged_name) = guest_path.strip_prefix(&grants_prefix) else {
+        return Err(format!("guest path must be inside {GUEST_GRANTS_DIR}"));
+    };
+    if staged_name.is_empty()
+        || staged_name == "."
+        || staged_name == ".."
+        || staged_name.contains('/')
+    {
+        return Err("guest grant path must be a single file inside grants directory".to_string());
+    }
+
+    let host_file = file_watcher
+        .lookup(staged_name)
+        .ok_or_else(|| format!("unknown granted file `{staged_name}`"))?;
+
+    if open_parent_if_file {
+        let parent = host_file
+            .parent()
+            .ok_or_else(|| "granted host path has no parent directory".to_string())?;
+        if !parent.is_dir() {
+            return Err(format!(
+                "granted host parent directory `{}` is not a directory",
+                parent.display()
+            ));
+        }
+        Ok(parent.to_path_buf())
+    } else if host_file.is_file() {
+        Ok(host_file)
+    } else {
+        Err(format!(
+            "granted host file `{}` is not a regular file",
+            host_file.display()
+        ))
+    }
+}
+
+fn open_guest_target(
     cfg: &PortalBridgeConfig,
     bins: &PortalBinaries,
+    file_watcher: Option<&FileGrantWatcher>,
     guest_path: &str,
     open_parent_if_file: bool,
 ) -> PortalResponse {
     if !cfg.open_uri {
         return err_resp("open-uri bridge is disabled");
     }
-    let Some(ref home_dir) = cfg.home_dir else {
-        return err_resp("profile home directory unavailable");
-    };
-    let host_target =
+    let host_target = if guest_path.starts_with(&format!("{GUEST_GRANTS_DIR}/")) {
+        let Some(watcher) = file_watcher else {
+            return err_resp("file grant watcher unavailable");
+        };
+        match resolve_guest_grant_path_on_host(watcher, guest_path, open_parent_if_file) {
+            Ok(path) => path,
+            Err(msg) => return err_resp(msg),
+        }
+    } else {
+        let Some(ref home_dir) = cfg.home_dir else {
+            return err_resp("profile home directory unavailable");
+        };
         match resolve_guest_home_path_on_host(home_dir, guest_path, open_parent_if_file) {
             Ok(path) => path,
             Err(msg) => return err_resp(msg),
-        };
+        }
+    };
     match spawn_xdg_open(&bins.xdg_open, host_target.as_os_str()) {
         Ok(()) => PortalResponse::Ok,
         Err(msg) => err_resp(msg),
@@ -2224,10 +2293,10 @@ fn handle_portal_request(
             }
         }
         PortalRequest::OpenDirectory { guest_path } => {
-            open_guest_home_target(cfg, bins, &guest_path, true)
+            open_guest_target(cfg, bins, file_watcher, &guest_path, true)
         }
         PortalRequest::OpenUriFile { guest_path } => {
-            open_guest_home_target(cfg, bins, &guest_path, false)
+            open_guest_target(cfg, bins, file_watcher, &guest_path, false)
         }
         PortalRequest::Notify {
             app_name,
@@ -4538,5 +4607,156 @@ mod tests {
             fs::read_to_string(&xdg_log).ok().as_deref()
                 == Some(&format!("{}\n", canonical_pdf.display()))
         }));
+    }
+
+    #[test]
+    fn resolve_guest_grant_path_on_host_resolves_watched_file_and_rejects_unknown() {
+        let dir = TempDir::new("resolve-grant");
+        let grants_dir = dir.path().join("grants");
+        let host_dir = dir.path().join("host-dest");
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+
+        let host_file = host_dir.join("saved-report.pdf");
+        fs::write(&host_file, b"pdf-content").unwrap();
+        let staged_name = "abcd1234ef567890-saved-report.pdf".to_string();
+        let guest_path = format!("{GUEST_GRANTS_DIR}/{staged_name}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = FileGrantWatcher::new(grants_dir, Arc::clone(&stop));
+        watcher
+            .watch(staged_name.clone(), host_file.clone())
+            .expect("register watched grant");
+
+        assert_eq!(
+            resolve_guest_grant_path_on_host(&watcher, &guest_path, true).unwrap(),
+            host_dir
+        );
+        assert_eq!(
+            resolve_guest_grant_path_on_host(&watcher, &guest_path, false).unwrap(),
+            host_file
+        );
+
+        let too_long = format!("{GUEST_GRANTS_DIR}/{}", "a".repeat(MAX_OPEN_URI_LEN));
+        let with_nul = format!("{guest_path}\0");
+        let nested = format!("{guest_path}/extra");
+        for bad in [
+            "",
+            too_long.as_str(),
+            with_nul.as_str(),
+            "/home/sandbox/Downloads/saved-report.pdf",
+            GUEST_GRANTS_DIR,
+            &format!("{GUEST_GRANTS_DIR}/"),
+            &format!("{GUEST_GRANTS_DIR}/."),
+            &format!("{GUEST_GRANTS_DIR}/.."),
+            &format!("{GUEST_GRANTS_DIR}/../escape"),
+            &format!("{GUEST_GRANTS_DIR}/sub/file.pdf"),
+            nested.as_str(),
+            &format!("{GUEST_GRANTS_DIR}/unknown.pdf"),
+        ] {
+            assert!(
+                resolve_guest_grant_path_on_host(&watcher, bad, true).is_err(),
+                "expected OpenDirectory to reject `{bad:?}`"
+            );
+            assert!(
+                resolve_guest_grant_path_on_host(&watcher, bad, false).is_err(),
+                "expected OpenFile to reject `{bad:?}`"
+            );
+        }
+
+        let mock_xdg_open = dir.path().join("mock-xdg-open");
+        let xdg_log = dir.path().join("xdg-open.txt");
+        write_exec_script(
+            &mock_xdg_open,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > \"{}\"\n", xdg_log.display()),
+        );
+        let bins = PortalBinaries {
+            xdg_open: mock_xdg_open,
+            gdbus: PathBuf::from("/bin/false"),
+            zenity: PathBuf::from("/bin/false"),
+            prefer_dbus: false,
+        };
+        let pw_portal = PwPortalManager::new(false, false, None, Arc::clone(&stop));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+        let cfg = PortalBridgeConfig {
+            profile: "test".to_string(),
+            open_uri: true,
+            notifications: false,
+            file_chooser: false,
+            grants_dir: None,
+            home_dir: None,
+            camera: false,
+            screen_cast: false,
+            pw_handle: None,
+        };
+
+        assert!(matches!(
+            handle_portal_request(
+                PortalRequest::OpenDirectory {
+                    guest_path: guest_path.clone(),
+                },
+                &cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                None,
+            ),
+            PortalResponse::Error { .. }
+        ));
+        assert!(matches!(
+            handle_portal_request(
+                PortalRequest::OpenUriFile {
+                    guest_path: guest_path.clone(),
+                },
+                &cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                None,
+            ),
+            PortalResponse::Error { .. }
+        ));
+
+        assert_eq!(
+            handle_portal_request(
+                PortalRequest::OpenDirectory {
+                    guest_path: guest_path.clone(),
+                },
+                &cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                Some(&watcher),
+            ),
+            PortalResponse::Ok
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&xdg_log).ok().as_deref()
+                == Some(&format!("{}\n", host_dir.display()))
+        }));
+
+        let _ = fs::remove_file(&xdg_log);
+        assert_eq!(
+            handle_portal_request(
+                PortalRequest::OpenUriFile { guest_path },
+                &cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                Some(&watcher),
+            ),
+            PortalResponse::Ok
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&xdg_log).ok().as_deref()
+                == Some(&format!("{}\n", host_file.display()))
+        }));
+
+        stop.store(true, Ordering::Release);
+        watcher.join();
     }
 }

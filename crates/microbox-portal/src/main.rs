@@ -10,7 +10,7 @@ use microbox_core::proto::{
     PortalResponse, SettingValue, TrayHostMsg, read_json_frame, sanitize_file_filter,
     write_json_frame,
 };
-use microbox_core::spec::{SANDBOX_HOME, ThemeSnapshot};
+use microbox_core::spec::{GUEST_GRANTS_DIR, SANDBOX_HOME, ThemeSnapshot};
 use microbox_portal::secrets_store::SecretStore;
 use tema_dbus::address::BusAddress;
 use tema_dbus::bridge::{command_bridge, CommandSender};
@@ -1012,6 +1012,21 @@ fn is_supported_open_uri_scheme(scheme: &str) -> bool {
     )
 }
 
+fn validate_guest_fd_path(path: &str) -> Result<(), String> {
+    if path.ends_with(" (deleted)") {
+        return Err("fd refers to a deleted file".to_string());
+    }
+    let in_sandbox_home =
+        path == SANDBOX_HOME || path.starts_with(&format!("{SANDBOX_HOME}/"));
+    let in_grants_dir = path.starts_with(&format!("{GUEST_GRANTS_DIR}/"));
+    if !in_sandbox_home && !in_grants_dir {
+        return Err(format!(
+            "path {path} is outside {SANDBOX_HOME} and {GUEST_GRANTS_DIR}"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_guest_fd_path(fd: RawFd) -> Result<String, String> {
     let target = std::fs::read_link(format!("/proc/self/fd/{fd}"))
         .map_err(|e| format!("readlink /proc/self/fd/{fd}: {e}"))?;
@@ -1019,12 +1034,7 @@ fn resolve_guest_fd_path(fd: RawFd) -> Result<String, String> {
         .into_os_string()
         .into_string()
         .map_err(|_| "fd path is not valid UTF-8".to_string())?;
-    if path.ends_with(" (deleted)") {
-        return Err("fd refers to a deleted file".to_string());
-    }
-    if path != SANDBOX_HOME && !path.starts_with("/home/sandbox/") {
-        return Err(format!("path {path} is outside {SANDBOX_HOME}"));
-    }
+    validate_guest_fd_path(&path)?;
     Ok(path)
 }
 
@@ -2152,5 +2162,10 @@ mod tests {
 
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
+
+        assert!(validate_guest_fd_path("/home/sandbox/Downloads/a.pdf").is_ok());
+        assert!(validate_guest_fd_path("/run/microbox-grants/abc-doc.pdf").is_ok());
+        assert!(validate_guest_fd_path("/tmp/secret").is_err());
+        assert!(validate_guest_fd_path("/home/sandbox/a (deleted)").is_err());
     }
 }
