@@ -925,7 +925,7 @@ struct XwaylandLaunch {
     clear_ld_library_path: bool,
 }
 
-const HOST_USR_LIB_DIRS: &[&str] = &["lib64", "lib/x86_64-linux-gnu", "lib"];
+const HOST_USR_LIB_DIRS: &[&str] = &["lib/x86_64-linux-gnu", "lib64", "lib"];
 
 fn join_existing_host_usr_subdirs(
     host_usr: &Path,

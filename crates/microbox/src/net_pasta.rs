@@ -108,7 +108,7 @@ fn render_pasta_script(
     dns_forward_ip: &str,
 ) -> String {
     format!(
-        "set -eu\nPATH=\"${{PATH:-/usr/bin:/bin}}:/usr/sbin:/sbin\"\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {dns_forward_ip}\n"
+        "set -eu\nexport PATH=\"${{PATH:-/usr/bin:/bin}}:/usr/sbin:/sbin\"\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {dns_forward_ip}\n"
     )
 }
 
@@ -280,7 +280,7 @@ mod tests {
     fn render_pasta_script_prepends_sbin_to_path_before_nft() {
         let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP, false);
         let script = render_pasta_script(&rules, "10.0.2.15", "10.0.2.2", PASTA_DNS_FORWARD_IP);
-        let path_line = r#"PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin""#;
+        let path_line = r#"export PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin""#;
         let path_pos = script.find(path_line).expect("PATH fallback line present");
         let nft_pos = script.find("nft -f -").expect("nft invocation present");
         assert!(path_pos < nft_pos, "PATH must be updated before calling nft");
