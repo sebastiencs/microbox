@@ -14,7 +14,10 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::wl_proxy::{SelectionKind, ToplevelParams, WlProxyState};
+use crate::wl_proxy::{
+    SelectionKind, ToplevelParams, WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK,
+    WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE, WlProxyState,
+};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -63,6 +66,19 @@ pub struct X11Atoms {
     pub xsettings_settings: Atom,
     pub resource_manager: Atom,
     pub manager: Atom,
+    pub xdnd_aware: Atom,
+    pub xdnd_enter: Atom,
+    pub xdnd_position: Atom,
+    pub xdnd_status: Atom,
+    pub xdnd_leave: Atom,
+    pub xdnd_drop: Atom,
+    pub xdnd_finished: Atom,
+    pub xdnd_selection: Atom,
+    pub xdnd_type_list: Atom,
+    pub xdnd_action_copy: Atom,
+    pub xdnd_action_move: Atom,
+    pub xdnd_action_ask: Atom,
+    pub xdnd_action_private: Atom,
 }
 
 impl X11Atoms {
@@ -136,6 +152,21 @@ impl X11Atoms {
             .intern_atom(false, b"RESOURCE_MANAGER")
             .map_err(map_send)?;
         let manager = conn.intern_atom(false, b"MANAGER").map_err(map_send)?;
+        let xdnd_aware = conn.intern_atom(false, b"XdndAware").map_err(map_send)?;
+        let xdnd_enter = conn.intern_atom(false, b"XdndEnter").map_err(map_send)?;
+        let xdnd_position = conn.intern_atom(false, b"XdndPosition").map_err(map_send)?;
+        let xdnd_status = conn.intern_atom(false, b"XdndStatus").map_err(map_send)?;
+        let xdnd_leave = conn.intern_atom(false, b"XdndLeave").map_err(map_send)?;
+        let xdnd_drop = conn.intern_atom(false, b"XdndDrop").map_err(map_send)?;
+        let xdnd_finished = conn.intern_atom(false, b"XdndFinished").map_err(map_send)?;
+        let xdnd_selection = conn.intern_atom(false, b"XdndSelection").map_err(map_send)?;
+        let xdnd_type_list = conn.intern_atom(false, b"XdndTypeList").map_err(map_send)?;
+        let xdnd_action_copy = conn.intern_atom(false, b"XdndActionCopy").map_err(map_send)?;
+        let xdnd_action_move = conn.intern_atom(false, b"XdndActionMove").map_err(map_send)?;
+        let xdnd_action_ask = conn.intern_atom(false, b"XdndActionAsk").map_err(map_send)?;
+        let xdnd_action_private = conn
+            .intern_atom(false, b"XdndActionPrivate")
+            .map_err(map_send)?;
 
         Ok(Self {
             wl_surface_serial: wl_surface_serial
@@ -300,6 +331,58 @@ impl X11Atoms {
                 .reply()
                 .map_err(|e| map_reply("MANAGER", e))?
                 .atom,
+            xdnd_aware: xdnd_aware
+                .reply()
+                .map_err(|e| map_reply("XdndAware", e))?
+                .atom,
+            xdnd_enter: xdnd_enter
+                .reply()
+                .map_err(|e| map_reply("XdndEnter", e))?
+                .atom,
+            xdnd_position: xdnd_position
+                .reply()
+                .map_err(|e| map_reply("XdndPosition", e))?
+                .atom,
+            xdnd_status: xdnd_status
+                .reply()
+                .map_err(|e| map_reply("XdndStatus", e))?
+                .atom,
+            xdnd_leave: xdnd_leave
+                .reply()
+                .map_err(|e| map_reply("XdndLeave", e))?
+                .atom,
+            xdnd_drop: xdnd_drop
+                .reply()
+                .map_err(|e| map_reply("XdndDrop", e))?
+                .atom,
+            xdnd_finished: xdnd_finished
+                .reply()
+                .map_err(|e| map_reply("XdndFinished", e))?
+                .atom,
+            xdnd_selection: xdnd_selection
+                .reply()
+                .map_err(|e| map_reply("XdndSelection", e))?
+                .atom,
+            xdnd_type_list: xdnd_type_list
+                .reply()
+                .map_err(|e| map_reply("XdndTypeList", e))?
+                .atom,
+            xdnd_action_copy: xdnd_action_copy
+                .reply()
+                .map_err(|e| map_reply("XdndActionCopy", e))?
+                .atom,
+            xdnd_action_move: xdnd_action_move
+                .reply()
+                .map_err(|e| map_reply("XdndActionMove", e))?
+                .atom,
+            xdnd_action_ask: xdnd_action_ask
+                .reply()
+                .map_err(|e| map_reply("XdndActionAsk", e))?
+                .atom,
+            xdnd_action_private: xdnd_action_private
+                .reply()
+                .map_err(|e| map_reply("XdndActionPrivate", e))?
+                .atom,
         })
     }
 }
@@ -350,6 +433,11 @@ pub enum ClipboardIoAction {
         mime_type: String,
         paste: PendingX11Paste,
     },
+    /// Start a Wayland DnD offer receive(mime_type, write_fd) and read into PendingX11Paste.
+    ReceiveDndFromWayland {
+        mime_type: String,
+        paste: PendingX11Paste,
+    },
     /// Write bytes read from X11 selection into the Wayland data/primary source send FD and close it.
     WriteToWayland {
         fd: OwnedFd,
@@ -379,6 +467,17 @@ struct OutgoingIncr {
     offset: usize,
 }
 
+struct ActiveXdndState {
+    target_window: Window,
+    xdnd_version: u32,
+    serial: u32,
+    mime_types: Vec<String>,
+    target_atoms: Vec<Atom>,
+    source_actions: u32,
+    last_accepted: bool,
+    dropped: bool,
+}
+
 /// Rootless X11 window manager state machine bridging Xwayland windows to
 /// [`WlProxyState`] `xdg_toplevel` surfaces.
 pub struct X11Wm<C: Connection> {
@@ -397,6 +496,7 @@ pub struct X11Wm<C: Connection> {
     primary_sel: SelectionChannel,
     outgoing_incrs: HashMap<(Window, Atom), OutgoingIncr>,
     clipboard_actions: Vec<ClipboardIoAction>,
+    active_xdnd: Option<ActiveXdndState>,
     dpi_scale_120: u32,
     xsettings_serial: u32,
 }
@@ -606,6 +706,7 @@ impl<C: Connection> X11Wm<C> {
             primary_sel: SelectionChannel::default(),
             outgoing_incrs: HashMap::new(),
             clipboard_actions: Vec::new(),
+            active_xdnd: None,
             dpi_scale_120: 120,
             xsettings_serial: 0,
         };
@@ -822,6 +923,240 @@ impl<C: Connection> X11Wm<C> {
         let ch = self.selection_channel_mut(kind);
         ch.active_x11_send = None;
         ch.queued_x11_sends.clear();
+    }
+
+    fn pack_xdnd_root_xy(win_x: i16, win_y: i16, rel_x: i32, rel_y: i32) -> u32 {
+        let rx = (i32::from(win_x) + rel_x).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            as u16;
+        let ry = (i32::from(win_y) + rel_y).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            as u16;
+        (u32::from(rx) << 16) | u32::from(ry)
+    }
+
+    fn xdnd_action_atom_for_source_actions(&self, source_actions: u32) -> Atom {
+        if (source_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) != 0 {
+            self.atoms.xdnd_action_copy
+        } else if (source_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) != 0 {
+            self.atoms.xdnd_action_move
+        } else if (source_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK) != 0 {
+            self.atoms.xdnd_action_ask
+        } else {
+            self.atoms.xdnd_action_copy
+        }
+    }
+
+    fn send_xdnd_client_message(
+        &self,
+        target_window: Window,
+        type_: Atom,
+        data: [u32; 5],
+    ) -> Result<(), String> {
+        let msg = ClientMessageEvent::new(32, target_window, type_, data);
+        self.conn
+            .send_event(false, target_window, EventMask::NO_EVENT, msg)
+            .map_err(|e| format!("X11 send_event(Xdnd) failed: {e}"))?;
+        Ok(())
+    }
+
+    fn find_xdnd_aware_window(&self, wl_surface_id: u32) -> Option<(Window, u32)> {
+        let &x11_win = self.surface_to_window.get(&wl_surface_id)?;
+        let reply = self
+            .get_property_best_effort(x11_win, self.atoms.xdnd_aware, AtomEnum::ANY.into(), 1)
+            .ok()??;
+        if reply.format != 32
+            || (reply.type_ != Atom::from(AtomEnum::ATOM)
+                && reply.type_ != Atom::from(AtomEnum::CARDINAL))
+        {
+            return None;
+        }
+        let version = reply.value32()?.next()?;
+        if version >= 3 {
+            Some((x11_win, version.min(5)))
+        } else {
+            None
+        }
+    }
+
+    /// Handles a Wayland `wl_data_device.enter` DnD event for `wl_surface_id`,
+    /// forwarding `XdndEnter` (+ `XdndTypeList` if >3 targets) and `XdndPosition`
+    /// to the paired `XdndAware` X11 window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_wayland_dnd_enter(
+        &mut self,
+        wl_proxy: &mut WlProxyState,
+        wl_surface_id: u32,
+        serial: u32,
+        x: i32,
+        y: i32,
+        mime_types: Vec<String>,
+        source_actions: u32,
+    ) -> Result<Vec<u8>, String> {
+        let mut sent_leave = false;
+        if let Some(prev) = self.active_xdnd.take() {
+            self.send_xdnd_client_message(
+                prev.target_window,
+                self.atoms.xdnd_leave,
+                [self.wm_check_window, 0, 0, 0, 0],
+            )?;
+            sent_leave = true;
+        }
+
+        let Some((target_window, xdnd_version)) = self.find_xdnd_aware_window(wl_surface_id) else {
+            if sent_leave {
+                self.conn
+                    .flush()
+                    .map_err(|e| format!("X11 flush failed: {e}"))?;
+            }
+            return Ok(wl_proxy.accept_dnd_offer(serial, None));
+        };
+
+        let target_atoms = self.wayland_mimes_to_x11_targets_for(&mime_types, false);
+        self.conn
+            .set_selection_owner(
+                self.wm_check_window,
+                self.atoms.xdnd_selection,
+                x11rb::CURRENT_TIME,
+            )
+            .map_err(|e| format!("X11 set_selection_owner(XdndSelection) failed: {e}"))?;
+
+        if target_atoms.len() > 3 {
+            self.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    self.wm_check_window,
+                    self.atoms.xdnd_type_list,
+                    AtomEnum::ATOM,
+                    &target_atoms,
+                )
+                .map_err(|e| format!("X11 change_property32(XdndTypeList) failed: {e}"))?;
+        }
+
+        let more_than_3_bit = u32::from(target_atoms.len() > 3);
+        let atom0 = target_atoms.first().copied().unwrap_or(x11rb::NONE);
+        let atom1 = target_atoms.get(1).copied().unwrap_or(x11rb::NONE);
+        let atom2 = target_atoms.get(2).copied().unwrap_or(x11rb::NONE);
+        self.send_xdnd_client_message(
+            target_window,
+            self.atoms.xdnd_enter,
+            [
+                self.wm_check_window,
+                (xdnd_version << 24) | more_than_3_bit,
+                atom0,
+                atom1,
+                atom2,
+            ],
+        )?;
+
+        let (win_x, win_y) = self
+            .windows
+            .get(&target_window)
+            .map_or((0, 0), |w| (w.x, w.y));
+        let action_atom = self.xdnd_action_atom_for_source_actions(source_actions);
+        self.send_xdnd_client_message(
+            target_window,
+            self.atoms.xdnd_position,
+            [
+                self.wm_check_window,
+                0,
+                Self::pack_xdnd_root_xy(win_x, win_y, x, y),
+                x11rb::CURRENT_TIME,
+                action_atom,
+            ],
+        )?;
+
+        self.active_xdnd = Some(ActiveXdndState {
+            target_window,
+            xdnd_version,
+            serial,
+            mime_types,
+            target_atoms,
+            source_actions,
+            last_accepted: false,
+            dropped: false,
+        });
+        self.conn
+            .flush()
+            .map_err(|e| format!("X11 flush failed: {e}"))?;
+        Ok(Vec::new())
+    }
+
+    /// Handles a Wayland `wl_data_device.motion` DnD event, sending `XdndPosition`.
+    pub fn handle_wayland_dnd_motion(&mut self, time: u32, x: i32, y: i32) -> Result<(), String> {
+        let Some(ref dnd) = self.active_xdnd else {
+            return Ok(());
+        };
+        if dnd.dropped {
+            return Ok(());
+        }
+        let (win_x, win_y) = self
+            .windows
+            .get(&dnd.target_window)
+            .map_or((0, 0), |w| (w.x, w.y));
+        let action_atom = self.xdnd_action_atom_for_source_actions(dnd.source_actions);
+        self.send_xdnd_client_message(
+            dnd.target_window,
+            self.atoms.xdnd_position,
+            [
+                self.wm_check_window,
+                0,
+                Self::pack_xdnd_root_xy(win_x, win_y, x, y),
+                time,
+                action_atom,
+            ],
+        )?;
+        self.conn
+            .flush()
+            .map_err(|e| format!("X11 flush failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Handles a Wayland `wl_data_device.leave` DnD event, sending `XdndLeave` if not yet dropped.
+    pub fn handle_wayland_dnd_leave(&mut self) -> Result<(), String> {
+        if self.active_xdnd.as_ref().is_some_and(|d| !d.dropped)
+            && let Some(dnd) = self.active_xdnd.take()
+        {
+            self.send_xdnd_client_message(
+                dnd.target_window,
+                self.atoms.xdnd_leave,
+                [self.wm_check_window, 0, 0, 0, 0],
+            )?;
+            self.conn
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Handles a Wayland `wl_data_device.drop` DnD event, sending `XdndDrop` if accepted
+    /// or `XdndLeave` + `finish_dnd_offer(false)` otherwise.
+    pub fn handle_wayland_dnd_drop(&mut self, wl_proxy: &mut WlProxyState) -> Result<Vec<u8>, String> {
+        let Some(ref mut dnd) = self.active_xdnd else {
+            return Ok(wl_proxy.finish_dnd_offer(false));
+        };
+        if dnd.last_accepted {
+            dnd.dropped = true;
+            let target_window = dnd.target_window;
+            self.send_xdnd_client_message(
+                target_window,
+                self.atoms.xdnd_drop,
+                [self.wm_check_window, 0, x11rb::CURRENT_TIME, 0, 0],
+            )?;
+            self.conn
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+            Ok(Vec::new())
+        } else {
+            let dnd = self.active_xdnd.take().expect("active_xdnd is Some");
+            self.send_xdnd_client_message(
+                dnd.target_window,
+                self.atoms.xdnd_leave,
+                [self.wm_check_window, 0, 0, 0, 0],
+            )?;
+            self.conn
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+            Ok(wl_proxy.finish_dnd_offer(false))
+        }
     }
 
     pub fn complete_x11_paste(&mut self, paste: PendingX11Paste, data: Option<&[u8]>) {
@@ -1267,10 +1602,56 @@ impl<C: Connection> X11Wm<C> {
                     sent_x11_request = true;
                 }
                 Event::ClientMessage(e) => {
+                    let data32 = e.data.as_data32();
                     if e.window == self.wm_check_window {
+                        if e.type_ == self.atoms.xdnd_status
+                            && let Some(ref mut active) = self.active_xdnd
+                            && data32[0] == active.target_window
+                        {
+                            let accepted = (data32[1] & 1) != 0;
+                            let action_atom = data32[4];
+                            active.last_accepted = accepted;
+                            let (dnd_actions, preferred) = if !accepted {
+                                (0, 0)
+                            } else {
+                                let mapped = if action_atom == self.atoms.xdnd_action_move {
+                                    WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+                                } else if action_atom == self.atoms.xdnd_action_ask {
+                                    WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+                                } else {
+                                    WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                                };
+                                let all_actions = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                                    | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+                                    | WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
+                                let avail = active.source_actions & all_actions;
+                                let dnd_actions = if avail == 0 { mapped } else { avail };
+                                let preferred = if (dnd_actions & mapped) != 0 {
+                                    mapped
+                                } else {
+                                    dnd_actions.isolate_lowest_one()
+                                };
+                                (dnd_actions, preferred)
+                            };
+                            let mime = if accepted {
+                                active.mime_types.first().map(String::as_str)
+                            } else {
+                                None
+                            };
+                            out.extend_from_slice(&wl_proxy.accept_dnd_offer(active.serial, mime));
+                            out.extend_from_slice(&wl_proxy.set_dnd_actions(dnd_actions, preferred));
+                        } else if e.type_ == self.atoms.xdnd_finished
+                            && self
+                                .active_xdnd
+                                .as_ref()
+                                .is_some_and(|active| data32[0] == active.target_window)
+                        {
+                            let active = self.active_xdnd.take().expect("active_xdnd is Some");
+                            let accepted = active.xdnd_version < 5 || (data32[1] & 1) != 0;
+                            out.extend_from_slice(&wl_proxy.finish_dnd_offer(accepted));
+                        }
                         continue;
                     }
-                    let data32 = e.data.as_data32();
                     if e.type_ == self.atoms.wl_surface_serial {
                         let serial = u64::from(data32[0]) | (u64::from(data32[1]) << 32);
                         if let Some(wl_surface_id) = self.pending_wayland_serials.remove(&serial) {
@@ -1552,6 +1933,14 @@ impl<C: Connection> X11Wm<C> {
                     if e.window == self.wm_check_window {
                         continue;
                     }
+                    if self
+                        .active_xdnd
+                        .as_ref()
+                        .is_some_and(|d| d.target_window == e.window)
+                    {
+                        self.active_xdnd = None;
+                        out.extend_from_slice(&wl_proxy.finish_dnd_offer(false));
+                    }
                     self.outgoing_incrs.retain(|&(w, _), _| w != e.window);
                     if self.withdraw_focus_and_hover(e.window) {
                         sent_x11_request = true;
@@ -1675,6 +2064,72 @@ impl<C: Connection> X11Wm<C> {
                         } else if self.pump_x11_send_queue(kind) {
                             sent_x11_request = true;
                         }
+                    }
+                }
+                Event::SelectionRequest(e) if e.selection == self.atoms.xdnd_selection => {
+                    let prop = if e.property == x11rb::NONE {
+                        e.target
+                    } else {
+                        e.property
+                    };
+                    let Some(ref active) = self.active_xdnd else {
+                        self.send_selection_notify(
+                            e.time,
+                            e.requestor,
+                            e.selection,
+                            e.target,
+                            x11rb::NONE,
+                        );
+                        sent_x11_request = true;
+                        continue;
+                    };
+                    if e.target == self.atoms.targets {
+                        let reply_prop = if self
+                            .conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                prop,
+                                AtomEnum::ATOM,
+                                &active.target_atoms,
+                            )
+                            .is_ok()
+                        {
+                            prop
+                        } else {
+                            x11rb::NONE
+                        };
+                        self.send_selection_notify(
+                            e.time,
+                            e.requestor,
+                            e.selection,
+                            e.target,
+                            reply_prop,
+                        );
+                        sent_x11_request = true;
+                    } else if let Some(mime_type) =
+                        self.resolve_wayland_mime_for_target_in(&active.mime_types, e.target)?
+                    {
+                        self.clipboard_actions
+                            .push(ClipboardIoAction::ReceiveDndFromWayland {
+                                mime_type,
+                                paste: PendingX11Paste {
+                                    requestor: e.requestor,
+                                    selection: e.selection,
+                                    target: e.target,
+                                    property: prop,
+                                    time: e.time,
+                                },
+                            });
+                    } else {
+                        self.send_selection_notify(
+                            e.time,
+                            e.requestor,
+                            e.selection,
+                            e.target,
+                            x11rb::NONE,
+                        );
+                        sent_x11_request = true;
                     }
                 }
                 Event::SelectionRequest(e)
@@ -2117,8 +2572,19 @@ impl<C: Connection> X11Wm<C> {
     }
 
     fn wayland_mimes_to_x11_targets(&self, kind: SelectionKind) -> Vec<Atom> {
-        let offer_mimes = &self.selection_channel(kind).wayland_offer_mimes;
-        let mut target_atoms = vec![self.atoms.targets, self.atoms.timestamp];
+        self.wayland_mimes_to_x11_targets_for(&self.selection_channel(kind).wayland_offer_mimes, true)
+    }
+
+    fn wayland_mimes_to_x11_targets_for(
+        &self,
+        offer_mimes: &[String],
+        include_meta: bool,
+    ) -> Vec<Atom> {
+        let mut target_atoms = if include_meta {
+            vec![self.atoms.targets, self.atoms.timestamp]
+        } else {
+            Vec::new()
+        };
         let has_plain_text = offer_mimes
             .iter()
             .any(|m| m == "text/plain" || m == "text/plain;charset=utf-8");
@@ -2149,7 +2615,17 @@ impl<C: Connection> X11Wm<C> {
         kind: SelectionKind,
         target: Atom,
     ) -> Result<Option<String>, String> {
-        let offer_mimes = &self.selection_channel(kind).wayland_offer_mimes;
+        self.resolve_wayland_mime_for_target_in(
+            &self.selection_channel(kind).wayland_offer_mimes,
+            target,
+        )
+    }
+
+    fn resolve_wayland_mime_for_target_in(
+        &self,
+        offer_mimes: &[String],
+        target: Atom,
+    ) -> Result<Option<String>, String> {
         if target == self.atoms.utf8_string
             || target == self.atoms.string
             || target == Atom::from(AtomEnum::STRING)
@@ -2475,15 +2951,19 @@ mod tests {
 
     use super::*;
     use crate::wire::{
-        WlMsg, encode_wl_message, parse_wl_messages, put_string, put_u32, read_i32, read_string,
-        read_u32,
+        WlMsg, encode_wl_message, parse_wl_messages, put_i32, put_string, put_u32, read_i32,
+        read_string, read_u32,
     };
     use crate::wl_proxy::{
+        WL_DATA_DEVICE_EVT_DATA_OFFER, WL_DATA_DEVICE_EVT_ENTER,
+        WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
         WL_DATA_DEVICE_MANAGER_REQ_CREATE_DATA_SOURCE, WL_DATA_DEVICE_REQ_SET_SELECTION,
+        WL_DATA_OFFER_EVT_OFFER, WL_DATA_OFFER_EVT_SOURCE_ACTIONS, WL_DATA_OFFER_REQ_ACCEPT,
+        WL_DATA_OFFER_REQ_DESTROY, WL_DATA_OFFER_REQ_FINISH, WL_DATA_OFFER_REQ_SET_ACTIONS,
         WL_DATA_SOURCE_REQ_OFFER, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY,
         WL_KEYBOARD_EVT_ENTER, WL_POINTER_EVT_BUTTON, WL_REGISTRY_EVT_GLOBAL,
         WL_REGISTRY_REQ_BIND, WL_SEAT_REQ_GET_KEYBOARD, WL_SEAT_REQ_GET_POINTER,
-        WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT, XDG_POPUP_REQ_DESTROY,
+        WL_SURFACE_REQ_ATTACH, WL_SURFACE_REQ_COMMIT, WlProxyEvent, XDG_POPUP_REQ_DESTROY,
         XDG_POPUP_REQ_REPOSITION, XDG_POSITIONER_REQ_DESTROY,
         XDG_POSITIONER_REQ_SET_ANCHOR_RECT, XDG_POSITIONER_REQ_SET_SIZE, XDG_SURFACE_REQ_DESTROY,
         XDG_SURFACE_REQ_GET_POPUP, XDG_SURFACE_REQ_GET_TOPLEVEL, XDG_TOPLEVEL_REQ_DESTROY,
@@ -3039,11 +3519,11 @@ mod tests {
         assert!(wm.conn().flushes() >= 1);
 
         let reqs = wm.conn().take_requests();
-        // 45 InternAtom (42 X11Atoms + WM_S0 + _NET_WM_CM_S0 + _XSETTINGS_S0)
+        // 58 InternAtom (55 X11Atoms + WM_S0 + _NET_WM_CM_S0 + _XSETTINGS_S0)
         // + 2 ChangeWindowAttributes(root: EventMask, Cursor) + CreateWindow(check)
         // + 7 ChangeProperty (5 EWMH/WM_NAME + _XSETTINGS_SETTINGS + RESOURCE_MANAGER)
         // + SetSelectionOwner(WM_S0, _NET_WM_CM_S0, _XSETTINGS_S0)
-        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 45);
+        assert_eq!(reqs.iter().filter(|r| r.opcode == 16).count(), 58);
         let wm_s0_atom = wm
             .conn()
             .atom("WM_S0")
@@ -6668,5 +7148,401 @@ mod tests {
             .into(),
         );
         assert!(wm.drain_events(&mut wl_proxy).unwrap().is_empty());
+    }
+
+    #[test]
+    fn xdnd_enter_position_status_drop_selection_and_finished() {
+        let conn = MockX11Connection::new(0x100);
+        let mut wm = X11Wm::init(conn, 0).unwrap();
+        let atoms = *wm.atoms();
+
+        // Set up WlProxyState with wl_seat, wl_data_device_manager v3, and xdg_wm_base v5,
+        // capturing the synthetic wl_data_device ID so we can feed real DnD offers.
+        let mut wl_proxy = WlProxyState::new();
+        let mut p = Vec::new();
+        put_u32(&mut p, 2);
+        let mut req = Vec::new();
+        encode_wl_message(&mut req, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, &p);
+        wl_proxy.process_downstream(&req).unwrap();
+
+        let mut up = Vec::new();
+        for (name, iface, ver) in [
+            (1, "wl_seat", 7),
+            (2, "wl_data_device_manager", 3),
+            (3, "xdg_wm_base", 5),
+        ] {
+            let mut g = Vec::new();
+            put_u32(&mut g, name);
+            put_string(&mut g, iface);
+            put_u32(&mut g, ver);
+            encode_wl_message(&mut up, 2, WL_REGISTRY_EVT_GLOBAL, &g);
+        }
+        let (_, syn_init, _, _) = wl_proxy.process_upstream(&up, Vec::new()).unwrap();
+        let init_msgs = parse_all_wl(&syn_init);
+        let dd_id = read_u32(&init_msgs[2].payload, 0).unwrap();
+
+        // Pair X11 window 0x200 with wl_surface 20 at signed origin (-10, 20) and XdndAware = 5.
+        let serial: u64 = 0x1234_5678_9ABC_DEF0;
+        assert!(wm.on_wl_surface_serial(20, serial, &mut wl_proxy).is_empty());
+        wm.conn().set_prop_u32(
+            0x200,
+            atoms.xdnd_aware,
+            Atom::from(AtomEnum::ATOM),
+            &[5],
+        );
+        wm.conn().push_event(
+            ConfigureNotifyEvent {
+                response_type: 22,
+                sequence: 1,
+                event: 0x100,
+                window: 0x200,
+                above_sibling: 0,
+                x: -10,
+                y: 20,
+                width: 800,
+                height: 600,
+                border_width: 0,
+                override_redirect: false,
+            }
+            .into(),
+        );
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                0x200,
+                atoms.wl_surface_serial,
+                ClientMessageData::from([
+                    (serial & 0xFFFF_FFFF) as u32,
+                    (serial >> 32) as u32,
+                    0,
+                    0,
+                    0,
+                ]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.conn().take_requests();
+
+        // Feed Wayland DnD offer with 4 MIME types (>3 -> triggers XdndTypeList) and COPY|MOVE.
+        let mut up_dnd = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0020);
+        encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        for mime in [
+            "text/uri-list",
+            "text/plain;charset=utf-8",
+            "text/html",
+            "application/octet-stream",
+        ] {
+            p.clear();
+            put_string(&mut p, mime);
+            encode_wl_message(&mut up_dnd, 0xFF00_0020, WL_DATA_OFFER_EVT_OFFER, &p);
+        }
+        p.clear();
+        put_u32(
+            &mut p,
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
+        );
+        encode_wl_message(&mut up_dnd, 0xFF00_0020, WL_DATA_OFFER_EVT_SOURCE_ACTIONS, &p);
+        p.clear();
+        put_u32(&mut p, 99); // serial
+        put_u32(&mut p, 20); // wl_surface_id
+        put_i32(&mut p, 5 << 8); // rel_x = 5 -> root_x = -10 + 5 = -5
+        put_i32(&mut p, 15 << 8); // rel_y = 15 -> root_y = 20 + 15 = 35
+        put_u32(&mut p, 0xFF00_0020);
+        encode_wl_message(&mut up_dnd, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+
+        let (_, _, _, wl_events) = wl_proxy.process_upstream(&up_dnd, Vec::new()).unwrap();
+        assert_eq!(wl_events.len(), 1);
+        let WlProxyEvent::DndEnter {
+            wl_surface_id,
+            serial: enter_serial,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        } = wl_events.into_iter().next().unwrap()
+        else {
+            panic!("expected DndEnter");
+        };
+
+        let enter_syn = wm
+            .handle_wayland_dnd_enter(
+                &mut wl_proxy,
+                wl_surface_id,
+                enter_serial,
+                x,
+                y,
+                mime_types,
+                source_actions,
+            )
+            .unwrap();
+        assert!(enter_syn.is_empty());
+
+        let reqs = wm.conn().take_requests();
+        // SetSelectionOwner(wm_check_window, XdndSelection)
+        let set_owner = reqs.iter().find(|r| r.opcode == 22).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(set_owner.bytes[4..8].try_into().unwrap()),
+            wm.wm_check_window
+        );
+        assert_eq!(
+            u32::from_ne_bytes(set_owner.bytes[8..12].try_into().unwrap()),
+            atoms.xdnd_selection
+        );
+
+        // XdndTypeList property on wm_check_window (>3 targets, without TARGETS/TIMESTAMP)
+        let uri_list_atom = wm.conn().atom("text/uri-list").unwrap();
+        let html_atom = wm.conn().atom("text/html").unwrap();
+        let octet_atom = wm.conn().atom("application/octet-stream").unwrap();
+        let expected_targets = vec![
+            atoms.utf8_string,
+            atoms.string,
+            atoms.text,
+            uri_list_atom,
+            html_atom,
+            octet_atom,
+        ];
+        let type_list_prop = reqs
+            .iter()
+            .find(|r| {
+                r.opcode == 18
+                    && u32::from_ne_bytes(r.bytes[4..8].try_into().unwrap()) == wm.wm_check_window
+                    && u32::from_ne_bytes(r.bytes[8..12].try_into().unwrap()) == atoms.xdnd_type_list
+            })
+            .expect("XdndTypeList ChangeProperty should be sent");
+        let n_atoms =
+            u32::from_ne_bytes(type_list_prop.bytes[20..24].try_into().unwrap()) as usize;
+        let prop_atoms: Vec<Atom> = type_list_prop.bytes[24..24 + n_atoms * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
+            .collect();
+        assert_eq!(prop_atoms, expected_targets);
+
+        // XdndEnter + initial XdndPosition
+        let sent_msgs: Vec<ClientMessageEvent> = reqs
+            .iter()
+            .filter(|r| r.opcode == 25)
+            .map(|r| ClientMessageEvent::try_parse(&r.bytes[12..44]).unwrap().0)
+            .collect();
+        assert_eq!(sent_msgs.len(), 2);
+        assert_eq!(sent_msgs[0].window, 0x200);
+        assert_eq!(sent_msgs[0].type_, atoms.xdnd_enter);
+        assert_eq!(
+            sent_msgs[0].data.as_data32(),
+            [
+                wm.wm_check_window,
+                (5 << 24) | 1,
+                expected_targets[0],
+                expected_targets[1],
+                expected_targets[2],
+            ]
+        );
+        let expected_xy = (u32::from((-5i16) as u16) << 16) | u32::from(35u16);
+        assert_eq!(sent_msgs[1].window, 0x200);
+        assert_eq!(sent_msgs[1].type_, atoms.xdnd_position);
+        assert_eq!(
+            sent_msgs[1].data.as_data32(),
+            [
+                wm.wm_check_window,
+                0,
+                expected_xy,
+                x11rb::CURRENT_TIME,
+                atoms.xdnd_action_copy,
+            ]
+        );
+
+        // XdndStatus on wm_check_window (accepted=1, action=XdndActionMove) -> accept + set_actions
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_status,
+                ClientMessageData::from([0x200, 1, 0, 0, atoms.xdnd_action_move]),
+            )
+            .into(),
+        );
+        let status_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(status_wl.len(), 2);
+        assert_eq!(status_wl[0].obj_id, 0xFF00_0020);
+        assert_eq!(status_wl[0].opcode, WL_DATA_OFFER_REQ_ACCEPT);
+        assert_eq!(read_u32(&status_wl[0].payload, 0).unwrap(), 99);
+        assert_eq!(
+            read_string(&status_wl[0].payload, 4).unwrap().0,
+            "text/uri-list"
+        );
+        assert_eq!(status_wl[1].obj_id, 0xFF00_0020);
+        assert_eq!(status_wl[1].opcode, WL_DATA_OFFER_REQ_SET_ACTIONS);
+        assert_eq!(
+            read_u32(&status_wl[1].payload, 0).unwrap(),
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        );
+        assert_eq!(
+            read_u32(&status_wl[1].payload, 4).unwrap(),
+            WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+        );
+
+        // handle_wayland_dnd_drop -> sends XdndDrop
+        let drop_syn = wm.handle_wayland_dnd_drop(&mut wl_proxy).unwrap();
+        assert!(drop_syn.is_empty());
+        let drop_reqs = wm.conn().take_requests();
+        let drop_ev = drop_reqs
+            .iter()
+            .find(|r| r.opcode == 25)
+            .map(|r| ClientMessageEvent::try_parse(&r.bytes[12..44]).unwrap().0)
+            .unwrap();
+        assert_eq!(drop_ev.window, 0x200);
+        assert_eq!(drop_ev.type_, atoms.xdnd_drop);
+        assert_eq!(
+            drop_ev.data.as_data32(),
+            [wm.wm_check_window, 0, x11rb::CURRENT_TIME, 0, 0]
+        );
+
+        // SelectionRequest(XdndSelection, TARGETS) -> writes active.target_atoms + SelectionNotify
+        let dnd_prop = 9100;
+        wm.conn().push_event(
+            SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: 0,
+                time: 200,
+                owner: wm.wm_check_window,
+                requestor: 0x200,
+                selection: atoms.xdnd_selection,
+                target: atoms.targets,
+                property: dnd_prop,
+            }
+            .into(),
+        );
+        // SelectionRequest(XdndSelection, text/uri-list) -> queues ReceiveDndFromWayland
+        wm.conn().push_event(
+            SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: 0,
+                time: 201,
+                owner: wm.wm_check_window,
+                requestor: 0x200,
+                selection: atoms.xdnd_selection,
+                target: uri_list_atom,
+                property: dnd_prop,
+            }
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        let sel_reqs = wm.conn().take_requests();
+        let targets_prop = sel_reqs.iter().find(|r| r.opcode == 18).unwrap();
+        let n_targets =
+            u32::from_ne_bytes(targets_prop.bytes[20..24].try_into().unwrap()) as usize;
+        let written_targets: Vec<Atom> = targets_prop.bytes[24..24 + n_targets * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
+            .collect();
+        assert_eq!(written_targets, expected_targets);
+        let notify_ev = sel_reqs
+            .iter()
+            .find(|r| r.opcode == 25)
+            .map(|r| SelectionNotifyEvent::try_parse(&r.bytes[12..44]).unwrap().0)
+            .unwrap();
+        assert_eq!(notify_ev.selection, atoms.xdnd_selection);
+        assert_eq!(notify_ev.property, dnd_prop);
+
+        let actions = wm.take_clipboard_actions();
+        assert_eq!(actions.len(), 1);
+        match actions.into_iter().next().unwrap() {
+            ClipboardIoAction::ReceiveDndFromWayland { mime_type, paste } => {
+                assert_eq!(mime_type, "text/uri-list");
+                assert_eq!(paste.requestor, 0x200);
+                assert_eq!(paste.selection, atoms.xdnd_selection);
+                assert_eq!(paste.target, uri_list_atom);
+                assert_eq!(paste.property, dnd_prop);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // XdndFinished (v5 accepted: data32[1] & 1 != 0) -> finish + destroy
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_finished,
+                ClientMessageData::from([0x200, 1, atoms.xdnd_action_move, 0, 0]),
+            )
+            .into(),
+        );
+        let fin_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(fin_wl.len(), 2);
+        assert_eq!(fin_wl[0].obj_id, 0xFF00_0020);
+        assert_eq!(fin_wl[0].opcode, WL_DATA_OFFER_REQ_FINISH);
+        assert_eq!(fin_wl[1].obj_id, 0xFF00_0020);
+        assert_eq!(fin_wl[1].opcode, WL_DATA_OFFER_REQ_DESTROY);
+
+        // Second drag: XdndFinished (v5 rejected: data32[1] == 0) -> destroy only (no finish)
+        let mut up_dnd2 = Vec::new();
+        p.clear();
+        put_u32(&mut p, 0xFF00_0021);
+        encode_wl_message(&mut up_dnd2, dd_id, WL_DATA_DEVICE_EVT_DATA_OFFER, &p);
+        p.clear();
+        put_string(&mut p, "text/uri-list");
+        encode_wl_message(&mut up_dnd2, 0xFF00_0021, WL_DATA_OFFER_EVT_OFFER, &p);
+        p.clear();
+        put_u32(&mut p, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        encode_wl_message(&mut up_dnd2, 0xFF00_0021, WL_DATA_OFFER_EVT_SOURCE_ACTIONS, &p);
+        p.clear();
+        put_u32(&mut p, 100);
+        put_u32(&mut p, 20);
+        put_i32(&mut p, 0);
+        put_i32(&mut p, 0);
+        put_u32(&mut p, 0xFF00_0021);
+        encode_wl_message(&mut up_dnd2, dd_id, WL_DATA_DEVICE_EVT_ENTER, &p);
+        let (_, _, _, ev2) = wl_proxy.process_upstream(&up_dnd2, Vec::new()).unwrap();
+        let WlProxyEvent::DndEnter {
+            wl_surface_id,
+            serial: s2,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        } = ev2.into_iter().next().unwrap()
+        else {
+            panic!("expected DndEnter");
+        };
+        wm.handle_wayland_dnd_enter(
+            &mut wl_proxy,
+            wl_surface_id,
+            s2,
+            x,
+            y,
+            mime_types,
+            source_actions,
+        )
+        .unwrap();
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_status,
+                ClientMessageData::from([0x200, 1, 0, 0, atoms.xdnd_action_copy]),
+            )
+            .into(),
+        );
+        wm.drain_events(&mut wl_proxy).unwrap();
+        wm.handle_wayland_dnd_drop(&mut wl_proxy).unwrap();
+        wm.conn().push_event(
+            ClientMessageEvent::new(
+                32,
+                wm.wm_check_window,
+                atoms.xdnd_finished,
+                ClientMessageData::from([0x200, 0, 0, 0, 0]),
+            )
+            .into(),
+        );
+        let rej_wl = parse_all_wl(&wm.drain_events(&mut wl_proxy).unwrap());
+        assert_eq!(rej_wl.len(), 1);
+        assert_eq!(rej_wl[0].obj_id, 0xFF00_0021);
+        assert_eq!(rej_wl[0].opcode, WL_DATA_OFFER_REQ_DESTROY);
     }
 }
