@@ -4,8 +4,10 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +55,7 @@ impl RunnerState for SupervisorState {
 
 enum SupervisorEvent {
     VmmExited,
+    Terminate,
 }
 
 enum SupervisorModelAction {
@@ -68,6 +71,23 @@ struct SupervisorModel {
     proxy_rt: Option<ProxyBridgeRuntime>,
     audio_rt: Option<AudioBridgeRuntime>,
     portal_rt: Option<PortalBridgeRuntime>,
+}
+
+impl SupervisorModel {
+    fn request_stop(&self, dispatcher: &mut Dispatcher<SupervisorState>) {
+        dispatcher.stop_model(ACCEPT_ID_CONTROL);
+        if self.proxy_rt.is_some() {
+            dispatcher.stop_model(ACCEPT_ID_PROXY);
+        }
+        if self.audio_rt.is_some() {
+            dispatcher.stop_model(ACCEPT_ID_AUDIO);
+        }
+        if self.portal_rt.is_some() {
+            dispatcher.stop_model(ACCEPT_ID_PORTAL);
+        }
+        dispatcher.stop_singleton::<CommandBridgeModel<SupervisorState, SupervisorEvent>>();
+        dispatcher.request_shutdown(ShutdownReason::Quit);
+    }
 }
 
 impl Model for SupervisorModel {
@@ -104,18 +124,16 @@ impl Model for SupervisorModel {
                 }
             }
             SupervisorModelAction::Event(SupervisorEvent::VmmExited) => {
-                dispatcher.stop_model(ACCEPT_ID_CONTROL);
-                if self.proxy_rt.is_some() {
-                    dispatcher.stop_model(ACCEPT_ID_PROXY);
-                }
-                if self.audio_rt.is_some() {
-                    dispatcher.stop_model(ACCEPT_ID_AUDIO);
-                }
-                if self.portal_rt.is_some() {
-                    dispatcher.stop_model(ACCEPT_ID_PORTAL);
-                }
-                dispatcher.stop_singleton::<CommandBridgeModel<SupervisorState, SupervisorEvent>>();
-                dispatcher.request_shutdown(ShutdownReason::Quit);
+                self.request_stop(dispatcher);
+            }
+            SupervisorModelAction::Event(SupervisorEvent::Terminate) => {
+                let vsock_path = self.ctx.vsock_path.clone();
+                let _ = thread::Builder::new()
+                    .name("microbox-guest-shutdown".to_string())
+                    .spawn(move || {
+                        let _ = send_guest_shutdown(&vsock_path);
+                    });
+                self.request_stop(dispatcher);
             }
         }
         Ok(())
@@ -260,6 +278,47 @@ fn kill_vmm_if_alive(vmm_pid: u32, vmm_exited: &(Mutex<bool>, Condvar)) {
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
+    }
+}
+
+fn send_guest_shutdown(vsock_path: &Path) -> Result<(), SupervisorError> {
+    let mut vsock_stream = UnixStream::connect(vsock_path)
+        .map_err(|e| io_err(format!("connect guest vsock `{}`", vsock_path.display()), e))?;
+    vsock_stream
+        .set_write_timeout(Some(STATUS_TIMEOUT))
+        .map_err(|e| io_err("set guest vsock write timeout", e))?;
+    write_json_frame(&mut vsock_stream, &GuestControl::Shutdown)
+        .map_err(|e| io_err("send guest shutdown request", e))?;
+    Ok(())
+}
+
+fn block_termination_signals_signalfd() -> Result<OwnedFd, SupervisorError> {
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut prev_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        if libc::sigemptyset(&mut mask) != 0 {
+            return Err(io_err("sigemptyset", io::Error::last_os_error()));
+        }
+        if libc::sigaddset(&mut mask, libc::SIGTERM) != 0 {
+            return Err(io_err("sigaddset SIGTERM", io::Error::last_os_error()));
+        }
+        if libc::sigaddset(&mut mask, libc::SIGINT) != 0 {
+            return Err(io_err("sigaddset SIGINT", io::Error::last_os_error()));
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut prev_mask);
+        if rc != 0 {
+            return Err(io_err(
+                "pthread_sigmask SIG_BLOCK",
+                io::Error::from_raw_os_error(rc),
+            ));
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+            return Err(io_err("create termination signalfd", err));
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
     }
 }
 
@@ -486,10 +545,7 @@ fn handle_client(mut cli_stream: UnixStream, ctx: &DaemonContext) {
                 kill_vmm_if_alive(ctx.vmm_pid, &ctx.vmm_exited);
                 let _ = wait_for_vmm_exit_flag(&ctx.vmm_exited, Duration::from_secs(2));
             } else {
-                if let Ok(mut vsock_stream) = UnixStream::connect(&ctx.vsock_path) {
-                    let _ = vsock_stream.set_write_timeout(Some(STATUS_TIMEOUT));
-                    let _ = write_json_frame(&mut vsock_stream, &GuestControl::Shutdown);
-                }
+                let _ = send_guest_shutdown(&ctx.vsock_path);
                 if !wait_for_vmm_exit_flag(&ctx.vmm_exited, GRACEFUL_STOP_TIMEOUT) {
                     kill_vmm_if_alive(ctx.vmm_pid, &ctx.vmm_exited);
                     let _ = wait_for_vmm_exit_flag(&ctx.vmm_exited, Duration::from_secs(1));
@@ -633,6 +689,7 @@ pub fn run_supervisor(
         Some(ref net_cfg) => Some(net_pasta::spawn_isolated_internet(&net_cfg.passt_socket)?),
         None => None,
     };
+    let signal_fd = block_termination_signals_signalfd()?;
     let (proxy_rt, proxy_listener) = match spec.vsock_proxy_socket {
         Some(ref proxy_sock) => {
             let (rt, listener) = ProxyBridgeRuntime::bind(proxy_sock, allow_hosts)?;
@@ -748,6 +805,26 @@ pub fn run_supervisor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    // SAFETY: `pre_exec` runs in the forked child before `execve` and only calls
+    // async-signal-safe `sigemptyset` / `sigaddset` / `sigprocmask`.
+    unsafe {
+        vmm_cmd.pre_exec(|| {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut mask) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigaddset(&mut mask, libc::SIGTERM) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigaddset(&mut mask, libc::SIGINT) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut vmm_child = vmm_cmd
         .spawn()
@@ -794,6 +871,7 @@ pub fn run_supervisor(
     let vmm_exited = Arc::new((Mutex::new(false), Condvar::new()));
 
     let reaper_exited = Arc::clone(&vmm_exited);
+    let reaper_event_tx = event_tx.clone();
     let reaper_handle = thread::spawn(move || {
         let _ = vmm_child.wait();
         {
@@ -802,8 +880,73 @@ pub fn run_supervisor(
             *exited = true;
             cvar.notify_all();
         }
-        let _ = event_tx.send(SupervisorEvent::VmmExited);
+        let _ = reaper_event_tx.send(SupervisorEvent::VmmExited);
     });
+
+    let sig_stop = Arc::new(AtomicBool::new(false));
+    let sig_watcher_stop = Arc::clone(&sig_stop);
+    let sig_event_tx = event_tx.clone();
+    let sig_watcher_handle = match thread::Builder::new()
+        .name("microbox-sig-watcher".to_string())
+        .spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: signal_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            while !sig_watcher_stop.load(Ordering::Acquire) {
+                pfd.revents = 0;
+                let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+                    let siginfo_size = std::mem::size_of::<libc::signalfd_siginfo>();
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                signal_fd.as_raw_fd(),
+                                (&raw mut siginfo).cast(),
+                                siginfo_size,
+                            )
+                        };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            if err.kind() == io::ErrorKind::WouldBlock {
+                                break;
+                            }
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    let _ = sig_event_tx.send(SupervisorEvent::Terminate);
+                    break;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+            }
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            kill_vmm_if_alive(vmm_pid, &vmm_exited);
+            let _ = reaper_handle.join();
+            return Err(io_err("spawn microbox-sig-watcher", e));
+        }
+    };
 
     let ctx = Arc::new(DaemonContext {
         profile: profile.to_string(),
@@ -852,7 +995,11 @@ pub fn run_supervisor(
     let _outcome = runner.run(dispatcher);
     drop(kept_listeners);
 
+    sig_stop.store(true, Ordering::Release);
+    let _ = sig_watcher_handle.join();
+
     drain_active_handlers(&active_handlers, HANDLER_DRAIN_TIMEOUT);
+    let _ = wait_for_vmm_exit_flag(&vmm_exited, GRACEFUL_STOP_TIMEOUT);
     kill_vmm_if_alive(vmm_pid, &vmm_exited);
     let _ = wait_for_vmm_exit_flag(&vmm_exited, Duration::from_secs(1));
     let _ = reaper_handle.join();
@@ -860,4 +1007,86 @@ pub fn run_supervisor(
     drop(pw_guard);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "microbox-session-daemon-{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn supervisor_model_terminate_event_requests_clean_shutdown() {
+        let dir = TempDir::new("terminate");
+        let sock_path = dir.0.join("ctrl.sock");
+        let listener = Arc::new(bind_unix_listener_0600(&sock_path).expect("bind unix listener"));
+        let kept_listener = Arc::clone(&listener);
+
+        let ring = IoUringState::<SupervisorState>::try_new().expect("create io_uring ring");
+        let (event_tx, event_bridge) = command_bridge::<SupervisorState, SupervisorEvent>(
+            Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Event),
+        )
+        .expect("create event bridge");
+
+        let ctx = Arc::new(DaemonContext {
+            profile: "test".to_string(),
+            supervisor_pid: std::process::id(),
+            vmm_pid: 0,
+            vsock_path: dir.0.join("missing.vsock"),
+            vmm_exited: Arc::new((Mutex::new(true), Condvar::new())),
+        });
+        let active_handlers = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let mut runner = Runner::with_state(SupervisorState);
+        runner.add_model(Box::new(ring));
+        runner.add_model(Box::new(SupervisorModel {
+            ctx,
+            active_handlers,
+            proxy_rt: None,
+            audio_rt: None,
+            portal_rt: None,
+        }));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.start_model2(event_bridge);
+        dispatcher.start_model(
+            ACCEPT_ID_CONTROL,
+            UnixAcceptModel::new(
+                ACCEPT_ID_CONTROL,
+                listener,
+                Redispatcher::to::<SupervisorModel>(SupervisorModelAction::Accepted),
+            ),
+        );
+
+        event_tx
+            .send(SupervisorEvent::Terminate)
+            .expect("send terminate event");
+
+        let start = Instant::now();
+        let outcome = runner.run(dispatcher);
+        drop(kept_listener);
+        assert_eq!(outcome.code, 0);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,100 @@ fn signal_user_cgroup_sigterm() {
 }
 
 type SharedRegistry = Arc<(Mutex<SessionRegistry>, Condvar)>;
+
+/// Blocks `SIGCHLD` on the calling thread so `signalfd` receives all child exit notifications.
+pub fn block_sigchld() -> io::Result<()> {
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        if libc::sigemptyset(&mut mask) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::sigaddset(&mut mask, libc::SIGCHLD) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+    }
+    Ok(())
+}
+
+/// Unblocks `SIGCHLD` using only async-signal-safe functions (safe after `fork()`).
+pub fn unblock_sigchld() {
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        let _ = libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+    }
+}
+
+fn create_sigchld_signalfd() -> io::Result<OwnedFd> {
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        if libc::sigemptyset(&mut mask) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::sigaddset(&mut mask, libc::SIGCHLD) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn decode_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        125
+    }
+}
+
+struct ChildReaper {
+    waiters: Mutex<HashMap<libc::pid_t, mpsc::Sender<i32>>>,
+}
+
+impl ChildReaper {
+    fn new() -> Self {
+        Self {
+            waiters: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+fn drain_exited_children(reaper: &ChildReaper, registry: &SharedRegistry) {
+    loop {
+        let mut status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if pid <= 0 {
+            break;
+        }
+        let code = decode_wait_status(status);
+        let waiter = {
+            let mut waiters = reaper.waiters.lock().expect("reaper lock poisoned");
+            waiters.remove(&pid)
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(code);
+        } else {
+            let (lock, cvar) = &**registry;
+            let reg = lock.lock().expect("session registry lock poisoned");
+            reg.notify_wake();
+            drop(reg);
+            cvar.notify_all();
+        }
+    }
+}
 
 struct VsockConn {
     fd: OwnedFd,
@@ -427,6 +521,7 @@ fn write_all_fd(fd: RawFd, data: &[u8]) -> io::Result<()> {
 fn handle_exec(
     cfg: &GuestLaunchConfig,
     registry: &SharedRegistry,
+    reaper: &Arc<ChildReaper>,
     conn: Arc<VsockConn>,
     params: ExecParams,
 ) {
@@ -563,8 +658,11 @@ fn handle_exec(
         }
     };
 
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let mut waiters = reaper.waiters.lock().expect("reaper lock poisoned");
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
+        drop(waiters);
         let err = io::Error::last_os_error();
         let _ = conn.write_json(&GuestControl::Error {
             message: format!("fork: {err}"),
@@ -578,6 +676,7 @@ fn handle_exec(
 
     if child_pid == 0 {
         // Post-fork child: perform zero heap allocations and exit via libc::_exit on failure.
+        unblock_sigchld();
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
@@ -679,6 +778,9 @@ fn handle_exec(
         unsafe { libc::_exit(code) };
     }
 
+    waiters.insert(child_pid, exit_tx);
+    drop(waiters);
+
     // Parent: drop slave / child pipe ends immediately so EOF propagates on child exit.
     let (master_opt, mut stdin_w_opt, mut readers) = match child_io {
         ChildIo::Tty(pair) => {
@@ -746,24 +848,7 @@ fn handle_exec(
     let wait_conn = Arc::clone(&conn);
     let wait_registry = Arc::clone(registry);
     thread::spawn(move || {
-        let exit_code = loop {
-            let mut status: libc::c_int = 0;
-            let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
-            if waited < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break 125;
-            }
-            if libc::WIFEXITED(status) {
-                break libc::WEXITSTATUS(status);
-            }
-            if libc::WIFSIGNALED(status) {
-                break 128 + libc::WTERMSIG(status);
-            }
-            break 125;
-        };
+        let exit_code = exit_rx.recv().unwrap_or(125);
 
         for handle in readers.drain(..) {
             let _ = handle.join();
@@ -821,7 +906,12 @@ fn handle_exec(
     }
 }
 
-fn handle_connection(cfg: &GuestLaunchConfig, registry: &SharedRegistry, raw_fd: RawFd) {
+fn handle_connection(
+    cfg: &GuestLaunchConfig,
+    registry: &SharedRegistry,
+    reaper: &Arc<ChildReaper>,
+    raw_fd: RawFd,
+) {
     let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let conn = Arc::new(VsockConn::new(owned_fd));
 
@@ -866,7 +956,7 @@ fn handle_connection(cfg: &GuestLaunchConfig, registry: &SharedRegistry, raw_fd:
             cvar.notify_all();
         }
         GuestControl::Exec(params) => {
-            handle_exec(cfg, registry, conn, params);
+            handle_exec(cfg, registry, reaper, conn, params);
         }
         _ => {
             let _ = conn.write_json(&GuestControl::Error {
@@ -878,6 +968,18 @@ fn handle_connection(cfg: &GuestLaunchConfig, registry: &SharedRegistry, raw_fd:
 
 /// Runs the `AF_VSOCK` session server on `VSOCK_EXEC_PORT` until shutdown or auto-poweroff.
 pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
+    if let Err(err) = block_sigchld() {
+        eprintln!("microbox-init: block SIGCHLD: {err}");
+        shutdown(Some(exit_code_fd), 125);
+    }
+    let sigchld_fd = match create_sigchld_signalfd() {
+        Ok(fd) => fd,
+        Err(err) => {
+            eprintln!("microbox-init: create SIGCHLD signalfd: {err}");
+            shutdown(Some(exit_code_fd), 125);
+        }
+    };
+
     let listen_fd = match bind_vsock_listener() {
         Ok(fd) => fd,
         Err(err) => {
@@ -894,6 +996,42 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
         .wake_efd
         .is_some();
     let cgroup_events_fd = if has_wake { setup_user_cgroup() } else { None };
+
+    let reaper = Arc::new(ChildReaper::new());
+    let reaper_for_thread = Arc::clone(&reaper);
+    let reaper_registry = Arc::clone(&registry);
+    if let Err(err) = thread::Builder::new()
+        .name("microbox-reaper".to_string())
+        .spawn(move || {
+            drain_exited_children(&reaper_for_thread, &reaper_registry);
+            let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let siginfo_size = std::mem::size_of::<libc::signalfd_siginfo>();
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        sigchld_fd.as_raw_fd(),
+                        (&raw mut siginfo).cast(),
+                        siginfo_size,
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eprintln!("microbox-init: read SIGCHLD signalfd: {err}");
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                drain_exited_children(&reaper_for_thread, &reaper_registry);
+            }
+        })
+    {
+        eprintln!("microbox-init: spawn microbox-reaper: {err}");
+        shutdown(Some(exit_code_fd), 125);
+    }
 
     let watcher_registry = Arc::clone(&registry);
     thread::spawn(move || {
@@ -1039,8 +1177,9 @@ pub fn run_session_server(cfg: &GuestLaunchConfig, exit_code_fd: RawFd) -> ! {
 
         let conn_cfg = Arc::clone(&cfg);
         let conn_registry = Arc::clone(&registry);
+        let conn_reaper = Arc::clone(&reaper);
         thread::spawn(move || {
-            handle_connection(&conn_cfg, &conn_registry, conn_fd);
+            handle_connection(&conn_cfg, &conn_registry, &conn_reaper, conn_fd);
         });
     }
 }
@@ -1185,5 +1324,190 @@ mod tests {
 
         fs::write(&guard.0, b"populated 0\nfrozen 0\n").unwrap();
         assert!(!is_cgroup_populated(file.as_raw_fd()).unwrap());
+    }
+
+    #[test]
+    fn decode_wait_status_handles_exit_and_signal() {
+        let exit_pid = unsafe { libc::fork() };
+        assert!(exit_pid >= 0);
+        if exit_pid == 0 {
+            unsafe { libc::_exit(42) };
+        }
+        let mut exit_status: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(exit_pid, &mut exit_status, 0) },
+            exit_pid
+        );
+        assert_eq!(decode_wait_status(exit_status), 42);
+
+        let sig_pid = unsafe { libc::fork() };
+        assert!(sig_pid >= 0);
+        if sig_pid == 0 {
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::raise(libc::SIGTERM);
+                libc::_exit(0);
+            }
+        }
+        let mut sig_status: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(sig_pid, &mut sig_status, 0) },
+            sig_pid
+        );
+        assert_eq!(decode_wait_status(sig_status), 128 + libc::SIGTERM);
+
+        // Stopped status (not exited, not signaled) falls back to 125.
+        let stopped_status: libc::c_int = 0x7f | (libc::SIGSTOP << 8);
+        assert_eq!(decode_wait_status(stopped_status), 125);
+    }
+
+    #[test]
+    fn child_reaper_delivers_direct_exit_code_and_reaps_orphan() {
+        // Run inside an isolated child subreaper process so multi-threaded `cargo test`
+        // sibling threads never race on SIGCHLD or `waitpid(-1, WNOHANG)`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let code = (|| -> i32 {
+                if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+                    return 10;
+                }
+                if block_sigchld().is_err() {
+                    return 11;
+                }
+                let Ok(sfd) = create_sigchld_signalfd() else {
+                    return 12;
+                };
+
+                let registry: SharedRegistry =
+                    Arc::new((Mutex::new(SessionRegistry::new()), Condvar::new()));
+                let reaper = Arc::new(ChildReaper::new());
+
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop_thread = Arc::clone(&stop);
+                let reaper_thread = Arc::clone(&reaper);
+                let registry_thread = Arc::clone(&registry);
+                let wake_fd = registry
+                    .0
+                    .lock()
+                    .expect("registry lock")
+                    .wake_efd
+                    .as_ref()
+                    .expect("wake_efd")
+                    .as_raw_fd();
+                let handle = thread::spawn(move || {
+                    drain_exited_children(&reaper_thread, &registry_thread);
+                    let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+                    let siginfo_size = std::mem::size_of::<libc::signalfd_siginfo>();
+                    while !stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut pfd = libc::pollfd {
+                            fd: sfd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                            let n = unsafe {
+                                libc::read(
+                                    sfd.as_raw_fd(),
+                                    (&raw mut siginfo).cast(),
+                                    siginfo_size,
+                                )
+                            };
+                            if n > 0 {
+                                drain_exited_children(&reaper_thread, &registry_thread);
+                            }
+                        }
+                    }
+                });
+
+                // 1. Direct child registered in ChildReaper receives its exact exit code.
+                let (exit_tx, exit_rx) = mpsc::channel();
+                let mut waiters = reaper.waiters.lock().expect("reaper lock");
+                let direct_pid = unsafe { libc::fork() };
+                if direct_pid < 0 {
+                    drop(waiters);
+                    return 13;
+                }
+                if direct_pid == 0 {
+                    unblock_sigchld();
+                    unsafe { libc::_exit(37) };
+                }
+                waiters.insert(direct_pid, exit_tx);
+                drop(waiters);
+
+                match exit_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(37) => {}
+                    _ => return 14,
+                }
+
+                // 2. Orphaned grandchild (intermediate parent exits immediately) is reparented
+                // to this subreaper, reaped by drain_exited_children, and wakes wake_efd.
+                drain_eventfd(wake_fd);
+                let (pipe_r, pipe_w) = match create_pipe() {
+                    Ok(p) => p,
+                    Err(_) => return 15,
+                };
+                let mid_pid = unsafe { libc::fork() };
+                if mid_pid < 0 {
+                    return 16;
+                }
+                if mid_pid == 0 {
+                    unblock_sigchld();
+                    drop(pipe_w);
+                    let grand_pid = unsafe { libc::fork() };
+                    if grand_pid == 0 {
+                        // Wait until parent drops pipe_w (grandchild is now reparented) or exit.
+                        let mut b = [0u8; 1];
+                        unsafe {
+                            libc::read(pipe_r.as_raw_fd(), b.as_mut_ptr().cast(), 1);
+                            libc::_exit(0);
+                        }
+                    }
+                    unsafe { libc::_exit(0) };
+                }
+                drop(pipe_r);
+
+                // Reap intermediate parent notification via wake_efd, then let grandchild exit.
+                thread::sleep(Duration::from_millis(50));
+                drain_eventfd(wake_fd);
+                drop(pipe_w);
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut grandchild_reaped = false;
+                while Instant::now() < deadline {
+                    let mut st: libc::c_int = 0;
+                    let mut pfd = libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        // Confirm no unreaped child remains (ECHILD).
+                        let check = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                        if check < 0
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+                        {
+                            grandchild_reaped = true;
+                            break;
+                        }
+                    }
+                }
+                if !grandchild_reaped {
+                    return 17;
+                }
+
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                let _ = handle.join();
+                0
+            })();
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "subreaper did not exit cleanly");
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }
