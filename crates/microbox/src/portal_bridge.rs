@@ -11,11 +11,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
-#[cfg(test)]
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use microbox_core::{
@@ -38,7 +36,7 @@ pub const MAX_GRANTED_DIR_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MAX_GRANTED_DIR_FILES: usize = 5_000;
 const MAX_GRANTED_DIR_DEPTH: usize = 64;
 const MAX_DIR_WATCH_SUBDIRS: usize = 512;
-const SAVE_WATCHER_TIMEOUT: Duration = Duration::from_secs(600);
+pub const MAX_WATCHED_GRANT_FILES: usize = 256;
 const SAVE_WATCHER_POLL_MS: libc::c_int = 100;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DBUS_PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -583,22 +581,7 @@ pub fn create_empty_staged_save_file(
     Ok((staged_name, guest_path))
 }
 
-/// Spawns a bounded `inotify` `IN_CLOSE_WRITE | IN_MOVED_TO` watcher on `grants_dir` that copies
-/// `staged_name` out to `dest_host_file` whenever the guest closes it after writing or atomically renames it into place.
-pub fn spawn_save_file_inotify_watcher(
-    grants_dir: PathBuf,
-    staged_name: String,
-    dest_host_file: PathBuf,
-    stop: Arc<AtomicBool>,
-    active_watchers: Arc<AtomicUsize>,
-) -> Result<(), SupervisorError> {
-    let watcher_guard = ActiveCountGuard::try_acquire(&active_watchers, MAX_CONCURRENT_SAVE_WATCHERS)
-        .ok_or_else(|| {
-            SupervisorError::Protocol(format!(
-                "maximum concurrent save watchers ({MAX_CONCURRENT_SAVE_WATCHERS}) reached"
-            ))
-        })?;
-
+fn init_grants_dir_inotify(grants_dir: &Path) -> Result<OwnedFd, SupervisorError> {
     let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if raw_fd < 0 {
         return Err(io_err("inotify_init1", io::Error::last_os_error()));
@@ -623,100 +606,202 @@ pub fn spawn_save_file_inotify_watcher(
             io::Error::last_os_error(),
         ));
     }
+    Ok(inotify_fd)
+}
+
+fn run_grants_dir_inotify_loop(
+    inotify_fd: OwnedFd,
+    stop: &AtomicBool,
+    mut on_write_event: impl FnMut(&[u8]),
+) {
+    let mut buf = [0u8; 4096];
+
+    'watcher: loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: inotify_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, SAVE_WATCHER_POLL_MS) };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if poll_rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if poll_rc == 0 {
+            continue;
+        }
+
+        let n = unsafe {
+            libc::read(
+                inotify_fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+
+        let event_size = std::mem::size_of::<libc::inotify_event>();
+        let mut offset = 0usize;
+        while let Some(header_end) = offset.checked_add(event_size) {
+            if header_end > n {
+                break;
+            }
+            let ev = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::inotify_event>())
+            };
+            let Some(next_offset) = header_end.checked_add(ev.len as usize) else {
+                break;
+            };
+            if next_offset > n {
+                break;
+            }
+            let raw_name = &buf[header_end..next_offset];
+            let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+            if (ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO)) != 0 {
+                on_write_event(name);
+            }
+            if (ev.mask & libc::IN_IGNORED) != 0 {
+                break 'watcher;
+            }
+            offset = next_offset;
+        }
+    }
+}
+
+/// Shared VM-lifetime `inotify` watcher coalescing all single-file FileChooser grants in `grants_dir`.
+struct FileGrantWatcher {
+    grants_dir: PathBuf,
+    targets: Arc<Mutex<HashMap<String, PathBuf>>>, // staged_name -> dest_host_file
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl FileGrantWatcher {
+    fn new(grants_dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            grants_dir,
+            targets: Arc::new(Mutex::new(HashMap::new())),
+            stop,
+            thread: Mutex::new(None),
+        }
+    }
+
+    fn watch(&self, staged_name: String, dest_host_file: PathBuf) -> Result<(), SupervisorError> {
+        let mut thread_guard = self
+            .thread
+            .lock()
+            .expect("file grant watcher thread lock poisoned");
+        {
+            let targets = self
+                .targets
+                .lock()
+                .expect("file grant watcher targets lock poisoned");
+            if !targets.contains_key(&staged_name) && targets.len() >= MAX_WATCHED_GRANT_FILES {
+                return Err(SupervisorError::Protocol(format!(
+                    "maximum watched grant files ({MAX_WATCHED_GRANT_FILES}) reached"
+                )));
+            }
+        }
+        if thread_guard.is_none() {
+            let inotify_fd = init_grants_dir_inotify(&self.grants_dir)?;
+            let grants_dir = self.grants_dir.clone();
+            let targets = Arc::clone(&self.targets);
+            let stop = Arc::clone(&self.stop);
+            let handle = thread::Builder::new()
+                .name("microbox-file-grant-watcher".to_string())
+                .spawn(move || {
+                    run_grants_dir_inotify_loop(inotify_fd, &stop, |name| {
+                        let Ok(name_str) = std::str::from_utf8(name) else {
+                            return;
+                        };
+                        let dest = targets
+                            .lock()
+                            .expect("file grant watcher targets lock poisoned")
+                            .get(name_str)
+                            .cloned();
+                        if let Some(dest_host_file) = dest
+                            && let Err(err) =
+                                copy_out_saved_file(&grants_dir, name_str, &dest_host_file)
+                        {
+                            eprintln!(
+                                "microbox: save-file copy-out failed for `{name_str}`: {err}"
+                            );
+                        }
+                    });
+                })
+                .map_err(|e| io_err("spawn file grant inotify watcher", e))?;
+            *thread_guard = Some(handle);
+        }
+        self.targets
+            .lock()
+            .expect("file grant watcher targets lock poisoned")
+            .insert(staged_name, dest_host_file);
+        Ok(())
+    }
+
+    fn join(&self) {
+        let handle = self
+            .thread
+            .lock()
+            .expect("file grant watcher thread lock poisoned")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a bounded `inotify` `IN_CLOSE_WRITE | IN_MOVED_TO` watcher on `grants_dir` that copies
+/// `staged_name` out to `dest_host_file` whenever the guest closes it after writing or atomically renames it into place.
+pub fn spawn_save_file_inotify_watcher(
+    grants_dir: PathBuf,
+    staged_name: String,
+    dest_host_file: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_watchers: Arc<AtomicUsize>,
+) -> Result<(), SupervisorError> {
+    let watcher_guard = ActiveCountGuard::try_acquire(&active_watchers, MAX_CONCURRENT_SAVE_WATCHERS)
+        .ok_or_else(|| {
+            SupervisorError::Protocol(format!(
+                "maximum concurrent save watchers ({MAX_CONCURRENT_SAVE_WATCHERS}) reached"
+            ))
+        })?;
+
+    let inotify_fd = init_grants_dir_inotify(&grants_dir)?;
 
     thread::Builder::new()
         .name("microbox-save-watcher".to_string())
         .spawn(move || {
             let _guard = watcher_guard;
-            let deadline = Instant::now() + SAVE_WATCHER_TIMEOUT;
-            let mut buf = [0u8; 4096];
-
-            'watcher: loop {
-                if stop.load(Ordering::Acquire) {
-                    break;
+            run_grants_dir_inotify_loop(inotify_fd, &stop, |name| {
+                if name == staged_name.as_bytes()
+                    && let Err(err) = copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file)
+                {
+                    eprintln!("microbox: save-file copy-out failed for `{staged_name}`: {err}");
                 }
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                if remaining.is_zero() {
-                    break;
-                }
-                let timeout_ms = remaining
-                    .as_millis()
-                    .min(SAVE_WATCHER_POLL_MS as u128) as libc::c_int;
-                let mut pfd = libc::pollfd {
-                    fd: inotify_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if poll_rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if poll_rc == 0 {
-                    continue;
-                }
-
-                let n = unsafe {
-                    libc::read(
-                        inotify_fd.as_raw_fd(),
-                        buf.as_mut_ptr().cast::<libc::c_void>(),
-                        buf.len(),
-                    )
-                };
-                if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) {
-                        continue;
-                    }
-                    break;
-                }
-                if n == 0 {
-                    break;
-                }
-                let n = n as usize;
-
-                let event_size = std::mem::size_of::<libc::inotify_event>();
-                let mut offset = 0usize;
-                while let Some(header_end) = offset.checked_add(event_size) {
-                    if header_end > n {
-                        break;
-                    }
-                    let ev = unsafe {
-                        std::ptr::read_unaligned(
-                            buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
-                        )
-                    };
-                    let Some(next_offset) = header_end.checked_add(ev.len as usize) else {
-                        break;
-                    };
-                    if next_offset > n {
-                        break;
-                    }
-                    let raw_name = &buf[header_end..next_offset];
-                    let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
-                    if (ev.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO)) != 0
-                        && name == staged_name.as_bytes()
-                    {
-                        if let Err(err) =
-                            copy_out_saved_file(&grants_dir, &staged_name, &dest_host_file)
-                        {
-                            eprintln!("microbox: save-file copy-out failed for `{staged_name}`: {err}");
-                        }
-                    }
-                    if (ev.mask & libc::IN_IGNORED) != 0 {
-                        break 'watcher;
-                    }
-                    offset = next_offset;
-                }
-            }
+            });
         })
         .map_err(|e| io_err("spawn save file inotify watcher", e))?;
 
@@ -1079,28 +1164,18 @@ pub fn spawn_dir_inotify_watcher(
         .spawn(move || {
             let _guard = watcher_guard;
             let _inotify_fd = inotify_fd;
-            let deadline = Instant::now() + SAVE_WATCHER_TIMEOUT;
             let mut buf = [0u8; 4096];
 
             'watcher: loop {
                 if ctx.stop.load(Ordering::Acquire) {
                     break 'watcher;
                 }
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break 'watcher;
-                };
-                if remaining.is_zero() {
-                    break 'watcher;
-                }
-                let timeout_ms = remaining
-                    .as_millis()
-                    .min(SAVE_WATCHER_POLL_MS as u128) as libc::c_int;
                 let mut pfd = libc::pollfd {
                     fd: ctx.inotify_fd,
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                let poll_rc = unsafe { libc::poll(&mut pfd, 1, SAVE_WATCHER_POLL_MS) };
                 if ctx.stop.load(Ordering::Acquire) {
                     break 'watcher;
                 }
@@ -1476,6 +1551,7 @@ struct PortalConnContext {
     bins: PortalBinaries,
     stop: Arc<AtomicBool>,
     pw_portal: Arc<PwPortalManager>,
+    file_watcher: Option<Arc<FileGrantWatcher>>,
     active_relays: Arc<AtomicUsize>,
     active_watchers: Arc<AtomicUsize>,
     active_tray_bridges: Arc<AtomicUsize>,
@@ -1489,6 +1565,7 @@ pub(crate) struct PortalBridgeRuntime {
     bins: PortalBinaries,
     stop: Arc<AtomicBool>,
     pw_portal: Arc<PwPortalManager>,
+    file_watcher: Option<Arc<FileGrantWatcher>>,
     active_conns: Arc<AtomicUsize>,
     active_relays: Arc<AtomicUsize>,
     active_watchers: Arc<AtomicUsize>,
@@ -1514,6 +1591,9 @@ impl PortalBridgeRuntime {
             cfg.pw_handle.clone(),
             Arc::clone(&stop),
         ));
+        let file_watcher = grants_dir
+            .as_ref()
+            .map(|dir| Arc::new(FileGrantWatcher::new(dir.clone(), Arc::clone(&stop))));
         Ok((
             Self {
                 sock_path: sock_path.to_path_buf(),
@@ -1522,6 +1602,7 @@ impl PortalBridgeRuntime {
                 bins: PortalBinaries::default(),
                 stop,
                 pw_portal,
+                file_watcher,
                 active_conns: Arc::new(AtomicUsize::new(0)),
                 active_relays: Arc::new(AtomicUsize::new(0)),
                 active_watchers: Arc::new(AtomicUsize::new(0)),
@@ -1544,6 +1625,7 @@ impl PortalBridgeRuntime {
             bins: self.bins.clone(),
             stop: Arc::clone(&self.stop),
             pw_portal: Arc::clone(&self.pw_portal),
+            file_watcher: self.file_watcher.clone(),
             active_relays: Arc::clone(&self.active_relays),
             active_watchers: Arc::clone(&self.active_watchers),
             active_tray_bridges: Arc::clone(&self.active_tray_bridges),
@@ -1561,6 +1643,9 @@ impl Drop for PortalBridgeRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = remove_if_exists(&self.sock_path);
+        if let Some(ref watcher) = self.file_watcher {
+            watcher.join();
+        }
         if let Some(ref grants_dir) = self.grants_dir {
             cleanup_dir_contents(grants_dir);
         }
@@ -1574,6 +1659,7 @@ pub struct PortalBridgeGuard {
     sock_path: PathBuf,
     grants_dir: Option<PathBuf>,
     stop: Arc<AtomicBool>,
+    file_watcher: Option<Arc<FileGrantWatcher>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1584,6 +1670,9 @@ impl Drop for PortalBridgeGuard {
         let _ = UnixStream::connect(&self.sock_path);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        if let Some(ref watcher) = self.file_watcher {
+            watcher.join();
         }
         let _ = remove_if_exists(&self.sock_path);
         if let Some(ref grants_dir) = self.grants_dir {
@@ -1992,6 +2081,7 @@ fn handle_portal_request(
     stop: &Arc<AtomicBool>,
     pw_portal: &PwPortalManager,
     active_watchers: &Arc<AtomicUsize>,
+    file_watcher: Option<&FileGrantWatcher>,
 ) -> PortalResponse {
     match req {
         PortalRequest::OpenUri { uri, oauth_port: _ } => {
@@ -2192,13 +2282,18 @@ fn handle_portal_request(
                             Ok(staged) => staged,
                             Err(err) => return err_resp(err.to_string()),
                         };
-                    if let Err(err) = spawn_save_file_inotify_watcher(
-                        grants_dir.clone(),
-                        staged_name,
-                        host_path,
-                        Arc::clone(stop),
-                        Arc::clone(active_watchers),
-                    ) {
+                    let watch_res = if let Some(watcher) = file_watcher {
+                        watcher.watch(staged_name, host_path)
+                    } else {
+                        spawn_save_file_inotify_watcher(
+                            grants_dir.clone(),
+                            staged_name,
+                            host_path,
+                            Arc::clone(stop),
+                            Arc::clone(active_watchers),
+                        )
+                    };
+                    if let Err(err) = watch_res {
                         eprintln!(
                             "microbox: save-back watcher unavailable for OpenFile grant: {err}"
                         );
@@ -2276,13 +2371,18 @@ fn handle_portal_request(
                     Ok(created) => created,
                     Err(err) => return err_resp(err.to_string()),
                 };
-            if let Err(err) = spawn_save_file_inotify_watcher(
-                grants_dir.clone(),
-                staged_name.clone(),
-                dest_host_file,
-                Arc::clone(stop),
-                Arc::clone(active_watchers),
-            ) {
+            let watch_res = if let Some(watcher) = file_watcher {
+                watcher.watch(staged_name.clone(), dest_host_file)
+            } else {
+                spawn_save_file_inotify_watcher(
+                    grants_dir.clone(),
+                    staged_name.clone(),
+                    dest_host_file,
+                    Arc::clone(stop),
+                    Arc::clone(active_watchers),
+                )
+            };
+            if let Err(err) = watch_res {
                 let _ = remove_if_exists(&grants_dir.join(&staged_name));
                 return err_resp(err.to_string());
             }
@@ -2496,7 +2596,15 @@ fn handle_portal_connection(mut stream: UnixStream, ctx: &PortalConnContext) {
                 break;
             }
             Ok(Some(req)) => {
-                let resp = handle_portal_request(req, cfg, bins, stop, pw_portal, active_watchers);
+                let resp = handle_portal_request(
+                    req,
+                    cfg,
+                    bins,
+                    stop,
+                    pw_portal,
+                    active_watchers,
+                    ctx.file_watcher.as_deref(),
+                );
                 if write_json_frame(&mut stream, &resp).is_err() {
                     break;
                 }
@@ -2554,6 +2662,10 @@ fn start_portal_bridge_with_bins(
         cfg.pw_handle.clone(),
         Arc::clone(&stop),
     ));
+    let file_watcher = owned_grants_dir
+        .as_ref()
+        .map(|dir| Arc::new(FileGrantWatcher::new(dir.clone(), Arc::clone(&stop))));
+    let thread_file_watcher = file_watcher.clone();
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_relays = Arc::new(AtomicUsize::new(0));
     let active_watchers = Arc::new(AtomicUsize::new(0));
@@ -2580,6 +2692,7 @@ fn start_portal_bridge_with_bins(
                             bins: bins.clone(),
                             stop: Arc::clone(&thread_stop),
                             pw_portal: Arc::clone(&pw_portal),
+                            file_watcher: thread_file_watcher.clone(),
                             active_relays: Arc::clone(&active_relays),
                             active_watchers: Arc::clone(&active_watchers),
                             active_tray_bridges: Arc::clone(&active_tray_bridges),
@@ -2602,6 +2715,7 @@ fn start_portal_bridge_with_bins(
         sock_path: sock_path.to_path_buf(),
         grants_dir: owned_grants_dir,
         stop,
+        file_watcher,
         thread: Some(handle),
     })
 }
@@ -3130,6 +3244,7 @@ mod tests {
             bins,
             stop: server_stop,
             pw_portal: Arc::new(server_pw_portal),
+            file_watcher: None,
             active_relays: server_active,
             active_watchers: server_watchers,
             active_tray_bridges: server_tray_bridges,
@@ -3532,6 +3647,7 @@ mod tests {
             &stop,
             &pw_portal,
             &active_watchers,
+            None,
         );
         let staged_name = match resp {
             PortalResponse::GrantedFiles { guest_paths } => {
@@ -4060,6 +4176,7 @@ mod tests {
             &stop,
             &pw_portal,
             &active_watchers,
+            None,
         );
         let staged_name = match resp {
             PortalResponse::GrantedFiles { guest_paths } => {
@@ -4092,5 +4209,48 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || {
             active_watchers.load(Ordering::Acquire) == 0
         }));
+    }
+
+    #[test]
+    fn file_grant_watcher_coalesces_multiple_files_and_stops_cleanly() {
+        let dir = TempDir::new("file-grant-watcher");
+        let grants_dir = dir.path().join("grants");
+        let host_dir = dir.path().join("host");
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+
+        let staged_a = "aaaa1111bbbb2222-first.txt".to_string();
+        let staged_b = "cccc3333dddd4444-second.txt".to_string();
+        let dest_a = host_dir.join("first.txt");
+        let dest_b = host_dir.join("second.txt");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = FileGrantWatcher::new(grants_dir.clone(), Arc::clone(&stop));
+        watcher
+            .watch(staged_a.clone(), dest_a.clone())
+            .expect("watch first staged file");
+        watcher
+            .watch(staged_b.clone(), dest_b.clone())
+            .expect("watch second staged file");
+
+        // Direct close-write on first file.
+        {
+            let mut f = File::create(grants_dir.join(&staged_a)).unwrap();
+            f.write_all(b"first-payload").unwrap();
+            f.flush().unwrap();
+        }
+
+        // Atomic rename onto second file.
+        let tmp_b = grants_dir.join(format!(".{staged_b}.tmp"));
+        fs::write(&tmp_b, b"second-atomic-payload").unwrap();
+        fs::rename(&tmp_b, grants_dir.join(&staged_b)).unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read(&dest_a).ok().as_deref() == Some(b"first-payload")
+                && fs::read(&dest_b).ok().as_deref() == Some(b"second-atomic-payload")
+        }));
+
+        stop.store(true, Ordering::Release);
+        watcher.join();
     }
 }
