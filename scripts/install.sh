@@ -14,6 +14,7 @@ cargo build --release --target "$MUSL_TARGET" --manifest-path crates/microbox-in
 cargo build --release --target "$MUSL_TARGET" --manifest-path crates/microbox-wl-proxy/Cargo.toml
 cargo build --release --target "$MUSL_TARGET" --manifest-path crates/microbox-portal/Cargo.toml
 cargo build --release --target "$MUSL_TARGET" --manifest-path crates/microbox-xwm/Cargo.toml
+cargo build --release --target "$MUSL_TARGET" --manifest-path crates/microbox-pw-proxy/Cargo.toml
 
 install -Dm755 "$REPO_ROOT/target/release/microbox" "$BINDIR/microbox"
 install -Dm755 "$REPO_ROOT/target/release/microbox-vmm" "$BINDIR/microbox-vmm"
@@ -21,3 +22,4 @@ install -Dm755 "$REPO_ROOT/crates/microbox-init/target/$MUSL_TARGET/release/micr
 install -Dm755 "$REPO_ROOT/crates/microbox-wl-proxy/target/$MUSL_TARGET/release/microbox-wl-proxy" "$BINDIR/microbox-wl-proxy"
 install -Dm755 "$REPO_ROOT/crates/microbox-portal/target/$MUSL_TARGET/release/microbox-portal" "$BINDIR/microbox-portal"
 install -Dm755 "$REPO_ROOT/crates/microbox-xwm/target/$MUSL_TARGET/release/microbox-xwm" "$BINDIR/microbox-xwm"
+install -Dm755 "$REPO_ROOT/crates/microbox-pw-proxy/target/$MUSL_TARGET/release/microbox-pw-proxy" "$BINDIR/microbox-pw-proxy"
