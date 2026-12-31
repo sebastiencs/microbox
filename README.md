@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="microbox — desktop apps in hardware microVMs" width="100%" />
+</p>
+
 # Microbox
 
 **Microbox** is a hardware-isolated KVM microVM sandbox runner for Linux desktop and CLI applications, built on [`libkrun`](https://github.com/containers/libkrun). Each profile runs in its own lightweight KVM microVM with a per-profile persistent home directory, filtered read-only host `/usr`, isolated user-space networking, zero-copy GPU passthrough, sandboxed Wayland forwarding, rootless Xwayland, PipeWire audio/camera/screen-cast bridging, XDG desktop portals, and an encrypted Secret Service store.
@@ -42,7 +46,8 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
 
 - **Networking (`--net internet` / `--net allowlist`):** `pasta`, `passt`, `nft` (checked on `$PATH`, `/usr/sbin`, `/sbin`), `unshare`
 - **Desktop & Wayland (`--desktop` / `--wayland`):** host Wayland compositor (`WAYLAND_DISPLAY` socket supporting `wp_security_context_v1`), `dbus-daemon`, `Xwayland` (for `--xwayland`)
-- **Audio, Camera & Screen-Cast (`--audio`, `--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
+- **Audio (`--audio`, `--microphone`):** PulseAudio / `pipewire-pulse` socket (`$PULSE_SERVER` or `$XDG_RUNTIME_DIR/pulse/native`)
+- **Camera & Screen-Cast (`--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
 - **Desktop Portals (`--file-chooser`, `--camera`, `--screen-cast`):** `zenity`, `gdbus`
 
 ## Building & Installing
