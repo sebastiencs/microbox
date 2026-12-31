@@ -314,6 +314,81 @@ fn check_amdgpu_virtio() -> CheckResult {
     )
 }
 
+fn check_venus_icd_with(
+    host_icd_present: bool,
+    bundle: Option<(&crate::venus_icd::VenusIcdBundle, crate::amdgpu_virtio::BundleHealth)>,
+) -> CheckResult {
+    use crate::amdgpu_virtio::BundleHealth;
+    use crate::venus_icd::HOST_VENUS_ICD_PATH;
+
+    if host_icd_present {
+        return CheckResult {
+            name: "venus-icd",
+            status: CheckStatus::Ok,
+            detail: format!("{HOST_VENUS_ICD_PATH} (host)"),
+            required: false,
+        };
+    }
+
+    match bundle {
+        Some((b, BundleHealth::Healthy)) => CheckResult {
+            name: "venus-icd",
+            status: CheckStatus::Ok,
+            detail: format!("{} (fallback bundle)", b.root.display()),
+            required: false,
+        },
+        Some((b, BundleHealth::Incomplete { missing_files })) => {
+            let first = missing_files
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            CheckResult {
+                name: "venus-icd",
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} is incomplete (missing {} file(s), e.g. {}; run `microbox setup gpu`)",
+                    b.root.display(),
+                    missing_files.len(),
+                    first
+                ),
+                required: false,
+            }
+        }
+        Some((b, BundleHealth::Stale { missing_libs })) => CheckResult {
+            name: "venus-icd",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{} has missing shared libraries ({}; run `microbox setup gpu`)",
+                b.root.display(),
+                missing_libs.join(", ")
+            ),
+            required: false,
+        },
+        None => CheckResult {
+            name: "venus-icd",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{HOST_VENUS_ICD_PATH} not found (run `microbox setup gpu` or install mesa-vulkan-drivers for Venus GPU)"
+            ),
+            required: false,
+        },
+    }
+}
+
+fn check_venus_icd() -> CheckResult {
+    if crate::venus_icd::host_has_venus_icd() {
+        return check_venus_icd_with(true, None);
+    }
+    let discovered = crate::venus_icd::discover_bundle().map(|b| {
+        let health = crate::venus_icd::check_bundle_health(&b);
+        (b, health)
+    });
+    check_venus_icd_with(
+        false,
+        discovered.as_ref().map(|(b, h)| (b, h.clone())),
+    )
+}
+
 pub fn doctor_exit_code(results: &[CheckResult]) -> i32 {
     if results
         .iter()
@@ -384,6 +459,7 @@ pub fn run_doctor() -> i32 {
         check_pipewire_socket(),
         check_pulse_socket(),
         check_amdgpu_virtio(),
+        check_venus_icd(),
     ];
 
     print!("{}", format_doctor_report(&results));
@@ -626,5 +702,66 @@ mod tests {
         assert!(!missing_non_amd.required);
         assert_eq!(missing_non_amd.status, CheckStatus::Ok);
         assert!(missing_non_amd.detail.contains("not needed"));
+    }
+
+    #[test]
+    fn check_venus_icd_with_covers_host_healthy_incomplete_stale_and_missing() {
+        use crate::amdgpu_virtio::BundleHealth;
+        use crate::venus_icd::{HOST_VENUS_ICD_PATH, VenusIcdBundle};
+
+        let bundle = VenusIcdBundle {
+            root: PathBuf::from("/home/user/.local/share/microbox/venus-icd"),
+        };
+
+        let host = check_venus_icd_with(true, None);
+        assert_eq!(host.name, "venus-icd");
+        assert!(!host.required);
+        assert_eq!(host.status, CheckStatus::Ok);
+        assert!(host.detail.contains(HOST_VENUS_ICD_PATH));
+        assert!(host.detail.contains("(host)"));
+
+        let healthy = check_venus_icd_with(false, Some((&bundle, BundleHealth::Healthy)));
+        assert_eq!(healthy.name, "venus-icd");
+        assert!(!healthy.required);
+        assert_eq!(healthy.status, CheckStatus::Ok);
+        assert!(healthy.detail.contains(&bundle.root.display().to_string()));
+        assert!(healthy.detail.contains("(fallback bundle)"));
+
+        let incomplete = check_venus_icd_with(
+            false,
+            Some((
+                &bundle,
+                BundleHealth::Incomplete {
+                    missing_files: vec![PathBuf::from("virtio_icd.guest.json")],
+                },
+            )),
+        );
+        assert_eq!(incomplete.name, "venus-icd");
+        assert!(!incomplete.required);
+        assert_eq!(incomplete.status, CheckStatus::Warn);
+        assert!(incomplete.detail.contains("virtio_icd.guest.json"));
+        assert!(incomplete.detail.contains("microbox setup gpu"));
+
+        let stale = check_venus_icd_with(
+            false,
+            Some((
+                &bundle,
+                BundleHealth::Stale {
+                    missing_libs: vec!["libvulkan.so.1".to_string()],
+                },
+            )),
+        );
+        assert_eq!(stale.name, "venus-icd");
+        assert!(!stale.required);
+        assert_eq!(stale.status, CheckStatus::Warn);
+        assert!(stale.detail.contains("libvulkan.so.1"));
+        assert!(stale.detail.contains("microbox setup gpu"));
+
+        let missing = check_venus_icd_with(false, None);
+        assert_eq!(missing.name, "venus-icd");
+        assert!(!missing.required);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(missing.detail.contains(HOST_VENUS_ICD_PATH));
+        assert!(missing.detail.contains("microbox setup gpu"));
     }
 }

@@ -14,6 +14,7 @@ mod session_daemon;
 mod supervisor;
 mod theme;
 mod tray_bridge;
+mod venus_icd;
 mod wayland_ctx;
 mod wayland_dnd_proxy;
 
@@ -1389,6 +1390,10 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
     if let Some(ref warn) = gpu_res.warning {
         eprintln!("{warn}");
     }
+    let venus_res = venus_icd::resolve_for_boot(&profile);
+    if let Some(ref warn) = venus_res.warning {
+        eprintln!("{warn}");
+    }
 
     if !files_to_stage.is_empty() {
         profile.file_chooser = true;
@@ -1519,6 +1524,9 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
     }
     if let Some(ref bundle) = gpu_res.bundle {
         amdgpu_virtio::apply_guest_bundle(&mut spec, &mut exec_params.env, bundle);
+    }
+    if let Some(ref bundle) = venus_res.bundle {
+        venus_icd::apply_guest_bundle(&mut spec, bundle);
     }
 
     spawn_detached_supervisor(
