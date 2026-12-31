@@ -931,6 +931,16 @@ fn spawn_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<Option<Pendi
     if cfg.file_chooser {
         args.push("--file-chooser");
     }
+    if cfg.camera {
+        args.push("--camera");
+    }
+    if cfg.screen_cast {
+        args.push("--screen-cast");
+    }
+    if cfg.camera || cfg.screen_cast {
+        args.push("--pw-control-sock");
+        args.push(GUEST_PW_CONTROL_SOCK);
+    }
 
     spawn_guest_daemon_with_ready_pipe(
         "microbox-portal",

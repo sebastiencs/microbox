@@ -32,6 +32,7 @@ use tema_runner::{
 };
 
 mod portal_io;
+mod pw_portal_guest;
 mod secrets_dbus;
 mod tray_guest;
 
@@ -43,12 +44,13 @@ use crate::portal_io::{
 pub(crate) struct PortalState {
     pending_replies: BTreeMap<u64, ReplyHandle<PortalState>>,
     next_seq: u64,
-    cmd_tx: CommandSender<PortalCommand>,
-    portal_sock: PathBuf,
+    pub(crate) cmd_tx: CommandSender<PortalCommand>,
+    pub(crate) portal_sock: PathBuf,
     pub settings: SettingsStore,
     portal_notifications: BTreeMap<String, u32>,
     pub(crate) secrets: Option<secrets_dbus::SecretsRuntime>,
     pub(crate) tray: tray_guest::GuestTrayState,
+    pub(crate) pw_portal: pw_portal_guest::GuestPwPortalState,
 }
 
 impl RunnerState for PortalState {
@@ -56,7 +58,7 @@ impl RunnerState for PortalState {
 }
 
 impl PortalState {
-    fn alloc_seq(&mut self) -> u64 {
+    pub(crate) fn alloc_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         seq
@@ -89,6 +91,22 @@ pub(crate) enum PortalCommand {
         value: SettingValue,
     },
     TrayHostMsg(TrayHostMsg),
+    PwCapabilitiesUpdated {
+        camera_present: Option<bool>,
+        sc_source_types: Option<u32>,
+        sc_cursor_modes: Option<u32>,
+    },
+    RegisterScreenCastSession {
+        handle_path: String,
+        dest: Option<String>,
+        session_path: String,
+        owner: String,
+        result: Result<u64, String>,
+    },
+    CompleteFdReply {
+        reply_id: u64,
+        result: Result<OwnedFd, String>,
+    },
 }
 
 pub(crate) enum PortalAppAction {
@@ -129,6 +147,18 @@ impl Model for PortalAppModel {
                 secrets_dbus::flush_secret_ops(&mut self.server, state);
             }
             PortalAppAction::Signal(received) => {
+                if let Some(noc) = bus::decode_name_owner_changed(&received.msg)
+                    && noc.new_owner.is_empty()
+                {
+                    pw_portal_guest::cleanup_owner_sessions(state, &mut self.server, &noc.name);
+                    if !noc.old_owner.is_empty() && noc.old_owner != noc.name {
+                        pw_portal_guest::cleanup_owner_sessions(
+                            state,
+                            &mut self.server,
+                            &noc.old_owner,
+                        );
+                    }
+                }
                 tray_guest::handle_dbus_signal(
                     state,
                     self.conn_id,
@@ -247,11 +277,14 @@ impl Model for PortalAppModel {
                 response_code,
                 results,
             }) => {
-                let mut msg =
-                    Message::signal(handle_path, "org.freedesktop.portal.Request", "Response");
-                msg.destination = dest;
-                msg.body = vec![Value::Uint32(response_code), Value::dict_sv(results)];
-                dispatcher.dispatch_to(self.conn_id, DbusAction::Send { msg, fds: Vec::new() });
+                emit_portal_response(
+                    self.conn_id,
+                    dispatcher,
+                    handle_path,
+                    dest,
+                    response_code,
+                    results,
+                );
             }
             PortalAppAction::WorkerCommand(PortalCommand::SettingChanged {
                 namespace,
@@ -277,9 +310,100 @@ impl Model for PortalAppModel {
             PortalAppAction::WorkerCommand(PortalCommand::TrayHostMsg(msg)) => {
                 tray_guest::handle_tray_host_msg(state, self.conn_id, dispatcher, msg);
             }
+            PortalAppAction::WorkerCommand(PortalCommand::PwCapabilitiesUpdated {
+                camera_present,
+                sc_source_types,
+                sc_cursor_modes,
+            }) => {
+                if let Some(present) = camera_present {
+                    state.pw_portal.camera_present = present;
+                }
+                if let Some(types) = sc_source_types {
+                    state.pw_portal.sc_source_types = types;
+                }
+                if let Some(modes) = sc_cursor_modes {
+                    state.pw_portal.sc_cursor_modes = modes;
+                }
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::RegisterScreenCastSession {
+                handle_path,
+                dest,
+                session_path,
+                owner,
+                result,
+            }) => {
+                match result {
+                    Ok(session_id) => {
+                        if let Some(old) = state.pw_portal.sessions.insert(
+                            session_path.clone(),
+                            pw_portal_guest::GuestScreenCastSession { session_id, owner },
+                        ) {
+                            let sock = state.portal_sock.clone();
+                            std::thread::spawn(move || {
+                                let _ = portal_roundtrip(
+                                    &sock,
+                                    &PortalRequest::ScreenCastCloseSession {
+                                        session_id: old.session_id,
+                                    },
+                                    Duration::from_secs(5),
+                                );
+                            });
+                        }
+                        self.server.at(
+                            session_path.clone(),
+                            pw_portal_guest::IFACE_SESSION,
+                            pw_portal_guest::ScreenCastSessionHandler {
+                                session_path: session_path.clone(),
+                            },
+                        );
+                        emit_portal_response(
+                            self.conn_id,
+                            dispatcher,
+                            handle_path,
+                            dest,
+                            0,
+                            vec![("session_handle".to_string(), Value::String(session_path))],
+                        );
+                    }
+                    Err(_) => {
+                        emit_portal_response(
+                            self.conn_id,
+                            dispatcher,
+                            handle_path,
+                            dest,
+                            2,
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            PortalAppAction::WorkerCommand(PortalCommand::CompleteFdReply { reply_id, result }) => {
+                if let Some(handle) = state.pw_portal.pending_fd_replies.remove(&reply_id) {
+                    match result {
+                        Ok(fd) => {
+                            handle.reply_with_fds(dispatcher, vec![Value::UnixFd(0)], vec![fd])
+                        }
+                        Err(message) => handle.error(dispatcher, ERR_FAILED, message),
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn emit_portal_response(
+    conn_id: DbusConnectionId<PortalState>,
+    dispatcher: &mut Dispatcher<PortalState>,
+    handle_path: String,
+    dest: Option<String>,
+    response_code: u32,
+    results: Vec<(String, Value)>,
+) {
+    let mut msg = Message::signal(handle_path, "org.freedesktop.portal.Request", "Response");
+    msg.destination = dest;
+    msg.body = vec![Value::Uint32(response_code), Value::dict_sv(results)];
+    dispatcher.dispatch_to(conn_id, DbusAction::Send { msg, fds: Vec::new() });
 }
 
 fn setting_value_to_dbus(sv: &SettingValue) -> Value {
@@ -530,7 +654,7 @@ impl InterfaceHandler<PortalState> for SettingsHandler {
     }
 }
 
-fn find_option<'a>(options: &'a [Value], target_key: &str) -> Option<&'a Value> {
+pub(crate) fn find_option<'a>(options: &'a [Value], target_key: &str) -> Option<&'a Value> {
     options.iter().find_map(|item| {
         let Value::DictEntry(key, val) = item else {
             return None;
@@ -548,7 +672,7 @@ fn find_option<'a>(options: &'a [Value], target_key: &str) -> Option<&'a Value> 
     })
 }
 
-fn build_request_handle_path(sender: Option<&str>, options: &[Value], seq: u64) -> String {
+pub(crate) fn sanitize_sender_for_path(sender: Option<&str>) -> String {
     let sender_raw = sender.unwrap_or("");
     let sender_raw = sender_raw.strip_prefix(':').unwrap_or(sender_raw);
     let sender_clean: String = sender_raw
@@ -556,11 +680,19 @@ fn build_request_handle_path(sender: Option<&str>, options: &[Value], seq: u64) 
         .map(|c| if c == '.' { '_' } else { c })
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    let sender_clean = if sender_clean.is_empty() {
+    if sender_clean.is_empty() {
         "unknown".to_string()
     } else {
         sender_clean
-    };
+    }
+}
+
+pub(crate) fn build_request_handle_path(
+    sender: Option<&str>,
+    options: &[Value],
+    seq: u64,
+) -> String {
+    let sender_clean = sanitize_sender_for_path(sender);
 
     let token_clean: String = find_option(options, "handle_token")
         .and_then(|v| match v {
@@ -1284,6 +1416,20 @@ fn run() -> Result<(), String> {
             FileChooserHandler,
         );
     }
+    if args.camera {
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            pw_portal_guest::IFACE_CAMERA,
+            pw_portal_guest::CameraHandler,
+        );
+    }
+    if args.screen_cast {
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            pw_portal_guest::IFACE_SCREEN_CAST,
+            pw_portal_guest::ScreenCastHandler,
+        );
+    }
     if args.notifications {
         server.at(
             "/org/freedesktop/Notifications",
@@ -1330,6 +1476,7 @@ fn run() -> Result<(), String> {
         portal_notifications: BTreeMap::new(),
         secrets,
         tray: tray_guest::GuestTrayState::new(tray_tx),
+        pw_portal: pw_portal_guest::GuestPwPortalState::new(args.pw_control_sock.clone()),
     };
 
     let mut runner = Runner::with_state(state);
@@ -1339,7 +1486,15 @@ fn run() -> Result<(), String> {
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.start_model2(bridge);
-    spawn_settings_subscriber(args.portal_sock, cmd_tx);
+    spawn_settings_subscriber(args.portal_sock.clone(), cmd_tx.clone());
+    if args.camera || args.screen_cast {
+        pw_portal_guest::spawn_pw_capability_prefetch(
+            args.portal_sock,
+            args.camera,
+            args.screen_cast,
+            cmd_tx,
+        );
+    }
     dispatcher.dispatch_to(conn_id, DbusAction::Start);
 
     for rule in [
@@ -1644,6 +1799,7 @@ mod tests {
             portal_notifications: BTreeMap::new(),
             secrets: None,
             tray: tray_guest::GuestTrayState::new_inert(),
+            pw_portal: pw_portal_guest::GuestPwPortalState::new(None),
         };
 
         let handler = PortalNotificationHandler;

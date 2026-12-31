@@ -24,6 +24,9 @@ pub(crate) struct CliArgs {
     pub(crate) open_uri: bool,
     pub(crate) notifications: bool,
     pub(crate) file_chooser: bool,
+    pub(crate) camera: bool,
+    pub(crate) screen_cast: bool,
+    pub(crate) pw_control_sock: Option<PathBuf>,
 }
 
 pub(crate) fn parse_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -43,6 +46,9 @@ where
     let mut open_uri = false;
     let mut notifications = false;
     let mut file_chooser = false;
+    let mut camera = false;
+    let mut screen_cast = false;
+    let mut pw_control_sock: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
         let flag = arg.to_string_lossy();
@@ -93,6 +99,14 @@ where
             "--open-uri" => open_uri = true,
             "--notifications" => notifications = true,
             "--file-chooser" => file_chooser = true,
+            "--camera" => camera = true,
+            "--screen-cast" => screen_cast = true,
+            "--pw-control-sock" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --pw-control-sock".to_string())?;
+                pw_control_sock = Some(PathBuf::from(val));
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -111,6 +125,9 @@ where
         open_uri,
         notifications,
         file_chooser,
+        camera,
+        screen_cast,
+        pw_control_sock,
     })
 }
 
@@ -360,20 +377,34 @@ mod tests {
         let parsed = parse_args(base).expect("parse without --ready-fd");
         assert_eq!(parsed.ready_fd, None);
         assert_eq!(parsed.secrets_dir, None);
+        assert!(!parsed.camera);
+        assert!(!parsed.screen_cast);
+        assert_eq!(parsed.pw_control_sock, None);
 
         let parsed = parse_args(base.into_iter().chain([
             "--ready-fd",
             "3",
             "--secrets-dir",
             "/home/sandbox/.local/share/microbox-secrets",
+            "--camera",
+            "--screen-cast",
+            "--pw-control-sock",
+            "/run/user/1000/microbox-pw-control.sock",
         ]))
-        .expect("parse valid --ready-fd 3 and --secrets-dir");
+        .expect("parse valid --ready-fd 3, --secrets-dir, and pw portal flags");
         assert_eq!(parsed.ready_fd, Some(3));
         assert_eq!(
             parsed.secrets_dir,
             Some(PathBuf::from("/home/sandbox/.local/share/microbox-secrets"))
         );
+        assert!(parsed.camera);
+        assert!(parsed.screen_cast);
+        assert_eq!(
+            parsed.pw_control_sock,
+            Some(PathBuf::from("/run/user/1000/microbox-pw-control.sock"))
+        );
         assert!(parse_args(base.into_iter().chain(["--secrets-dir"])).is_err());
+        assert!(parse_args(base.into_iter().chain(["--pw-control-sock"])).is_err());
 
         for bad in ["0", "1", "2", "-1", "abc", ""] {
             assert!(
