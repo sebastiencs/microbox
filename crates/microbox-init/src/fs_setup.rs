@@ -18,6 +18,33 @@ use crate::net::render_resolv_conf_for_network;
 pub const FEDORA_CA_BUNDLE: &str = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
 
 const FLATPAK_CA_BUNDLE: &str = "/usr/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem";
+
+pub const CA_BUNDLE_CANDIDATES: &[&str] = &[
+    FLATPAK_CA_BUNDLE,                    // Flatpak runtime
+    FEDORA_CA_BUNDLE,                     // Fedora / RHEL
+    "/etc/ssl/certs/ca-certificates.crt", // Debian / Ubuntu / Alpine / Arch
+    "/etc/ssl/ca-bundle.pem",             // openSUSE
+    "/etc/pki/tls/certs/ca-bundle.crt",   // Legacy RHEL / Fedora
+];
+
+pub const CA_DIR_CANDIDATES: &[&str] = &["/etc/ssl/certs", "/etc/pki/tls/certs"];
+
+/// Detects the first existing CA bundle path under `root`, falling back to `FEDORA_CA_BUNDLE`.
+pub fn detect_ssl_cert_file_in(root: &Path) -> &'static str {
+    CA_BUNDLE_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| root.join(candidate.trim_start_matches('/')).is_file())
+        .unwrap_or(FEDORA_CA_BUNDLE)
+}
+
+/// Detects the first existing CA certificate directory under `root`.
+pub fn detect_ssl_cert_dir_in(root: &Path) -> Option<&'static str> {
+    CA_DIR_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| root.join(candidate.trim_start_matches('/')).is_dir())
+}
 const FLATPAK_VENUS_VK_ICD: &str =
     "/usr/lib/x86_64-linux-gnu/GL/default/vulkan/icd.d/virtio_icd.x86_64.json";
 const FLATPAK_FONTS_DIR: &str = "/usr/etc/fonts";
@@ -119,12 +146,14 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
     env.insert("LOGNAME".to_string(), SANDBOX_USER.to_string());
     env.insert("PATH".to_string(), default_path);
     env.insert("TERM".to_string(), DEFAULT_TERM.to_string());
-    let ssl_cert_file = if Path::new(FLATPAK_CA_BUNDLE).is_file() {
-        FLATPAK_CA_BUNDLE
-    } else {
-        FEDORA_CA_BUNDLE
-    };
-    env.insert("SSL_CERT_FILE".to_string(), ssl_cert_file.to_string());
+    let root = Path::new("/");
+    env.insert(
+        "SSL_CERT_FILE".to_string(),
+        detect_ssl_cert_file_in(root).to_string(),
+    );
+    if let Some(ssl_cert_dir) = detect_ssl_cert_dir_in(root) {
+        env.insert("SSL_CERT_DIR".to_string(), ssl_cert_dir.to_string());
+    }
     env.insert("APPIMAGE_EXTRACT_AND_RUN".to_string(), "1".to_string());
     env.insert(
         "LANG".to_string(),
@@ -475,6 +504,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 "etc/pki/tls/certs",
                 "etc/ssl",
                 "etc/ssl/certs",
+                "etc/ca-certificates",
                 "home",
                 "home/sandbox",
                 "proc",
@@ -577,21 +607,21 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 write_mode(&etc.join("ld.so.cache"), cache, 0o644)?;
             }
 
-            let ca_bundle_target = if newroot
-                .join("usr/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
-                .is_file()
-            {
-                FLATPAK_CA_BUNDLE
-            } else {
-                FEDORA_CA_BUNDLE
-            };
-            for link_path in [
-                "etc/ssl/cert.pem",
-                "etc/pki/tls/cert.pem",
-                "etc/ssl/certs/ca-bundle.crt",
-                "etc/ssl/certs/ca-certificates.crt",
-            ] {
+            let ca_bundle_target = detect_ssl_cert_file_in(newroot);
+            for link_path in ["etc/ssl/cert.pem", "etc/pki/tls/cert.pem"] {
                 unix_fs::symlink(ca_bundle_target, newroot.join(link_path))?;
+            }
+            if !cfg
+                .mounts
+                .iter()
+                .any(|m| m.target == Path::new("/etc/ssl/certs"))
+            {
+                for link_path in [
+                    "etc/ssl/certs/ca-bundle.crt",
+                    "etc/ssl/certs/ca-certificates.crt",
+                ] {
+                    unix_fs::symlink(ca_bundle_target, newroot.join(link_path))?;
+                }
             }
 
             if newroot.join("usr/etc/fonts").is_dir() && !newroot.join("etc/fonts").exists() {
@@ -862,7 +892,11 @@ mod tests {
         assert_eq!(built.get("TERM").map(String::as_str), Some("alacritty"));
         assert_eq!(
             built.get("SSL_CERT_FILE").map(String::as_str),
-            Some(FEDORA_CA_BUNDLE)
+            Some(detect_ssl_cert_file_in(Path::new("/")))
+        );
+        assert_eq!(
+            built.get("SSL_CERT_DIR").map(String::as_str),
+            detect_ssl_cert_dir_in(Path::new("/"))
         );
         assert_eq!(built.get("RUST_LOG").map(String::as_str), Some("debug"));
         assert_eq!(built.get("LANG").map(String::as_str), Some("fr_FR.UTF-8"));
@@ -1569,5 +1603,79 @@ mod tests {
                 .map(String::as_str),
             Some("0")
         );
+    }
+
+    #[test]
+    fn detect_ssl_cert_file_and_dir_across_distros() {
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "microbox-ca-detect-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let _guard = TempRoot(base.clone());
+
+        let write_dummy = |root: &Path, rel: &str| {
+            let p = root.join(rel.trim_start_matches('/'));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"cert").unwrap();
+        };
+
+        // Empty root falls back to FEDORA_CA_BUNDLE and None for SSL_CERT_DIR.
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_ssl_cert_file_in(&empty), FEDORA_CA_BUNDLE);
+        assert_eq!(detect_ssl_cert_dir_in(&empty), None);
+
+        // openSUSE layout.
+        let opensuse = base.join("opensuse");
+        write_dummy(&opensuse, "/etc/ssl/ca-bundle.pem");
+        assert_eq!(
+            detect_ssl_cert_file_in(&opensuse),
+            "/etc/ssl/ca-bundle.pem"
+        );
+        assert_eq!(detect_ssl_cert_dir_in(&opensuse), None);
+
+        // Legacy RHEL/Fedora fallback dir and bundle.
+        let legacy = base.join("legacy");
+        write_dummy(&legacy, "/etc/pki/tls/certs/ca-bundle.crt");
+        assert_eq!(
+            detect_ssl_cert_file_in(&legacy),
+            "/etc/pki/tls/certs/ca-bundle.crt"
+        );
+        assert_eq!(detect_ssl_cert_dir_in(&legacy), Some("/etc/pki/tls/certs"));
+
+        // Debian / Ubuntu / Arch layout.
+        let debian = base.join("debian");
+        write_dummy(&debian, "/etc/ssl/certs/ca-certificates.crt");
+        assert_eq!(
+            detect_ssl_cert_file_in(&debian),
+            "/etc/ssl/certs/ca-certificates.crt"
+        );
+        assert_eq!(detect_ssl_cert_dir_in(&debian), Some("/etc/ssl/certs"));
+
+        // Fedora takes precedence over Debian and openSUSE when both exist.
+        let fedora = base.join("fedora");
+        write_dummy(&fedora, "/etc/ssl/certs/ca-certificates.crt");
+        write_dummy(&fedora, "/etc/ssl/ca-bundle.pem");
+        write_dummy(&fedora, FEDORA_CA_BUNDLE);
+        assert_eq!(detect_ssl_cert_file_in(&fedora), FEDORA_CA_BUNDLE);
+        assert_eq!(detect_ssl_cert_dir_in(&fedora), Some("/etc/ssl/certs"));
+
+        // Flatpak runtime takes precedence over host Fedora bundle.
+        let flatpak = base.join("flatpak");
+        write_dummy(&flatpak, FEDORA_CA_BUNDLE);
+        write_dummy(&flatpak, FLATPAK_CA_BUNDLE);
+        assert_eq!(detect_ssl_cert_file_in(&flatpak), FLATPAK_CA_BUNDLE);
     }
 }
