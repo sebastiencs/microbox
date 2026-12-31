@@ -109,10 +109,12 @@ microbox run dev --cli -- bash
 microbox run ./MyApp.AppImage
 # Pass arguments to the AppImage or customize the sandbox:
 microbox run ./MyApp.AppImage -- --no-sandbox
+# Override the auto-derived profile name (e.g. for separate profiles):
+microbox run --profile work ./Obsidian-1.8.0.AppImage
 microbox run app --env FOO=bar --no-gpu -- ./app.AppImage
 ```
 
-Passing a `.AppImage` path directly derives a profile name from its filename and mounts **only** that single AppImage read-only at `/opt/microbox-appimage/<file>`.
+Passing a `.AppImage` path directly derives a stable profile name from its filename (stripping trailing version, pre-release, OS, and architecture suffixes so upgrades share one profile, and printing the chosen name to stderr) and mounts **only** that single AppImage read-only at `/opt/microbox-appimage/<file>`. Use `--profile <name>` to override the auto-derived profile name.
 
 ### Manage Running Session VMs
 
@@ -159,6 +161,7 @@ microbox doctor
 
 | Flag | Description |
 |---|---|
+| `--profile <NAME>` | Override the auto-derived profile name when launching a direct `.AppImage` path |
 | `--flatpak <APP_ID>` | Run an installed Flatpak app (e.g. `com.spotify.Client`) inside the sandbox |
 | `--mount <HOST:GUEST[:ro\|:rw]>` | Mount a host directory into the guest (repeatable; default `:rw`) |
 | `--workdir <PATH>` | Guest working directory inside the sandbox |

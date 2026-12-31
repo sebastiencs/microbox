@@ -139,6 +139,10 @@ struct RunArgs {
     /// Profile name (loads ~/.config/microbox/profiles/<profile>.kdl if present).
     profile: String,
 
+    /// Override the auto-derived profile name when launching a direct .AppImage path.
+    #[arg(long = "profile", value_name = "NAME")]
+    profile_override: Option<String>,
+
     /// Run an installed Flatpak app (e.g. `com.spotify.Client`) inside the sandbox.
     #[arg(long, value_name = "APP_ID")]
     flatpak: Option<String>,
@@ -529,6 +533,131 @@ fn resolve_binary(
     )
 }
 
+fn is_appimage_trailing_metadata_token(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "x86"
+            | "x64"
+            | "amd64"
+            | "aarch64"
+            | "arm64"
+            | "armhf"
+            | "armv7l"
+            | "i386"
+            | "i686"
+            | "linux"
+            | "gnu"
+            | "musl"
+            | "glibc"
+            | "appimage"
+            | "portable"
+            | "bin"
+            | "release"
+            | "stable"
+            | "beta"
+            | "alpha"
+            | "rc"
+            | "pre"
+            | "nightly"
+            | "dev"
+            | "next"
+            | "conda"
+    ) {
+        return true;
+    }
+
+    for prefix in ["beta", "alpha", "rc", "pre", "dev", "build", "rev", "py"] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            let rest = rest.strip_prefix('.').unwrap_or(rest);
+            if !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && rest.bytes().any(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+
+    let v = tok
+        .strip_prefix('v')
+        .or_else(|| tok.strip_prefix('r'))
+        .unwrap_or(tok);
+    if !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && v.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+
+    let bytes = v.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || bytes[i] != b'.' {
+        return false;
+    }
+    i += 1;
+    let after_dot = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > after_dot
+        && bytes[i..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.')
+}
+
+fn derive_appimage_profile_name(stem: &str) -> String {
+    let normalized: String = stem
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '.' {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+
+    let mut tokens: Vec<&str> = normalized
+        .split('-')
+        .map(|p| p.trim_matches('.'))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    while let Some(&last) = tokens.last() {
+        if tokens.len() > 1 && is_appimage_trailing_metadata_token(last) {
+            tokens.pop();
+            continue;
+        }
+        if let Some((head, tail)) = last.rsplit_once('.') {
+            let head = head.trim_end_matches('.');
+            if !head.is_empty() && is_appimage_trailing_metadata_token(tail) {
+                let idx = tokens.len() - 1;
+                tokens[idx] = head;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut profile_name = tokens
+        .join("-")
+        .trim_matches(|c| c == '.' || c == '-')
+        .to_string();
+
+    if profile_name.len() > 64 {
+        profile_name.truncate(64);
+        profile_name = profile_name.trim_matches(|c| c == '.' || c == '-').to_string();
+    }
+    if profile_name.is_empty() || profile_name == "." || profile_name == ".." {
+        profile_name = "appimage".to_string();
+    }
+    profile_name
+}
+
 fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, SupervisorError> {
     if !raw.to_ascii_lowercase().ends_with(".appimage") {
         return Ok(None);
@@ -567,33 +696,34 @@ fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, S
         filename.as_str()
     };
 
-    let mut profile_name: String = stem
-        .chars()
-        .map(|c| {
-            let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase()
-                || lower.is_ascii_digit()
-                || matches!(lower, '.' | '_' | '-')
-            {
-                lower
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches(|c| c == '.' || c == '-')
-        .to_string();
-
-    if profile_name.len() > 64 {
-        profile_name.truncate(64);
-        profile_name = profile_name.trim_matches(|c| c == '.' || c == '-').to_string();
-    }
-    if profile_name.is_empty() || profile_name == "." || profile_name == ".." {
-        profile_name = "appimage".to_string();
-    }
+    let profile_name = derive_appimage_profile_name(stem);
     validate_profile_name(&profile_name)?;
 
     Ok(Some((profile_name, canonical_path, filename)))
+}
+
+fn resolve_run_appimage_launch(
+    args: &mut RunArgs,
+) -> Result<Option<(PathBuf, String)>, SupervisorError> {
+    if let Some((derived_profile, host_path, filename)) = detect_appimage_arg(&args.profile)? {
+        if let Some(ref custom) = args.profile_override {
+            validate_profile_name(custom)?;
+            args.profile = custom.clone();
+        } else {
+            args.profile = derived_profile;
+            eprintln!(
+                "microbox: using profile '{}' (override with --profile <name>)",
+                args.profile
+            );
+        }
+        Ok(Some((host_path, filename)))
+    } else if args.profile_override.is_some() {
+        Err(SupervisorError::Protocol(
+            "--profile can only be used when launching a direct .AppImage path".to_string(),
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 fn stage_single_appimage(
@@ -1136,13 +1266,7 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         || args.no_camera
         || args.no_screen_cast
         || args.no_allow_lan;
-    let appimage_launch =
-        if let Some((derived_profile, host_path, filename)) = detect_appimage_arg(&args.profile)? {
-            args.profile = derived_profile;
-            Some((host_path, filename))
-        } else {
-            None
-        };
+    let appimage_launch = resolve_run_appimage_launch(&mut args)?;
 
     let (mut profile, explicit, from_kdl) = load_or_synthesize_profile(&args)?;
     let auto_detected_flatpak = !from_kdl
@@ -2227,6 +2351,18 @@ mod tests {
                 .is_err(),
             "--detach and --interactive must conflict"
         );
+
+        let appimage_override =
+            Cli::try_parse_from(["microbox", "run", "--profile", "work", "./MyApp.AppImage"])
+                .expect("parse --profile override for AppImage");
+        let Commands::Run(appimage_override_args) = appimage_override.command else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(appimage_override_args.profile, "./MyApp.AppImage");
+        assert_eq!(
+            appimage_override_args.profile_override.as_deref(),
+            Some("work")
+        );
     }
 
     #[test]
@@ -2416,7 +2552,7 @@ mod tests {
         let detected = detect_appimage_arg(appimage_path.to_str().unwrap())
             .expect("detect existing AppImage")
             .expect("expected Some for .AppImage");
-        assert_eq!(detected.0, "my-cool-app-1.2");
+        assert_eq!(detected.0, "my-cool-app");
         assert_eq!(detected.1, fs::canonicalize(&appimage_path).unwrap());
         assert_eq!(detected.2, "My Cool App-1.2.AppImage");
 
@@ -2425,6 +2561,128 @@ mod tests {
             detect_appimage_arg(missing_path.to_str().unwrap()).is_err(),
             "missing AppImage must error"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn derive_appimage_profile_name_strips_versions_and_arch_and_keeps_base_name() {
+        assert_eq!(derive_appimage_profile_name("Obsidian-1.7.7"), "obsidian");
+        assert_eq!(derive_appimage_profile_name("Obsidian-1.8.0"), "obsidian");
+        assert_eq!(
+            derive_appimage_profile_name("Obsidian-1.7.7-x86_64"),
+            "obsidian"
+        );
+        assert_eq!(
+            derive_appimage_profile_name("Cursor-0.45.2-x86_64"),
+            "cursor"
+        );
+        assert_eq!(
+            derive_appimage_profile_name("vscodium_1.85.1-1702421295_amd64"),
+            "vscodium"
+        );
+        assert_eq!(
+            derive_appimage_profile_name("Godot_v4.3-stable_linux.x86_64"),
+            "godot"
+        );
+        assert_eq!(
+            derive_appimage_profile_name("App-1.0.0-beta.2-linux-x86_64"),
+            "app"
+        );
+        assert_eq!(derive_appimage_profile_name("App-1.0.0rc1"), "app");
+        assert_eq!(derive_appimage_profile_name("App-2.0.0beta2"), "app");
+        assert_eq!(derive_appimage_profile_name("App-1.2.3a1"), "app");
+        assert_eq!(derive_appimage_profile_name("App-1.2.3-rc1"), "app");
+        assert_eq!(
+            derive_appimage_profile_name("FreeCAD_1.0.0-conda-Linux-x86_64-py311"),
+            "freecad"
+        );
+        assert_eq!(
+            derive_appimage_profile_name("1Password-8.10.2-x86_64"),
+            "1password"
+        );
+        assert_eq!(derive_appimage_profile_name("app.amd64"), "app");
+        assert_eq!(derive_appimage_profile_name("app..amd64"), "app");
+        assert_eq!(derive_appimage_profile_name("app.linux.x86_64"), "app");
+        assert_eq!(derive_appimage_profile_name("7zip"), "7zip");
+        assert_eq!(derive_appimage_profile_name("2048"), "2048");
+        assert_eq!(derive_appimage_profile_name("Blender3D"), "blender3d");
+        assert_eq!(derive_appimage_profile_name("..."), "appimage");
+        assert_eq!(derive_appimage_profile_name("🚀"), "appimage");
+        assert_eq!(derive_appimage_profile_name("Café-2.0"), "caf");
+
+        let long_stem = format!("{}-1.0.0-x86_64", "a".repeat(80));
+        let truncated = derive_appimage_profile_name(&long_stem);
+        assert!(truncated.len() <= 64);
+        assert!(!truncated.ends_with('.'));
+        assert!(!truncated.ends_with('-'));
+        validate_profile_name(&truncated).expect("truncated profile name validates");
+
+        let dotted_long_stem = format!("{}.{}", "a".repeat(63), "b".repeat(10));
+        let dotted_truncated = derive_appimage_profile_name(&dotted_long_stem);
+        assert!(dotted_truncated.len() <= 64);
+        assert!(!dotted_truncated.ends_with('.'));
+        assert!(!dotted_truncated.ends_with('-'));
+        validate_profile_name(&dotted_truncated).expect("dotted truncated profile name validates");
+    }
+
+    #[test]
+    fn resolve_run_appimage_launch_handles_override_and_rejects_non_appimage() {
+        let Cli {
+            command: Commands::Run(mut non_appimage_args),
+        } = Cli::try_parse_from(["microbox", "run", "--profile", "work", "firefox"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let err = resolve_run_appimage_launch(&mut non_appimage_args)
+            .expect_err("--profile on non-AppImage must error");
+        assert!(
+            err.to_string()
+                .contains("--profile can only be used when launching a direct .AppImage path")
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-resolve-appimage-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let appimage_path = root.join("Obsidian-1.8.0-x86_64.AppImage");
+        fs::write(&appimage_path, b"appimage-bytes").unwrap();
+
+        let Cli {
+            command: Commands::Run(mut auto_args),
+        } = Cli::try_parse_from(["microbox", "run", appimage_path.to_str().unwrap()]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let launched = resolve_run_appimage_launch(&mut auto_args)
+            .expect("resolve auto-derived AppImage")
+            .expect("expected Some");
+        assert_eq!(auto_args.profile, "obsidian");
+        assert_eq!(launched.1, "Obsidian-1.8.0-x86_64.AppImage");
+
+        let Cli {
+            command: Commands::Run(mut override_args),
+        } = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "--profile",
+            "work",
+            appimage_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let launched_override = resolve_run_appimage_launch(&mut override_args)
+            .expect("resolve overridden AppImage")
+            .expect("expected Some");
+        assert_eq!(override_args.profile, "work");
+        assert_eq!(launched_override.1, "Obsidian-1.8.0-x86_64.AppImage");
 
         let _ = fs::remove_dir_all(&root);
     }
