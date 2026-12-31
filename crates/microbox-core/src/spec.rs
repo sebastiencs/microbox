@@ -96,6 +96,10 @@ pub struct ThemeSnapshot {
 pub struct FlatpakExtensionMount {
     pub tag: String,
     pub guest_rel_dir: PathBuf,
+    #[serde(default)]
+    pub mount_under_app: bool,
+    #[serde(default)]
+    pub is_gl_dir: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,10 +262,20 @@ mod tests {
             screen_cast: false,
             host_lang: Some("en_US.UTF-8".to_string()),
             host_current_desktop: Some("GNOME".to_string()),
-            flatpak_extensions: vec![FlatpakExtensionMount {
-                tag: "fp_ext_0".to_string(),
-                guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
-            }],
+            flatpak_extensions: vec![
+                FlatpakExtensionMount {
+                    tag: "fp_ext_0".to_string(),
+                    guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+                FlatpakExtensionMount {
+                    tag: "fp_ext_1".to_string(),
+                    guest_rel_dir: PathBuf::from("lib/i386-linux-gnu/GL"),
+                    mount_under_app: true,
+                    is_gl_dir: true,
+                },
+            ],
             flatpak_app_id: Some("org.example.App".to_string()),
         };
 
@@ -294,6 +308,12 @@ mod tests {
         assert_eq!(omitted_decoded.host_current_desktop, None);
         assert!(omitted_decoded.flatpak_extensions.is_empty());
         assert_eq!(omitted_decoded.flatpak_app_id, None);
+
+        let legacy_ext_json = r#"{"tag":"fp_ext_0","guest_rel_dir":"lib/x86_64-linux-gnu/ffmpeg"}"#;
+        let legacy_ext: FlatpakExtensionMount =
+            serde_json::from_str(legacy_ext_json).expect("deserialize FlatpakExtensionMount defaults");
+        assert!(!legacy_ext.mount_under_app);
+        assert!(!legacy_ext.is_gl_dir);
 
         let vmm_spec = VmmLaunchSpec {
             vcpus: 4,

@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +12,10 @@ const SYSTEM_FLATPAK_ROOT: &str = "/var/lib/flatpak";
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const GL_EXTENSION_SECTION: &str = "Extension org.freedesktop.Platform.GL";
 const GL_DEFAULT_RUNTIME_NAME: &str = "org.freedesktop.Platform.GL.default";
+const GL32_EXTENSION_NAME: &str = "org.freedesktop.Platform.GL32";
+const GL32_DEFAULT_RUNTIME_NAME: &str = "org.freedesktop.Platform.GL32.default";
+const GTK3THEME_EXTENSION_NAME: &str = "org.gtk.Gtk3theme";
+const GTK3THEME_PREFIX: &str = "org.gtk.Gtk3theme.";
 pub const MAX_FLATPAK_EXTENSIONS: usize = 16;
 const ALLOWLISTED_EXTENSIONS: [&str; 4] = [
     "org.freedesktop.Platform.ffmpeg-full",
@@ -24,6 +28,8 @@ const ALLOWLISTED_EXTENSIONS: [&str; 4] = [
 pub struct ResolvedFlatpakExtension {
     pub host_files: PathBuf,
     pub guest_rel_dir: PathBuf,
+    pub mount_under_app: bool,
+    pub is_gl_dir: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,24 +255,31 @@ fn parse_extension_rel_dir(raw: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-struct ParsedExtensionDecl {
+struct RawExtensionDecl {
     name: String,
     directory: Option<String>,
     versions_raw: Option<String>,
     version_raw: Option<String>,
 }
 
-fn is_allowlisted_extension(ext_name: &str, locale_ext_name: &str) -> bool {
-    ext_name == locale_ext_name || ALLOWLISTED_EXTENSIONS.contains(&ext_name)
+struct ParsedExtensionDecl {
+    name: String,
+    guest_rel_dir: PathBuf,
+    versions: Option<Vec<String>>,
 }
 
-fn parse_runtime_extension_decls(
+fn is_allowlisted_runtime_extension(ext_name: &str, locale_ext_name: &str) -> bool {
+    ext_name == locale_ext_name
+        || ext_name == GTK3THEME_EXTENSION_NAME
+        || ext_name == GL32_EXTENSION_NAME
+        || ALLOWLISTED_EXTENSIONS.contains(&ext_name)
+}
+
+fn parse_extension_decls(
     contents: &str,
-    rt_name: &str,
-    rt_branch: &str,
-) -> Vec<(String, PathBuf, Vec<String>)> {
-    let locale_ext_name = format!("{rt_name}.Locale");
-    let mut decls: Vec<ParsedExtensionDecl> = Vec::new();
+    mut include_ext: impl FnMut(&str) -> bool,
+) -> Vec<ParsedExtensionDecl> {
+    let mut decls: Vec<RawExtensionDecl> = Vec::new();
     let mut current_idx: Option<usize> = None;
 
     for raw_line in contents.lines() {
@@ -277,9 +290,10 @@ fn parse_runtime_extension_decls(
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1].trim();
             if let Some(ext_name) = section.strip_prefix("Extension ").map(str::trim)
-                && is_allowlisted_extension(ext_name, &locale_ext_name)
+                && include_ext(ext_name)
+                && validate_flatpak_segment(ext_name, "extension name").is_ok()
             {
-                decls.push(ParsedExtensionDecl {
+                decls.push(RawExtensionDecl {
                     name: ext_name.to_string(),
                     directory: None,
                     versions_raw: None,
@@ -321,7 +335,7 @@ fn parse_runtime_extension_decls(
             .filter(|s| !s.is_empty())
             .or_else(|| decl.version_raw.filter(|s| !s.is_empty()));
 
-        let candidates = if let Some(raw) = raw_list {
+        let versions = if let Some(raw) = raw_list {
             let parsed: Vec<String> = raw
                 .trim_end_matches(';')
                 .split(';')
@@ -332,14 +346,71 @@ fn parse_runtime_extension_decls(
             if parsed.is_empty() {
                 continue;
             }
-            parsed
+            Some(parsed)
         } else {
-            vec![rt_branch.to_string()]
+            None
         };
 
-        out.push((decl.name, guest_rel_dir, candidates));
+        out.push(ParsedExtensionDecl {
+            name: decl.name,
+            guest_rel_dir,
+            versions,
+        });
     }
     out
+}
+
+fn find_extension_files(
+    roots: &[PathBuf],
+    ext_runtime_name: &str,
+    rt_arch: &str,
+    candidates: &[String],
+) -> Option<PathBuf> {
+    for candidate in candidates {
+        for root in roots {
+            let ext_files = root
+                .join("runtime")
+                .join(ext_runtime_name)
+                .join(rt_arch)
+                .join(candidate)
+                .join("active")
+                .join("files");
+            if ext_files.is_dir() {
+                return Some(ext_files);
+            }
+        }
+    }
+    None
+}
+
+fn try_push_extension(
+    roots: &[PathBuf],
+    rt_arch: &str,
+    rt_branch: &str,
+    decl: ParsedExtensionDecl,
+    mount_under_app: bool,
+    seen_ext_dirs: &mut HashSet<(bool, PathBuf)>,
+    extensions: &mut Vec<ResolvedFlatpakExtension>,
+) {
+    if seen_ext_dirs.contains(&(mount_under_app, decl.guest_rel_dir.clone())) {
+        return;
+    }
+    let is_gl_dir = decl.name == GL32_EXTENSION_NAME;
+    let lookup_name = if is_gl_dir {
+        GL32_DEFAULT_RUNTIME_NAME
+    } else {
+        decl.name.as_str()
+    };
+    let candidates = decl.versions.unwrap_or_else(|| vec![rt_branch.to_string()]);
+    if let Some(host_files) = find_extension_files(roots, lookup_name, rt_arch, &candidates) {
+        seen_ext_dirs.insert((mount_under_app, decl.guest_rel_dir.clone()));
+        extensions.push(ResolvedFlatpakExtension {
+            host_files,
+            guest_rel_dir: decl.guest_rel_dir,
+            mount_under_app,
+            is_gl_dir,
+        });
+    }
 }
 
 /// Returns `true` if `app_id` is a valid Flatpak application ID installed in one of `roots`.
@@ -447,52 +518,102 @@ pub(crate) fn resolve_flatpak_app_in(
         None => vec![rt_branch.to_string(), format!("{rt_branch}-extra")],
     };
 
-    let mut gl_default_files = None;
-    'gl_search: for candidate in &gl_candidates {
-        for root in roots {
-            let gl_files = root
-                .join("runtime")
-                .join(GL_DEFAULT_RUNTIME_NAME)
-                .join(rt_arch)
-                .join(candidate)
-                .join("active")
-                .join("files");
-            if gl_files.is_dir() {
-                gl_default_files = Some(gl_files);
-                break 'gl_search;
-            }
-        }
-    }
+    let gl_default_files = find_extension_files(roots, GL_DEFAULT_RUNTIME_NAME, rt_arch, &gl_candidates);
 
     let mut extensions = Vec::new();
-    let mut seen_ext_dirs = HashSet::new();
+    let mut seen_ext_dirs: HashSet<(bool, PathBuf)> = HashSet::new();
+    let mut gtk3_theme_decls: Vec<(PathBuf, Vec<String>)> = Vec::new();
+
     if let Some(contents) = rt_meta_contents.as_deref() {
-        for (ext_name, guest_rel_dir, candidates) in
-            parse_runtime_extension_decls(contents, rt_name, rt_branch)
-        {
+        let locale_ext_name = format!("{rt_name}.Locale");
+        for decl in parse_extension_decls(contents, |ext_name| {
+            is_allowlisted_runtime_extension(ext_name, &locale_ext_name)
+        }) {
             if extensions.len() >= MAX_FLATPAK_EXTENSIONS {
                 break;
             }
-            if seen_ext_dirs.contains(&guest_rel_dir) {
+            if decl.name == GTK3THEME_EXTENSION_NAME {
+                let candidates = decl.versions.unwrap_or_else(|| {
+                    if rt_branch == "3.22" {
+                        vec!["3.22".to_string()]
+                    } else {
+                        vec!["3.22".to_string(), rt_branch.to_string()]
+                    }
+                });
+                gtk3_theme_decls.push((decl.guest_rel_dir, candidates));
                 continue;
             }
-            'ext_search: for candidate in &candidates {
-                for root in roots {
-                    let ext_files = root
-                        .join("runtime")
-                        .join(&ext_name)
-                        .join(rt_arch)
-                        .join(candidate)
-                        .join("active")
-                        .join("files");
-                    if ext_files.is_dir() {
-                        seen_ext_dirs.insert(guest_rel_dir.clone());
-                        extensions.push(ResolvedFlatpakExtension {
-                            host_files: ext_files,
-                            guest_rel_dir: guest_rel_dir.clone(),
-                        });
-                        break 'ext_search;
-                    }
+            try_push_extension(
+                roots,
+                rt_arch,
+                rt_branch,
+                decl,
+                false,
+                &mut seen_ext_dirs,
+                &mut extensions,
+            );
+        }
+    }
+
+    for decl in parse_extension_decls(&app_meta_raw, |_| true) {
+        if extensions.len() >= MAX_FLATPAK_EXTENSIONS {
+            break;
+        }
+        try_push_extension(
+            roots,
+            rt_arch,
+            rt_branch,
+            decl,
+            true,
+            &mut seen_ext_dirs,
+            &mut extensions,
+        );
+    }
+
+    if !gtk3_theme_decls.is_empty() && extensions.len() < MAX_FLATPAK_EXTENSIONS {
+        let mut theme_exts = BTreeSet::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root.join("runtime")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(ext_name) = name.to_str() else {
+                    continue;
+                };
+                let Some(theme_name) = ext_name.strip_prefix(GTK3THEME_PREFIX) else {
+                    continue;
+                };
+                if validate_flatpak_segment(ext_name, "Gtk3theme extension").is_err()
+                    || validate_flatpak_segment(theme_name, "Gtk3theme name").is_err()
+                {
+                    continue;
+                }
+                theme_exts.insert(ext_name.to_string());
+            }
+        }
+        'themes: for (base_dir, candidates) in gtk3_theme_decls {
+            for ext_name in &theme_exts {
+                if extensions.len() >= MAX_FLATPAK_EXTENSIONS {
+                    break 'themes;
+                }
+                let Some(theme_name) = ext_name.strip_prefix(GTK3THEME_PREFIX) else {
+                    continue;
+                };
+                let guest_rel_dir = base_dir.join(theme_name);
+                if seen_ext_dirs.contains(&(false, guest_rel_dir.clone())) {
+                    continue;
+                }
+                if let Some(host_files) =
+                    find_extension_files(roots, ext_name, rt_arch, &candidates)
+                {
+                    seen_ext_dirs.insert((false, guest_rel_dir.clone()));
+                    extensions.push(ResolvedFlatpakExtension {
+                        host_files,
+                        guest_rel_dir,
+                        mount_under_app: false,
+                        is_gl_dir: false,
+                    });
                 }
             }
         }
@@ -511,7 +632,6 @@ pub(crate) fn resolve_flatpak_app_in(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -701,7 +821,20 @@ mod tests {
         fs::create_dir_all(app_commit.join("files/bin")).unwrap();
         fs::write(
             app_commit.join("metadata"),
-            "[Application]\nname=com.example.Media\nruntime=org.freedesktop.Platform/x86_64/25.08\ncommand=media-app\n",
+            "\
+[Application]
+name=com.example.Media
+runtime=org.freedesktop.Platform/x86_64/25.08
+command=media-app
+
+[Extension com.example.Media.Plugin]
+directory=plugins/media
+version=1.0
+
+[Extension org.freedesktop.Platform.GL32]
+directory=lib/i386-linux-gnu/GL
+versions=25.08;25.08-extra
+",
         )
         .unwrap();
         let app_branch = root.join("app/com.example.Media/x86_64/stable");
@@ -736,6 +869,10 @@ versions=2.5.1;2.4.1
 [Extension org.freedesktop.Platform.Locale]
 directory=share/runtime/locale
 
+[Extension org.gtk.Gtk3theme]
+directory=share/runtime/share/themes
+version=3.22
+
 [Extension org.freedesktop.Platform.VAAPI.Intel]
 directory=../etc
 versions=25.08
@@ -753,13 +890,18 @@ versions=../bad
         .unwrap();
 
         // Install ffmpeg-full (25.08), openh264 (2.4.1), Locale (fallback 25.08),
-        // plus VAAPI.nvidia (25.08 on disk, which must NOT be matched because its
-        // explicit versions=../bad has only invalid tokens and must not fall back).
+        // app extension com.example.Media.Plugin (1.0), GL32.default (25.08-extra),
+        // Gtk3theme.Adwaita-dark (3.22), plus VAAPI.nvidia (25.08 on disk, which must
+        // NOT be matched because its explicit versions=../bad has only invalid tokens
+        // and must not fall back).
         for (ext_name, ver) in [
             ("org.freedesktop.Platform.ffmpeg-full", "25.08"),
             ("org.freedesktop.Platform.openh264", "2.4.1"),
             ("org.freedesktop.Platform.Locale", "25.08"),
             ("org.freedesktop.Platform.VAAPI.nvidia", "25.08"),
+            ("com.example.Media.Plugin", "1.0"),
+            ("org.freedesktop.Platform.GL32.default", "25.08-extra"),
+            ("org.gtk.Gtk3theme.Adwaita-dark", "3.22"),
         ] {
             let ext_commit = root
                 .join("runtime")
@@ -789,17 +931,45 @@ versions=../bad
                         "runtime/org.freedesktop.Platform.ffmpeg-full/x86_64/25.08/active/files"
                     ),
                     guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
                 },
                 ResolvedFlatpakExtension {
                     host_files: root.join(
                         "runtime/org.freedesktop.Platform.openh264/x86_64/2.4.1/active/files"
                     ),
                     guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/openh264"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
                 },
                 ResolvedFlatpakExtension {
                     host_files: root
                         .join("runtime/org.freedesktop.Platform.Locale/x86_64/25.08/active/files"),
                     guest_rel_dir: PathBuf::from("share/runtime/locale"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+                ResolvedFlatpakExtension {
+                    host_files: root
+                        .join("runtime/com.example.Media.Plugin/x86_64/1.0/active/files"),
+                    guest_rel_dir: PathBuf::from("plugins/media"),
+                    mount_under_app: true,
+                    is_gl_dir: false,
+                },
+                ResolvedFlatpakExtension {
+                    host_files: root.join(
+                        "runtime/org.freedesktop.Platform.GL32.default/x86_64/25.08-extra/active/files"
+                    ),
+                    guest_rel_dir: PathBuf::from("lib/i386-linux-gnu/GL"),
+                    mount_under_app: true,
+                    is_gl_dir: true,
+                },
+                ResolvedFlatpakExtension {
+                    host_files: root
+                        .join("runtime/org.gtk.Gtk3theme.Adwaita-dark/x86_64/3.22/active/files"),
+                    guest_rel_dir: PathBuf::from("share/runtime/share/themes/Adwaita-dark"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
                 },
             ]
         );

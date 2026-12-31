@@ -49,6 +49,7 @@ make -C "$KERNEL_DIR" ARCH=x86_64 allnoconfig
 cat > "$BUILD_DIR/microbox-tiny.fragment" <<'EOF'
 # Core x86_64 + SMP + KVM guest
 CONFIG_64BIT=y
+CONFIG_IA32_EMULATION=y
 CONFIG_SMP=y
 CONFIG_NR_CPUS=64
 CONFIG_HYPERVISOR_GUEST=y

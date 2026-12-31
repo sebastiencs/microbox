@@ -7,10 +7,10 @@ use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::path::{Component, Path};
 
 use microbox_core::{
-    GUEST_DBUS_SOCKET, GUEST_FONTCONFIG_FILE, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET,
-    GUEST_SHIM_BIN_DIR, GUEST_THEME_JSON_PATH, GUEST_USER_SHARE_DIR, GUEST_WAYLAND_DISPLAY,
-    GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount, GuestNetworkConfig,
-    RootfsMode, SANDBOX_HOME, SANDBOX_USER, ThemeSnapshot,
+    FlatpakExtensionMount, GUEST_DBUS_SOCKET, GUEST_FONTCONFIG_FILE, GUEST_PULSE_CLIENT_CONF,
+    GUEST_PULSE_SOCKET, GUEST_SHIM_BIN_DIR, GUEST_THEME_JSON_PATH, GUEST_USER_SHARE_DIR,
+    GUEST_WAYLAND_DISPLAY, GUEST_XDG_RUNTIME_DIR, GpuBackend, GuestLaunchConfig, GuestMount,
+    GuestNetworkConfig, RootfsMode, SANDBOX_HOME, SANDBOX_USER, ThemeSnapshot,
 };
 
 use crate::net::render_resolv_conf_for_network;
@@ -335,6 +335,100 @@ fn mount_fs(
     Ok(())
 }
 
+fn setup_flatpak_gl_parent(gl_parent: &Path) -> io::Result<()> {
+    if !gl_parent.is_dir() {
+        fs::create_dir_all(gl_parent)?;
+    }
+    mount_fs("tmpfs", gl_parent, "tmpfs", 0, Some("size=1M,mode=0755"))?;
+    fs::create_dir_all(gl_parent.join("default"))?;
+    for entry in ["lib", "glvnd", "share", "vulkan"] {
+        let _ = unix_fs::symlink(format!("default/{entry}"), gl_parent.join(entry));
+    }
+    Ok(())
+}
+
+fn mount_flatpak_ext_virtiofs(tag: &str, target: &Path) {
+    if let Err(err) = mount_fs(
+        tag,
+        target,
+        "virtiofs",
+        libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+        None,
+    ) {
+        eprintln!(
+            "microbox-init: warning: failed to mount flatpak extension `{tag}` at `{}`: {err}",
+            target.display()
+        );
+    }
+}
+
+fn mount_flatpak_extensions(extensions: &[FlatpakExtensionMount]) {
+    const THEMES_DIR: &str = "/newroot/usr/share/runtime/share/themes";
+    let mut themes_tmpfs_mounted = false;
+
+    for ext in extensions {
+        let mut comps = ext.guest_rel_dir.components();
+        if comps.next().is_none()
+            || !ext
+                .guest_rel_dir
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            eprintln!(
+                "microbox-init: warning: ignoring invalid flatpak extension directory `{}`",
+                ext.guest_rel_dir.display()
+            );
+            continue;
+        }
+        let base = if ext.mount_under_app {
+            "/newroot/app"
+        } else {
+            "/newroot/usr"
+        };
+        let target = Path::new(base).join(&ext.guest_rel_dir);
+
+        if ext.is_gl_dir {
+            if target.is_dir() {
+                if let Err(err) = setup_flatpak_gl_parent(&target) {
+                    eprintln!(
+                        "microbox-init: warning: failed to setup flatpak GL dir `{}`: {err}",
+                        target.display()
+                    );
+                    continue;
+                }
+                mount_flatpak_ext_virtiofs(&ext.tag, &target.join("default"));
+            }
+        } else if !ext.mount_under_app
+            && ext.guest_rel_dir.starts_with("share/runtime/share/themes")
+        {
+            let themes_dir = Path::new(THEMES_DIR);
+            if !themes_tmpfs_mounted && themes_dir.is_dir() {
+                match mount_fs("tmpfs", themes_dir, "tmpfs", 0, Some("size=1M,mode=0755")) {
+                    Ok(()) => themes_tmpfs_mounted = true,
+                    Err(err) => {
+                        eprintln!(
+                            "microbox-init: warning: failed to mount tmpfs at `{}`: {err}",
+                            themes_dir.display()
+                        );
+                    }
+                }
+            }
+            if themes_tmpfs_mounted {
+                if let Err(err) = fs::create_dir_all(&target) {
+                    eprintln!(
+                        "microbox-init: warning: failed to create flatpak theme dir `{}`: {err}",
+                        target.display()
+                    );
+                } else {
+                    mount_flatpak_ext_virtiofs(&ext.tag, &target);
+                }
+            }
+        } else if target.is_dir() {
+            mount_flatpak_ext_virtiofs(&ext.tag, &target);
+        }
+    }
+}
+
 fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::Result<()> {
     let newroot = Path::new("/newroot");
     let mut mounted_gl_tmpfs = false;
@@ -349,13 +443,7 @@ fn mount_guest_shares_filtered(mounts: &[GuestMount], run_targets: bool) -> io::
             && !mounted_gl_tmpfs
         {
             let gl_parent = newroot.join(FLATPAK_GL_PARENT.trim_start_matches('/'));
-            if !gl_parent.is_dir() {
-                fs::create_dir_all(&gl_parent)?;
-            }
-            mount_fs("tmpfs", &gl_parent, "tmpfs", 0, Some("size=1M,mode=0755"))?;
-            for entry in ["lib", "glvnd", "share", "vulkan"] {
-                let _ = unix_fs::symlink(format!("default/{entry}"), gl_parent.join(entry));
-            }
+            setup_flatpak_gl_parent(&gl_parent)?;
             mounted_gl_tmpfs = true;
         }
         if !target.is_dir() {
@@ -556,38 +644,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
             }
 
             mount_guest_shares(&cfg.mounts)?;
-
-            for ext in &cfg.flatpak_extensions {
-                let mut comps = ext.guest_rel_dir.components();
-                if comps.next().is_none()
-                    || !ext
-                        .guest_rel_dir
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_)))
-                {
-                    eprintln!(
-                        "microbox-init: warning: ignoring invalid flatpak extension directory `{}`",
-                        ext.guest_rel_dir.display()
-                    );
-                    continue;
-                }
-                let target = Path::new("/newroot/usr").join(&ext.guest_rel_dir);
-                if target.is_dir()
-                    && let Err(err) = mount_fs(
-                        &ext.tag,
-                        &target,
-                        "virtiofs",
-                        libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                        None,
-                    )
-                {
-                    eprintln!(
-                        "microbox-init: warning: failed to mount flatpak extension `{}` at `{}`: {err}",
-                        ext.tag,
-                        target.display()
-                    );
-                }
-            }
+            mount_flatpak_extensions(&cfg.flatpak_extensions);
 
             let etc = newroot.join("etc");
             write_mode(
@@ -677,38 +734,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 fs::create_dir_all(newroot.join(dir))?;
             }
             mount_guest_shares(&cfg.mounts)?;
-
-            for ext in &cfg.flatpak_extensions {
-                let mut comps = ext.guest_rel_dir.components();
-                if comps.next().is_none()
-                    || !ext
-                        .guest_rel_dir
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_)))
-                {
-                    eprintln!(
-                        "microbox-init: warning: ignoring invalid flatpak extension directory `{}`",
-                        ext.guest_rel_dir.display()
-                    );
-                    continue;
-                }
-                let target = Path::new("/newroot/usr").join(&ext.guest_rel_dir);
-                if target.is_dir()
-                    && let Err(err) = mount_fs(
-                        &ext.tag,
-                        &target,
-                        "virtiofs",
-                        libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                        None,
-                    )
-                {
-                    eprintln!(
-                        "microbox-init: warning: failed to mount flatpak extension `{}` at `{}`: {err}",
-                        ext.tag,
-                        target.display()
-                    );
-                }
-            }
+            mount_flatpak_extensions(&cfg.flatpak_extensions);
             let machine_id_path = newroot.join("etc/machine-id");
             if newroot.join("etc").is_dir() {
                 let _ = fs::write(machine_id_path, format!("{}\n", cfg.machine_id));

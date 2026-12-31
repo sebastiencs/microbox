@@ -546,6 +546,8 @@ pub fn build_launch_spec(
                     flatpak_extensions.push(FlatpakExtensionMount {
                         tag,
                         guest_rel_dir: ext.guest_rel_dir.clone(),
+                        mount_under_app: ext.mount_under_app,
+                        is_gl_dir: ext.is_gl_dir,
                     });
                 }
 
@@ -2550,11 +2552,17 @@ mod tests {
         let runtime_files = tmp.path().join("runtime/files");
         let gl_files = tmp.path().join("gl/files");
         let ffmpeg_files = tmp.path().join("ffmpeg/files");
+        let gl32_files = tmp.path().join("gl32/files");
+        let app_ext_files = tmp.path().join("app_ext/files");
+        let gtk_theme_files = tmp.path().join("gtk_theme/files");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&app_files).unwrap();
         fs::create_dir_all(&runtime_files).unwrap();
         fs::create_dir_all(&gl_files).unwrap();
         fs::create_dir_all(&ffmpeg_files).unwrap();
+        fs::create_dir_all(&gl32_files).unwrap();
+        fs::create_dir_all(&app_ext_files).unwrap();
+        fs::create_dir_all(&gtk_theme_files).unwrap();
 
         let mut fp_env = BTreeMap::new();
         fp_env.insert("APP_VAR".to_string(), "from_metadata".to_string());
@@ -2568,10 +2576,32 @@ mod tests {
             app_files: app_files.clone(),
             runtime_files: runtime_files.clone(),
             gl_default_files: Some(gl_files.clone()),
-            extensions: vec![crate::flatpak::ResolvedFlatpakExtension {
-                host_files: ffmpeg_files.clone(),
-                guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
-            }],
+            extensions: vec![
+                crate::flatpak::ResolvedFlatpakExtension {
+                    host_files: ffmpeg_files.clone(),
+                    guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+                crate::flatpak::ResolvedFlatpakExtension {
+                    host_files: app_ext_files.clone(),
+                    guest_rel_dir: PathBuf::from("utils/compat"),
+                    mount_under_app: true,
+                    is_gl_dir: false,
+                },
+                crate::flatpak::ResolvedFlatpakExtension {
+                    host_files: gl32_files.clone(),
+                    guest_rel_dir: PathBuf::from("lib/i386-linux-gnu/GL"),
+                    mount_under_app: true,
+                    is_gl_dir: true,
+                },
+                crate::flatpak::ResolvedFlatpakExtension {
+                    host_files: gtk_theme_files.clone(),
+                    guest_rel_dir: PathBuf::from("share/runtime/share/themes/Adwaita-dark"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+            ],
             command: "spotify".to_string(),
             env: fp_env,
         };
@@ -2707,10 +2737,32 @@ mod tests {
         assert!(!ext_share.zero_cache);
         assert_eq!(
             spec.guest_config.flatpak_extensions,
-            vec![FlatpakExtensionMount {
-                tag: "fp_ext_0".to_string(),
-                guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
-            }]
+            vec![
+                FlatpakExtensionMount {
+                    tag: "fp_ext_0".to_string(),
+                    guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+                FlatpakExtensionMount {
+                    tag: "fp_ext_1".to_string(),
+                    guest_rel_dir: PathBuf::from("utils/compat"),
+                    mount_under_app: true,
+                    is_gl_dir: false,
+                },
+                FlatpakExtensionMount {
+                    tag: "fp_ext_2".to_string(),
+                    guest_rel_dir: PathBuf::from("lib/i386-linux-gnu/GL"),
+                    mount_under_app: true,
+                    is_gl_dir: true,
+                },
+                FlatpakExtensionMount {
+                    tag: "fp_ext_3".to_string(),
+                    guest_rel_dir: PathBuf::from("share/runtime/share/themes/Adwaita-dark"),
+                    mount_under_app: false,
+                    is_gl_dir: false,
+                },
+            ]
         );
 
         let host_usr_share = spec
