@@ -38,7 +38,7 @@ Run `microbox doctor` after installing to check required and optional prerequisi
   rustup target add x86_64-unknown-linux-musl
   ```
 - **GPU passthrough build dependencies:** `microbox-vmm` enables `gpu-virgl` (`krun/gpu-virglrenderer`) by default, which requires `virglrenderer` development headers (`virglrenderer-devel` on Fedora, `libvirglrenderer-dev` on Debian/Ubuntu, `virglrenderer` on Arch).
-  - For AMD DRM native-context (`--gpu-backend drm`), build `virglrenderer` 1.3.0 with `-Ddrm-renderers=amdgpu-experimental` using `./scripts/build-virglrenderer-drm.sh`.
+  - For AMD DRM native-context (`--gpu-backend drm`), run `./scripts/build-amdgpu-virtio.sh` to build the side-by-side host `virglrenderer` + patched guest `mesa` bundle (recommended; see [AMD DRM Native Context](#amd-drm-native-context-amdgpu-virtio)), or `./scripts/build-virglrenderer-drm.sh` to build host `virglrenderer` alone.
 
 ### Optional Feature Dependencies
 
@@ -49,6 +49,7 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
 - **Audio (`--audio`, `--microphone`):** PulseAudio / `pipewire-pulse` socket (`$PULSE_SERVER` or `$XDG_RUNTIME_DIR/pulse/native`)
 - **Camera & Screen-Cast (`--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
 - **Desktop Portals (`--file-chooser`, `--open-uri`):** `zenity`, `xdg-open`
+- **AMD DRM Native Context (`--gpu-backend drm`):** optional `amdgpu-virtio` bundle (`~/.local/share/microbox/amdgpu-virtio/`), built via `./scripts/build-amdgpu-virtio.sh` (checked on AMD hosts by `microbox doctor`)
 
 ## Building & Installing
 
@@ -72,6 +73,23 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
    ```bash
    microbox doctor
    ```
+
+### AMD DRM Native Context (`amdgpu-virtio`)
+
+On AMD GPUs, `microbox` supports zero-copy DRM native-context passthrough (`--gpu-backend drm`) using a side-by-side `amdgpu-virtio` bundle (`virglrenderer` with `amdgpu-experimental` + patched guest `mesa`):
+
+```bash
+./scripts/build-amdgpu-virtio.sh
+microbox doctor
+```
+
+Once installed into `~/.local/share/microbox/amdgpu-virtio/` (override location with `INSTALL_DIR` at build time or `MICROBOX_AMDGPU_VIRTIO_DIR` at runtime):
+
+- **Automatic `--gpu-backend drm`:** For GPU-enabled, non-Flatpak `host-filtered` profiles that do not explicitly set `--gpu-backend` / `gpu-backend`, `microbox` detects the host `amdgpu` render node and healthy bundle and automatically selects `drm`.
+- **Automatic host & guest wiring:** `microbox` prepends the bundle's `virglrenderer` to `microbox-vmm`'s `LD_LIBRARY_PATH`, mounts the guest Mesa directory read-only at `/opt/mesa-virtio`, and configures `LD_LIBRARY_PATH`, `LIBGL_DRIVERS_PATH`, `LIBVA_DRIVERS_PATH`, `GBM_BACKENDS_PATH`, `__EGL_VENDOR_LIBRARY_DIRS`, and `VK_DRIVER_FILES` (preserving explicit `-e`/`--env` overrides).
+- **Capabilities:** Non-Flatpak apps (such as `microbox run firefox`) automatically receive native `radeonsi` OpenGL, `radv` Vulkan, and full VA-API H.264/HEVC/VP9/AV1 hardware video decode and encode with zero extra flags.
+- **Flatpak & custom rootfs profiles:** Stay on `venus` under auto-default (because Flatpak runtimes ship their own `glibc`/`libLLVM`). Pass `--gpu-backend venus` anytime to force Venus.
+- **Safe fallback on distro upgrades:** Before booting, `microbox` checks bundle files and `ldd` linkage; if shared libraries are missing (e.g. after an LLVM upgrade), it prints a warning, skips the stale bundle, and falls back to `venus` under auto-default. Re-run `./scripts/build-amdgpu-virtio.sh` to refresh it.
 
 ## Quick Start
 
@@ -174,8 +192,8 @@ microbox doctor
 | `--desktop` | Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes, Xwayland) with host CPU/RAM defaults (enabled automatically for ad-hoc runs without `--cli`) |
 | `--cli` (`--headless`) | Disable the default desktop preset for ad-hoc runs and boot a minimal headless CLI sandbox (conflicts with `--desktop`) |
 | `--wayland` | Enable sandboxed Wayland display forwarding (`wp_security_context_v1` + virtio-gpu) |
-| `--gpu` | Enable GPU acceleration (virtio-gpu Venus + Zink by default; see `--gpu-backend`) |
-| `--gpu-backend <BACKEND>` | GPU acceleration backend: `venus` or `drm` |
+| `--gpu` | Enable GPU acceleration (see `--gpu-backend` for default backend selection) |
+| `--gpu-backend <BACKEND>` | GPU acceleration backend: `venus` or `drm` (auto-defaults to `drm` for non-Flatpak `host-filtered` runs when an AMD GPU and healthy `amdgpu-virtio` bundle are present; otherwise `venus`) |
 | `--clipboard <MODE>` | Clipboard and drag-and-drop policy: `focused-paste`, `bidirectional`, or `disabled` |
 | `--audio` | Enable sandboxed PulseAudio/PipeWire audio output forwarding over vsock |
 | `--microphone` | Allow microphone capture inside the sandbox (requires `--audio`) |
@@ -251,7 +269,7 @@ env {
 | `desktop` | Boolean | `#false` | Enables Wayland, GPU, audio, portals, user fonts/themes, Xwayland, and host CPU/RAM defaults |
 | `wayland` | Boolean | `#false` | Wayland display forwarding |
 | `gpu` | Boolean | `#false` | GPU acceleration |
-| `gpu-backend` | `"venus"` or `"drm"` | `"venus"` | Virtio-GPU backend |
+| `gpu-backend` | `"venus"` or `"drm"` | Auto (`"drm"` on AMD with `amdgpu-virtio` bundle; else `"venus"`) | Virtio-GPU backend; Flatpak and custom rootfs profiles stay on `"venus"` by default |
 | `clipboard` | `"focused-paste"`, `"bidirectional"`, `"disabled"` | `"focused-paste"` | Clipboard and DnD policy |
 | `audio` | Boolean | `#false` | PulseAudio/PipeWire output forwarding |
 | `microphone` | Boolean | `#false` | Requires `audio #true` |
