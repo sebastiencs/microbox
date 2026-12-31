@@ -657,12 +657,12 @@ pub fn run_supervisor(
     } else {
         None
     };
-    let pw_guard = match spec.pw_socket {
+    let (pw_guard, pw_handle) = match spec.pw_socket {
         Some(ref pw_sock) => {
-            let (guard, _pw_handle) = PwBridgeGuard::start(pw_sock)?;
-            Some(guard)
+            let (guard, handle) = PwBridgeGuard::start(pw_sock)?;
+            (Some(guard), Some(handle))
         }
-        None => None,
+        None => (None, None),
     };
     let (audio_rt, audio_listener) = match spec.vsock_audio_socket {
         Some(ref audio_sock) => {
@@ -710,6 +710,9 @@ pub fn run_supervisor(
                     notifications: spec.guest_config.notifications,
                     file_chooser: spec.guest_config.file_chooser,
                     grants_dir: spec.grants_dir.clone(),
+                    camera: spec.guest_config.camera,
+                    screen_cast: spec.guest_config.screen_cast,
+                    pw_handle,
                 },
             )?;
             (Some(rt), Some(listener))

@@ -97,6 +97,12 @@ pub struct PwBridgeHandle {
     store: Arc<Mutex<TokenStore>>,
 }
 
+impl std::fmt::Debug for PwBridgeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PwBridgeHandle").finish_non_exhaustive()
+    }
+}
+
 impl PwBridgeHandle {
     fn issue_token_inner(
         &self,
@@ -112,7 +118,6 @@ impl PwBridgeHandle {
 
     /// Registers a host-portal-scoped PipeWire remote FD under a fresh one-time 16-byte token.
     /// Actively reaps expired tokens first; returns Err if MAX_PENDING_PW_TOKENS is reached.
-    #[cfg_attr(not(test), allow(dead_code))] // consumed by portal_bridge in M13c
     pub fn issue_token(&self, remote_fd: OwnedFd) -> Result<[u8; PW_TOKEN_LEN], SupervisorError> {
         self.issue_token_inner(remote_fd, PW_TOKEN_TTL)
     }

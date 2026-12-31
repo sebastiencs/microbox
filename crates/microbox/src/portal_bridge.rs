@@ -25,6 +25,8 @@ use microbox_core::{
 use tema_dbus::blocking::BlockingClient;
 use tema_dbus::wire::{Message, Value};
 
+use crate::pw_bridge::PwBridgeHandle;
+use crate::pw_portal::PwPortalManager;
 use crate::supervisor::{SupervisorError, io_err};
 use crate::theme::{MAX_THEME_VALUE_LEN, extract_accent_color_rgb, sanitize_theme_value};
 
@@ -54,6 +56,9 @@ pub struct PortalBridgeConfig {
     pub notifications: bool,
     pub file_chooser: bool,
     pub grants_dir: Option<PathBuf>,
+    pub camera: bool,
+    pub screen_cast: bool,
+    pub pw_handle: Option<PwBridgeHandle>,
 }
 
 /// Validates that an `OpenUri` target is an `http://` or `https://` URL with a non-empty host,
@@ -1465,6 +1470,17 @@ impl Default for PortalBinaries {
     }
 }
 
+#[derive(Clone)]
+struct PortalConnContext {
+    cfg: PortalBridgeConfig,
+    bins: PortalBinaries,
+    stop: Arc<AtomicBool>,
+    pw_portal: Arc<PwPortalManager>,
+    active_relays: Arc<AtomicUsize>,
+    active_watchers: Arc<AtomicUsize>,
+    active_tray_bridges: Arc<AtomicUsize>,
+}
+
 /// Host-side desktop portal bridge runtime driven by `session_daemon`'s `tema-runner` loop.
 pub(crate) struct PortalBridgeRuntime {
     sock_path: PathBuf,
@@ -1472,6 +1488,7 @@ pub(crate) struct PortalBridgeRuntime {
     cfg: PortalBridgeConfig,
     bins: PortalBinaries,
     stop: Arc<AtomicBool>,
+    pw_portal: Arc<PwPortalManager>,
     active_conns: Arc<AtomicUsize>,
     active_relays: Arc<AtomicUsize>,
     active_watchers: Arc<AtomicUsize>,
@@ -1490,13 +1507,21 @@ impl PortalBridgeRuntime {
         } else {
             None
         };
+        let stop = Arc::new(AtomicBool::new(false));
+        let pw_portal = Arc::new(PwPortalManager::new(
+            cfg.camera,
+            cfg.screen_cast,
+            cfg.pw_handle.clone(),
+            Arc::clone(&stop),
+        ));
         Ok((
             Self {
                 sock_path: sock_path.to_path_buf(),
                 grants_dir,
                 cfg,
                 bins: PortalBinaries::default(),
-                stop: Arc::new(AtomicBool::new(false)),
+                stop,
+                pw_portal,
                 active_conns: Arc::new(AtomicUsize::new(0)),
                 active_relays: Arc::new(AtomicUsize::new(0)),
                 active_watchers: Arc::new(AtomicUsize::new(0)),
@@ -1514,25 +1539,20 @@ impl PortalBridgeRuntime {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         };
-        let conn_cfg = self.cfg.clone();
-        let conn_bins = self.bins.clone();
-        let conn_stop = Arc::clone(&self.stop);
-        let conn_relays = Arc::clone(&self.active_relays);
-        let conn_watchers = Arc::clone(&self.active_watchers);
-        let conn_tray_bridges = Arc::clone(&self.active_tray_bridges);
+        let ctx = PortalConnContext {
+            cfg: self.cfg.clone(),
+            bins: self.bins.clone(),
+            stop: Arc::clone(&self.stop),
+            pw_portal: Arc::clone(&self.pw_portal),
+            active_relays: Arc::clone(&self.active_relays),
+            active_watchers: Arc::clone(&self.active_watchers),
+            active_tray_bridges: Arc::clone(&self.active_tray_bridges),
+        };
         let _ = thread::Builder::new()
             .name("microbox-portal-conn".to_string())
             .spawn(move || {
                 let _guard = conn_guard;
-                handle_portal_connection(
-                    stream,
-                    &conn_cfg,
-                    &conn_bins,
-                    &conn_stop,
-                    &conn_relays,
-                    &conn_watchers,
-                    &conn_tray_bridges,
-                );
+                handle_portal_connection(stream, &ctx);
             });
     }
 }
@@ -1970,6 +1990,7 @@ fn handle_portal_request(
     cfg: &PortalBridgeConfig,
     bins: &PortalBinaries,
     stop: &Arc<AtomicBool>,
+    pw_portal: &PwPortalManager,
     active_watchers: &Arc<AtomicUsize>,
 ) -> PortalResponse {
     match req {
@@ -2276,16 +2297,23 @@ fn handle_portal_request(
         PortalRequest::OAuthResponse { .. } => {
             err_resp("unexpected oauth-response outside active OAuth relay")
         }
-        PortalRequest::CameraIsPresent
-        | PortalRequest::CameraAccess
-        | PortalRequest::CameraOpenPipeWireRemote
-        | PortalRequest::ScreenCastCapabilities
-        | PortalRequest::ScreenCastCreateSession
-        | PortalRequest::ScreenCastSelectSources { .. }
-        | PortalRequest::ScreenCastStart { .. }
-        | PortalRequest::ScreenCastOpenPipeWireRemote { .. }
-        | PortalRequest::ScreenCastCloseSession { .. } => {
-            err_resp("camera/screen-cast bridge not wired yet")
+        PortalRequest::CameraIsPresent => pw_portal.camera_is_present(),
+        PortalRequest::CameraAccess => pw_portal.camera_access(),
+        PortalRequest::CameraOpenPipeWireRemote => pw_portal.camera_open_pipewire_remote(),
+        PortalRequest::ScreenCastCapabilities => pw_portal.screen_cast_capabilities(),
+        PortalRequest::ScreenCastCreateSession => pw_portal.screen_cast_create_session(),
+        PortalRequest::ScreenCastSelectSources {
+            session_id,
+            types,
+            multiple,
+            cursor_mode,
+        } => pw_portal.screen_cast_select_sources(session_id, types, multiple, cursor_mode),
+        PortalRequest::ScreenCastStart { session_id } => pw_portal.screen_cast_start(session_id),
+        PortalRequest::ScreenCastOpenPipeWireRemote { session_id } => {
+            pw_portal.screen_cast_open_pipewire_remote(session_id)
+        }
+        PortalRequest::ScreenCastCloseSession { session_id } => {
+            pw_portal.screen_cast_close_session(session_id)
         }
     }
 }
@@ -2380,15 +2408,14 @@ fn handle_subscribe_settings(stream: &mut UnixStream, stop: &Arc<AtomicBool>) {
     }
 }
 
-fn handle_portal_connection(
-    mut stream: UnixStream,
-    cfg: &PortalBridgeConfig,
-    bins: &PortalBinaries,
-    stop: &Arc<AtomicBool>,
-    active_relays: &Arc<AtomicUsize>,
-    active_watchers: &Arc<AtomicUsize>,
-    active_tray_bridges: &Arc<AtomicUsize>,
-) {
+fn handle_portal_connection(mut stream: UnixStream, ctx: &PortalConnContext) {
+    let cfg = &ctx.cfg;
+    let bins = &ctx.bins;
+    let stop = &ctx.stop;
+    let pw_portal = &ctx.pw_portal;
+    let active_relays = &ctx.active_relays;
+    let active_watchers = &ctx.active_watchers;
+    let active_tray_bridges = &ctx.active_tray_bridges;
     loop {
         match read_json_frame::<_, PortalRequest>(&mut stream) {
             Ok(Some(PortalRequest::OpenUri {
@@ -2469,7 +2496,7 @@ fn handle_portal_connection(
                 break;
             }
             Ok(Some(req)) => {
-                let resp = handle_portal_request(req, cfg, bins, stop, active_watchers);
+                let resp = handle_portal_request(req, cfg, bins, stop, pw_portal, active_watchers);
                 if write_json_frame(&mut stream, &resp).is_err() {
                     break;
                 }
@@ -2521,6 +2548,12 @@ fn start_portal_bridge_with_bins(
     };
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
+    let pw_portal = Arc::new(PwPortalManager::new(
+        cfg.camera,
+        cfg.screen_cast,
+        cfg.pw_handle.clone(),
+        Arc::clone(&stop),
+    ));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_relays = Arc::new(AtomicUsize::new(0));
     let active_watchers = Arc::new(AtomicUsize::new(0));
@@ -2542,25 +2575,20 @@ fn start_portal_bridge_with_bins(
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         };
-                        let conn_cfg = cfg.clone();
-                        let conn_bins = bins.clone();
-                        let conn_stop = Arc::clone(&thread_stop);
-                        let conn_relays = Arc::clone(&active_relays);
-                        let conn_watchers = Arc::clone(&active_watchers);
-                        let conn_tray_bridges = Arc::clone(&active_tray_bridges);
+                        let ctx = PortalConnContext {
+                            cfg: cfg.clone(),
+                            bins: bins.clone(),
+                            stop: Arc::clone(&thread_stop),
+                            pw_portal: Arc::clone(&pw_portal),
+                            active_relays: Arc::clone(&active_relays),
+                            active_watchers: Arc::clone(&active_watchers),
+                            active_tray_bridges: Arc::clone(&active_tray_bridges),
+                        };
                         let _ = thread::Builder::new()
                             .name("microbox-portal-conn".to_string())
                             .spawn(move || {
                                 let _guard = conn_guard;
-                                handle_portal_connection(
-                                    stream,
-                                    &conn_cfg,
-                                    &conn_bins,
-                                    &conn_stop,
-                                    &conn_relays,
-                                    &conn_watchers,
-                                    &conn_tray_bridges,
-                                );
+                                handle_portal_connection(stream, &ctx);
                             });
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -2753,6 +2781,9 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 grants_dir: None,
+                camera: false,
+                screen_cast: false,
+                pw_handle: None,
             },
         )
         .expect("start disabled portal bridge");
@@ -2851,6 +2882,9 @@ mod tests {
                 notifications: true,
                 file_chooser: true,
                 grants_dir: Some(grants_dir.clone()),
+                camera: false,
+                screen_cast: false,
+                pw_handle: None,
             },
             PortalBinaries {
                 xdg_open: mock_xdg_open,
@@ -3080,22 +3114,28 @@ mod tests {
             notifications: false,
             file_chooser: false,
             grants_dir: None,
+            camera: false,
+            screen_cast: false,
+            pw_handle: None,
         };
         let bins = PortalBinaries::default();
         let server_stop = Arc::clone(&stop);
+        let server_pw_portal =
+            PwPortalManager::new(false, false, None, Arc::clone(&server_stop));
         let server_active = Arc::clone(&active);
         let server_watchers = Arc::new(AtomicUsize::new(0));
         let server_tray_bridges = Arc::new(AtomicUsize::new(0));
+        let ctx = PortalConnContext {
+            cfg,
+            bins,
+            stop: server_stop,
+            pw_portal: Arc::new(server_pw_portal),
+            active_relays: server_active,
+            active_watchers: server_watchers,
+            active_tray_bridges: server_tray_bridges,
+        };
         let server_thread = thread::spawn(move || {
-            handle_portal_connection(
-                server,
-                &cfg,
-                &bins,
-                &server_stop,
-                &server_active,
-                &server_watchers,
-                &server_tray_bridges,
-            );
+            handle_portal_connection(server, &ctx);
         });
 
         let resp = roundtrip_portal(
@@ -3465,6 +3505,9 @@ mod tests {
             notifications: false,
             file_chooser: true,
             grants_dir: Some(grants_dir.clone()),
+            camera: false,
+            screen_cast: false,
+            pw_handle: None,
         };
         let bins = PortalBinaries {
             xdg_open: PathBuf::from("/bin/false"),
@@ -3473,6 +3516,7 @@ mod tests {
             prefer_dbus: false,
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let pw_portal = PwPortalManager::new(false, false, None, Arc::clone(&stop));
         let active_watchers = Arc::new(AtomicUsize::new(0));
 
         let resp = handle_portal_request(
@@ -3486,6 +3530,7 @@ mod tests {
             &cfg,
             &bins,
             &stop,
+            &pw_portal,
             &active_watchers,
         );
         let staged_name = match resp {
@@ -3988,6 +4033,9 @@ mod tests {
             notifications: false,
             file_chooser: true,
             grants_dir: Some(grants_dir.clone()),
+            camera: false,
+            screen_cast: false,
+            pw_handle: None,
         };
         let bins = PortalBinaries {
             xdg_open: PathBuf::from("/bin/false"),
@@ -3996,6 +4044,7 @@ mod tests {
             prefer_dbus: false,
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let pw_portal = PwPortalManager::new(false, false, None, Arc::clone(&stop));
         let active_watchers = Arc::new(AtomicUsize::new(0));
 
         let resp = handle_portal_request(
@@ -4009,6 +4058,7 @@ mod tests {
             &cfg,
             &bins,
             &stop,
+            &pw_portal,
             &active_watchers,
         );
         let staged_name = match resp {
