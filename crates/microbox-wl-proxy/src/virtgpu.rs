@@ -30,6 +30,7 @@ pub const CROSS_DOMAIN_ID_TYPE_READ_PIPE: u32 = 3;
 pub const CROSS_DOMAIN_ID_TYPE_WRITE_PIPE: u32 = 4;
 pub const CROSS_DOMAIN_PIPE_READ_START: u32 = 0x8000_0000;
 pub const CROSS_DOMAIN_MAX_IDENTIFIERS: usize = 28;
+pub const VIRTGPU_PARAM_BLOB_ALIGNMENT: u64 = 9;
 pub const CROSS_DOMAIN_DEFAULT_BUFFER_SIZE: usize = 4096;
 pub const CROSS_DOMAIN_MAX_SEND_RECV_SIZE: usize =
     CROSS_DOMAIN_DEFAULT_BUFFER_SIZE - size_of::<CrossDomainSendReceive>();
@@ -58,6 +59,8 @@ const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = iowr::<DrmPrimeHandle>(DRM_IOCTL_BASE,
 const DRM_IOCTL_VIRTGPU_MAP: u32 = iowr::<DrmVirtgpuMap>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x01);
 const DRM_IOCTL_VIRTGPU_EXECBUFFER: u32 =
     iowr::<DrmVirtgpuExecbuffer>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x02);
+const DRM_IOCTL_VIRTGPU_GETPARAM: u32 =
+    iowr::<DrmVirtgpuGetParam>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x03);
 const DRM_IOCTL_VIRTGPU_RESOURCE_INFO: u32 =
     iowr::<DrmVirtgpuResourceInfo>(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x05);
 const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB: u32 =
@@ -88,6 +91,13 @@ pub struct DrmVirtgpuExecbuffer {
     pub num_out_syncobjs: u32,
     pub in_syncobjs: u64,
     pub out_syncobjs: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrmVirtgpuGetParam {
+    pub param: u64,
+    pub value: u64,
 }
 
 #[repr(C)]
@@ -197,16 +207,47 @@ pub struct CrossDomainReadWrite {
     pub pad: u32,
 }
 
-fn page_align(size: usize) -> io::Result<usize> {
+fn guest_page_size() -> usize {
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(raw)
+        .ok()
+        .filter(|&ps| ps.is_power_of_two() && ps >= 4096)
+        .unwrap_or(4096)
+}
+
+fn align_to(size: usize, alignment: usize) -> io::Result<usize> {
     if size == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "blob size must be non-zero",
         ));
     }
-    size.checked_add(4095)
-        .map(|n| n & !4095)
+    let align = if alignment.is_power_of_two() && alignment >= 4096 {
+        alignment
+    } else {
+        4096
+    };
+    let mask = align - 1;
+    size.checked_add(mask)
+        .map(|n| n & !mask)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blob size overflow"))
+}
+
+fn query_blob_alignment(raw_fd: RawFd) -> usize {
+    let page_size = guest_page_size();
+    let mut value: u64 = 0;
+    let mut req = DrmVirtgpuGetParam {
+        param: VIRTGPU_PARAM_BLOB_ALIGNMENT,
+        value: (&mut value as *mut u64) as u64,
+    };
+    if unsafe { drm_ioctl(raw_fd, DRM_IOCTL_VIRTGPU_GETPARAM, &mut req) }.is_ok()
+        && let Ok(align) = usize::try_from(value)
+        && align.is_power_of_two()
+        && align >= 4096
+    {
+        return align.max(page_size);
+    }
+    page_size
 }
 
 unsafe fn drm_ioctl<T>(fd: RawFd, req: u32, arg: &mut T) -> io::Result<()> {
@@ -325,9 +366,11 @@ pub enum CrossDomainEvent {
 
 pub struct CrossDomainContext {
     drm_fd: Arc<OwnedFd>,
+    blob_alignment: usize,
     query_ring_bo: u32,
     channel_ring_bo: u32,
     channel_ring_ptr: *mut u8,
+    channel_ring_len: usize,
 }
 
 impl CrossDomainContext {
@@ -366,17 +409,22 @@ impl CrossDomainContext {
         };
         unsafe { drm_ioctl(raw_fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &mut ctx_init)? };
 
+        let blob_alignment = query_blob_alignment(raw_fd);
+        let ring_size = align_to(CROSS_DOMAIN_DEFAULT_BUFFER_SIZE, blob_alignment)?;
+
         let mut ctx = Self {
             drm_fd,
+            blob_alignment,
             query_ring_bo: 0,
             channel_ring_bo: 0,
             channel_ring_ptr: ptr::null_mut(),
+            channel_ring_len: ring_size,
         };
 
         let mut query_blob = DrmVirtgpuResourceCreateBlob {
             blob_mem: VIRTGPU_BLOB_MEM_GUEST,
             blob_flags: VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
-            size: CROSS_DOMAIN_DEFAULT_BUFFER_SIZE as u64,
+            size: ring_size as u64,
             ..Default::default()
         };
         unsafe {
@@ -391,7 +439,7 @@ impl CrossDomainContext {
         let mut channel_blob = DrmVirtgpuResourceCreateBlob {
             blob_mem: VIRTGPU_BLOB_MEM_GUEST,
             blob_flags: VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
-            size: CROSS_DOMAIN_DEFAULT_BUFFER_SIZE as u64,
+            size: ring_size as u64,
             ..Default::default()
         };
         unsafe {
@@ -406,7 +454,7 @@ impl CrossDomainContext {
         ctx.channel_ring_ptr = drm_map_and_mmap(
             raw_fd,
             ctx.channel_ring_bo,
-            CROSS_DOMAIN_DEFAULT_BUFFER_SIZE,
+            ring_size,
             libc::PROT_READ | libc::PROT_WRITE,
         )?;
 
@@ -476,7 +524,7 @@ impl CrossDomainContext {
     }
 
     pub fn create_host_shm_blob(&self, size: usize) -> io::Result<HostBlob> {
-        let mapped_len = page_align(size)?;
+        let mapped_len = align_to(size, self.blob_alignment)?;
         let raw_fd = self.drm_fd.as_raw_fd();
         let mut req = DrmVirtgpuResourceCreateBlob {
             blob_mem: VIRTGPU_BLOB_MEM_HOST3D,
@@ -510,7 +558,7 @@ impl CrossDomainContext {
     }
 
     pub fn import_host_blob(&self, item_id: u32, size: usize) -> io::Result<HostBlob> {
-        let mapped_len = page_align(size)?;
+        let mapped_len = align_to(size, self.blob_alignment)?;
         let raw_fd = self.drm_fd.as_raw_fd();
         let mut req = DrmVirtgpuResourceCreateBlob {
             blob_mem: VIRTGPU_BLOB_MEM_HOST3D,
@@ -851,7 +899,7 @@ impl Drop for CrossDomainContext {
             unsafe {
                 libc::munmap(
                     self.channel_ring_ptr.cast::<libc::c_void>(),
-                    CROSS_DOMAIN_DEFAULT_BUFFER_SIZE,
+                    self.channel_ring_len,
                 );
             }
         }
@@ -863,6 +911,24 @@ impl Drop for CrossDomainContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_to_handles_4k_and_16k_blob_alignments() {
+        assert_eq!(align_to(1, 4096).unwrap(), 4096);
+        assert_eq!(align_to(4096, 4096).unwrap(), 4096);
+        assert_eq!(align_to(4096, 16384).unwrap(), 16384);
+        assert_eq!(align_to(16385, 16384).unwrap(), 32768);
+        assert_eq!(align_to(1, 65536).unwrap(), 65536);
+        assert_eq!(align_to(1, 0).unwrap(), 4096);
+        assert_eq!(align_to(1, 12288).unwrap(), 4096);
+        assert!(align_to(0, 16384).is_err());
+        assert!(align_to(usize::MAX, 16384).is_err());
+        assert_eq!(size_of::<DrmVirtgpuGetParam>(), 16);
+        assert_eq!(
+            DRM_IOCTL_VIRTGPU_GETPARAM,
+            ioc(IOC_READ | IOC_WRITE, b'd', 0x43, 16)
+        );
+    }
 
     #[test]
     fn cross_domain_struct_sizes_match_rutabaga_abi() {

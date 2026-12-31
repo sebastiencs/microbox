@@ -45,12 +45,22 @@ pub fn detect_ssl_cert_dir_in(root: &Path) -> Option<&'static str> {
         .copied()
         .find(|candidate| root.join(candidate.trim_start_matches('/')).is_dir())
 }
+#[cfg(target_arch = "aarch64")]
+const FLATPAK_VENUS_VK_ICD: &str =
+    "/usr/lib/aarch64-linux-gnu/GL/default/vulkan/icd.d/virtio_icd.aarch64.json";
+#[cfg(not(target_arch = "aarch64"))]
 const FLATPAK_VENUS_VK_ICD: &str =
     "/usr/lib/x86_64-linux-gnu/GL/default/vulkan/icd.d/virtio_icd.x86_64.json";
 const FLATPAK_FONTS_DIR: &str = "/usr/etc/fonts";
+#[cfg(target_arch = "aarch64")]
+const FLATPAK_GL_PARENT: &str = "/usr/lib/aarch64-linux-gnu/GL";
+#[cfg(not(target_arch = "aarch64"))]
 const FLATPAK_GL_PARENT: &str = "/usr/lib/x86_64-linux-gnu/GL";
 
 pub(crate) const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+#[cfg(target_arch = "aarch64")]
+pub(crate) const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.aarch64.json";
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) const VENUS_VK_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json";
 const DEFAULT_TERM: &str = "xterm-256color";
 

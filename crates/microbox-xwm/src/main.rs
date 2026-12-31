@@ -925,7 +925,15 @@ struct XwaylandLaunch {
     clear_ld_library_path: bool,
 }
 
+#[cfg(target_arch = "aarch64")]
+const HOST_USR_LIB_DIRS: &[&str] = &["lib/aarch64-linux-gnu", "lib64", "lib"];
+#[cfg(not(target_arch = "aarch64"))]
 const HOST_USR_LIB_DIRS: &[&str] = &["lib/x86_64-linux-gnu", "lib64", "lib"];
+
+#[cfg(target_arch = "aarch64")]
+const HOST_LD_SO: &str = "ld-linux-aarch64.so.1";
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_LD_SO: &str = "ld-linux-x86-64.so.2";
 
 fn join_existing_host_usr_subdirs(
     host_usr: &Path,
@@ -963,7 +971,7 @@ fn resolve_xwayland_launch(
     let host_xwayland = host_usr.join("bin/Xwayland");
     let host_ld = HOST_USR_LIB_DIRS.iter().find_map(|dir| {
         let lib_dir = host_usr.join(dir);
-        let ld_so = lib_dir.join("ld-linux-x86-64.so.2");
+        let ld_so = lib_dir.join(HOST_LD_SO);
         ld_so.is_file().then_some((lib_dir, ld_so))
     });
     if host_xwayland.is_file()
@@ -1407,7 +1415,7 @@ mod tests {
 
         let native_bin = native_dir.join("Xwayland");
         let host_xwayland = host_usr.join("bin/Xwayland");
-        let host_ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
+        let host_ld_so = host_usr.join("lib64").join(HOST_LD_SO);
         let host_virtio = host_usr.join("lib64/libvulkan_virtio.so");
 
         // 1. Neither native nor host_usr exists -> falls back to native path for NotFound on spawn.
@@ -1510,14 +1518,14 @@ mod tests {
         let host_usr = base.join("host-usr");
         let runtime_dir = base.join("runtime");
 
-        let multiarch = host_usr.join("lib/x86_64-linux-gnu");
+        let multiarch = host_usr.join(HOST_USR_LIB_DIRS[0]);
         fs::create_dir_all(host_usr.join("bin")).unwrap();
         fs::create_dir_all(multiarch.join("dri")).unwrap();
         fs::create_dir_all(multiarch.join("gbm")).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
 
         let host_xwayland = host_usr.join("bin/Xwayland");
-        let host_ld_so = multiarch.join("ld-linux-x86-64.so.2");
+        let host_ld_so = multiarch.join(HOST_LD_SO);
         let host_virtio = multiarch.join("libvulkan_virtio.so");
         fs::write(&host_xwayland, b"").unwrap();
         fs::write(&host_ld_so, b"").unwrap();

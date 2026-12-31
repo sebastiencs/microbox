@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 BINDIR="$PREFIX/bin"
-MUSL_TARGET="${MUSL_TARGET:-x86_64-unknown-linux-musl}"
+MUSL_TARGET="${MUSL_TARGET:-$(uname -m)-unknown-linux-musl}"
 unset CARGO_TARGET_DIR
 
 cd "$REPO_ROOT"

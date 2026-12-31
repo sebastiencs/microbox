@@ -772,7 +772,15 @@ fn spawn_guest_wayland_proxy(
     .map(Some)
 }
 
+#[cfg(target_arch = "aarch64")]
+const HOST_USR_LIB_DIRS: &[&str] = &["lib/aarch64-linux-gnu", "lib64", "lib"];
+#[cfg(not(target_arch = "aarch64"))]
 const HOST_USR_LIB_DIRS: &[&str] = &["lib/x86_64-linux-gnu", "lib64", "lib"];
+
+#[cfg(target_arch = "aarch64")]
+const HOST_LD_SO: &str = "ld-linux-aarch64.so.1";
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_LD_SO: &str = "ld-linux-x86-64.so.2";
 
 fn resolve_host_usr_daemon_cmd(
     native_bin: &Path,
@@ -788,7 +796,7 @@ fn resolve_host_usr_daemon_cmd(
     }
     let ld_so = HOST_USR_LIB_DIRS
         .iter()
-        .map(|dir| host_usr.join(dir).join("ld-linux-x86-64.so.2"))
+        .map(|dir| host_usr.join(dir).join(HOST_LD_SO))
         .find(|p| p.is_file())?;
     let lib_path = HOST_USR_LIB_DIRS
         .iter()
@@ -1937,7 +1945,7 @@ mod tests {
         let native_bin = dir.join("native/usr/bin/dbus-daemon");
         let host_usr = dir.join("host-usr");
         let host_bin = host_usr.join("bin/dbus-daemon");
-        let host_ld = host_usr.join("lib64/ld-linux-x86-64.so.2");
+        let host_ld = host_usr.join("lib64").join(HOST_LD_SO);
 
         // Neither native nor host_usr exists -> None.
         assert_eq!(
@@ -1988,7 +1996,7 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
 
-        // Debian layout (`lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`).
+        // Debian multiarch layout (`lib/<arch>-linux-gnu/<HOST_LD_SO>`).
         let deb_dir = std::env::temp_dir().join(format!(
             "microbox-host-usr-daemon-deb-test-{}",
             std::process::id()
@@ -1997,7 +2005,7 @@ mod tests {
         let deb_native = deb_dir.join("native/usr/bin/dbus-daemon");
         let deb_host_usr = deb_dir.join("host-usr");
         let deb_host_bin = deb_host_usr.join("bin/dbus-daemon");
-        let deb_host_ld = deb_host_usr.join("lib/x86_64-linux-gnu/ld-linux-x86-64.so.2");
+        let deb_host_ld = deb_host_usr.join(HOST_USR_LIB_DIRS[0]).join(HOST_LD_SO);
         fs::create_dir_all(deb_host_bin.parent().unwrap()).expect("create deb host bin dir");
         fs::create_dir_all(deb_host_ld.parent().unwrap()).expect("create deb host lib dir");
         fs::write(&deb_host_bin, b"").expect("write deb host bin");
@@ -2010,7 +2018,7 @@ mod tests {
                     "--library-path".to_string(),
                     format!(
                         "{}:{}",
-                        deb_host_usr.join("lib/x86_64-linux-gnu").display(),
+                        deb_host_usr.join(HOST_USR_LIB_DIRS[0]).display(),
                         deb_host_usr.join("lib").display(),
                     ),
                     deb_host_bin.to_string_lossy().into_owned(),
@@ -2019,7 +2027,7 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&deb_dir);
 
-        // Arch layout (`lib/ld-linux-x86-64.so.2`).
+        // Arch layout (`lib/<HOST_LD_SO>`).
         let arch_dir = std::env::temp_dir().join(format!(
             "microbox-host-usr-daemon-arch-test-{}",
             std::process::id()
@@ -2028,7 +2036,7 @@ mod tests {
         let arch_native = arch_dir.join("native/usr/bin/dbus-daemon");
         let arch_host_usr = arch_dir.join("host-usr");
         let arch_host_bin = arch_host_usr.join("bin/dbus-daemon");
-        let arch_host_ld = arch_host_usr.join("lib/ld-linux-x86-64.so.2");
+        let arch_host_ld = arch_host_usr.join("lib").join(HOST_LD_SO);
         fs::create_dir_all(arch_host_bin.parent().unwrap()).expect("create arch host bin dir");
         fs::create_dir_all(arch_host_ld.parent().unwrap()).expect("create arch host lib dir");
         fs::write(&arch_host_bin, b"").expect("write arch host bin");
