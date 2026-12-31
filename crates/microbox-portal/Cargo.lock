@@ -230,6 +230,7 @@ dependencies = [
  "cbc",
  "getrandom",
  "hkdf",
+ "libc",
  "microbox-core",
  "num-bigint",
  "serde",

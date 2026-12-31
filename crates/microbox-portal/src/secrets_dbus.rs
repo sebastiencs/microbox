@@ -1382,6 +1382,7 @@ mod tests {
                     portal_notifications: BTreeMap::new(),
                     secrets: Some(rt),
                     tray: crate::tray_guest::GuestTrayState::new_inert(),
+                    pw_portal: crate::pw_portal_guest::GuestPwPortalState::new(None),
                 };
 
                 let callbacks = DbusCallbacks {
