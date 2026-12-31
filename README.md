@@ -103,11 +103,16 @@ microbox run dev --cli -- bash
 
 `--cli` (alias `--headless`) disables the ad-hoc desktop preset so you get a lightweight headless microVM with full interactive TTY support.
 
-### Run an AppImage with Custom Env and GPU Disabled
+### Run an AppImage
 
 ```bash
+microbox run ./MyApp.AppImage
+# Pass arguments to the AppImage or customize the sandbox:
+microbox run ./MyApp.AppImage -- --no-sandbox
 microbox run app --env FOO=bar --no-gpu -- ./app.AppImage
 ```
+
+Passing a `.AppImage` path directly derives a profile name from its filename and mounts **only** that single AppImage read-only at `/opt/microbox-appimage/<file>`.
 
 ### Manage Running Session VMs
 

@@ -21,6 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,13 +31,14 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use microbox_core::{
-    ClipboardPolicy, ExplicitProfileFields, GpuBackend, NetworkMode, Profile, ProfileError,
-    RootfsMode, SANDBOX_HOME, SessionInfo, VmmLaunchSpec, apply_desktop_preset, default_home_dir,
-    default_profile_path, default_runtime_dir, default_state_dir, parse_mount_arg,
-    parse_profile_kdl_with_explicit, profile_audio_path, profile_grants_dir, profile_log_path,
-    profile_passt_path, profile_portal_path, profile_proxy_path, profile_pw_path,
-    profile_socket_path, profile_vsock_path, profile_wayland_path, validate_flatpak_app_id,
-    validate_normalized_abs_path, validate_profile, validate_profile_name,
+    ClipboardPolicy, ExplicitProfileFields, GpuBackend, MountAccess, MountSpec, NetworkMode,
+    Profile, ProfileError, RootfsMode, SANDBOX_HOME, SessionInfo, VmmLaunchSpec,
+    apply_desktop_preset, default_home_dir, default_profile_path, default_runtime_dir,
+    default_state_dir, parse_mount_arg, parse_profile_kdl_with_explicit, profile_audio_path,
+    profile_grants_dir, profile_log_path, profile_passt_path, profile_portal_path,
+    profile_proxy_path, profile_pw_path, profile_socket_path, profile_vsock_path,
+    profile_wayland_path, validate_flatpak_app_id, validate_normalized_abs_path, validate_profile,
+    validate_profile_name,
 };
 
 use crate::session_client::{
@@ -50,6 +52,7 @@ use crate::supervisor::{
 };
 
 const SUPERVISOR_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const GUEST_APPIMAGE_MOUNT_DIR: &str = "/opt/microbox-appimage";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -526,6 +529,144 @@ fn resolve_binary(
     )
 }
 
+fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, SupervisorError> {
+    if !raw.to_ascii_lowercase().ends_with(".appimage") {
+        return Ok(None);
+    }
+
+    let path = Path::new(raw);
+    let canonical_path = fs::canonicalize(path)
+        .map_err(|e| io_err(format!("resolve AppImage `{}`", path.display()), e))?;
+    let meta = fs::metadata(&canonical_path)
+        .map_err(|e| io_err(format!("stat AppImage `{}`", canonical_path.display()), e))?;
+    if !meta.file_type().is_file() {
+        return Err(SupervisorError::Protocol(format!(
+            "AppImage path `{}` is not a regular file",
+            canonical_path.display()
+        )));
+    }
+
+    let filename = canonical_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('/'))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            SupervisorError::Protocol(format!(
+                "invalid AppImage filename in `{}`",
+                canonical_path.display()
+            ))
+        })?;
+
+    let stem = if filename.len() >= ".appimage".len()
+        && filename.as_bytes()[filename.len() - ".appimage".len()..]
+            .eq_ignore_ascii_case(b".appimage")
+    {
+        &filename[..filename.len() - ".appimage".len()]
+    } else {
+        filename.as_str()
+    };
+
+    let mut profile_name: String = stem
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase()
+                || lower.is_ascii_digit()
+                || matches!(lower, '.' | '_' | '-')
+            {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches(|c| c == '.' || c == '-')
+        .to_string();
+
+    if profile_name.len() > 64 {
+        profile_name.truncate(64);
+        profile_name = profile_name.trim_matches(|c| c == '.' || c == '-').to_string();
+    }
+    if profile_name.is_empty() || profile_name == "." || profile_name == ".." {
+        profile_name = "appimage".to_string();
+    }
+    validate_profile_name(&profile_name)?;
+
+    Ok(Some((profile_name, canonical_path, filename)))
+}
+
+fn stage_single_appimage(
+    state_dir: &Path,
+    host_appimage: &Path,
+    filename: &str,
+) -> Result<PathBuf, SupervisorError> {
+    let stage_dir = state_dir.join("appimage");
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| io_err(format!("create AppImage stage dir `{}`", stage_dir.display()), e))?;
+    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        io_err(
+            format!("chmod AppImage stage dir `{}`", stage_dir.display()),
+            e,
+        )
+    })?;
+
+    for entry in fs::read_dir(&stage_dir)
+        .map_err(|e| io_err(format!("read AppImage stage dir `{}`", stage_dir.display()), e))?
+    {
+        let entry = entry.map_err(|e| {
+            io_err(
+                format!("read AppImage stage entry in `{}`", stage_dir.display()),
+                e,
+            )
+        })?;
+        let entry_path = entry.path();
+        let ft = entry.file_type().map_err(|e| {
+            io_err(
+                format!("stat AppImage stage entry `{}`", entry_path.display()),
+                e,
+            )
+        })?;
+        if ft.is_dir() {
+            fs::remove_dir_all(&entry_path).map_err(|e| {
+                io_err(
+                    format!("remove stale AppImage stage dir `{}`", entry_path.display()),
+                    e,
+                )
+            })?;
+        } else {
+            fs::remove_file(&entry_path).map_err(|e| {
+                io_err(
+                    format!("remove stale AppImage stage file `{}`", entry_path.display()),
+                    e,
+                )
+            })?;
+        }
+    }
+
+    let dest = stage_dir.join(filename);
+    let host_meta = fs::metadata(host_appimage)
+        .map_err(|e| io_err(format!("stat AppImage `{}`", host_appimage.display()), e))?;
+    let mode = host_meta.permissions().mode();
+    let linked = (mode & 0o500 == 0o500) && fs::hard_link(host_appimage, &dest).is_ok();
+    if !linked {
+        fs::copy(host_appimage, &dest).map_err(|e| {
+            io_err(
+                format!(
+                    "copy AppImage `{}` to `{}`",
+                    host_appimage.display(),
+                    dest.display()
+                ),
+                e,
+            )
+        })?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .map_err(|e| io_err(format!("chmod staged AppImage `{}`", dest.display()), e))?;
+    }
+
+    Ok(stage_dir)
+}
+
 fn load_or_synthesize_profile(
     args: &RunArgs,
 ) -> Result<(Profile, ExplicitProfileFields, bool), SupervisorError> {
@@ -555,6 +696,7 @@ fn resolve_run_profile_defaults(
     from_kdl: bool,
     args: &RunArgs,
     auto_detected_flatpak: bool,
+    appimage_filename: Option<&str>,
 ) -> Result<Vec<PathBuf>, SupervisorError> {
     if !from_kdl
         && args.flatpak.is_none()
@@ -643,10 +785,25 @@ fn resolve_run_profile_defaults(
     if let Some(ref flatpak) = args.flatpak {
         profile.flatpak = Some(flatpak.clone());
     }
+    if appimage_filename.is_some() && profile.flatpak.is_some() {
+        return Err(SupervisorError::Protocol(
+            "direct .AppImage launch cannot be combined with Flatpak".to_string(),
+        ));
+    }
+
+    let guest_appimage_exe =
+        appimage_filename.map(|filename| format!("{GUEST_APPIMAGE_MOUNT_DIR}/{filename}"));
 
     let mut files_to_stage = args.grants.clone();
     if args.stage_files {
         files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
+        if let Some(exe) = guest_appimage_exe {
+            profile.command = vec![exe];
+        }
+    } else if let Some(exe) = guest_appimage_exe {
+        profile.command = std::iter::once(exe)
+            .chain(args.cmd.iter().cloned())
+            .collect();
     } else if !args.cmd.is_empty() {
         profile.command = args.cmd.clone();
     }
@@ -942,7 +1099,7 @@ fn apply_negation_flags(profile: &mut Profile, args: &RunArgs) {
     }
 }
 
-fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
+fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
     let passed_boot_overrides = args.desktop
         || args.cli
         || args.flatpak.is_some()
@@ -979,10 +1136,19 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.no_camera
         || args.no_screen_cast
         || args.no_allow_lan;
+    let appimage_launch =
+        if let Some((derived_profile, host_path, filename)) = detect_appimage_arg(&args.profile)? {
+            args.profile = derived_profile;
+            Some((host_path, filename))
+        } else {
+            None
+        };
+
     let (mut profile, explicit, from_kdl) = load_or_synthesize_profile(&args)?;
     let auto_detected_flatpak = !from_kdl
         && args.flatpak.is_none()
         && profile.flatpak.is_none()
+        && appimage_launch.is_none()
         && flatpak::is_installed_flatpak(&profile.name);
     let files_to_stage = resolve_run_profile_defaults(
         &mut profile,
@@ -990,6 +1156,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         from_kdl,
         &args,
         auto_detected_flatpak,
+        appimage_launch.as_ref().map(|(_, f)| f.as_str()),
     )?;
 
     let mut resolved_flatpak = None;
@@ -1073,6 +1240,20 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         source: e,
     })?;
     let state_dir = default_state_dir(&profile.name)?;
+    if let Some((host_path, filename)) = appimage_launch {
+        let stage_dir = stage_single_appimage(&state_dir, &host_path, &filename)?;
+        if !profile
+            .mounts
+            .iter()
+            .any(|m| m.guest == Path::new(GUEST_APPIMAGE_MOUNT_DIR))
+        {
+            profile.mounts.push(MountSpec {
+                host: stage_dir,
+                guest: PathBuf::from(GUEST_APPIMAGE_MOUNT_DIR),
+                access: MountAccess::Ro,
+            });
+        }
+    }
     let machine_id = ensure_machine_id(&state_dir)?;
     let host_etc = probe_host_etc();
     let host_tz = probe_host_timezone_link();
@@ -2064,6 +2245,7 @@ mod tests {
             false,
             &firefox_args,
             false,
+            None,
         )
         .expect("resolve ad-hoc firefox");
         assert!(staged.is_empty());
@@ -2090,6 +2272,7 @@ mod tests {
             false,
             &cli_args,
             false,
+            None,
         )
         .expect("resolve ad-hoc --cli");
         finalize_run_profile_command(&mut cli_profile, false, cli_args.stage_files);
@@ -2113,6 +2296,7 @@ mod tests {
             false,
             &fp_args,
             true,
+            None,
         )
         .expect("resolve ad-hoc flatpak");
         assert!(fp_profile.wayland);
@@ -2137,6 +2321,7 @@ mod tests {
             true,
             &kdl_args,
             true,
+            None,
         )
         .expect("resolve existing KDL profile");
         finalize_run_profile_command(&mut kdl_profile, true, kdl_args.stage_files);
@@ -2153,10 +2338,157 @@ mod tests {
             true,
             &kdl_args,
             false,
+            None,
         )
         .expect("resolve empty KDL profile");
         finalize_run_profile_command(&mut empty_kdl_profile, true, kdl_args.stage_files);
         assert!(empty_kdl_profile.command.is_empty());
         assert!(validate_profile(&empty_kdl_profile).is_err());
+
+        // 6. Direct AppImage launch sets /opt/microbox-appimage/<file> + trailing args and rejects Flatpak.
+        let Cli {
+            command: Commands::Run(appimage_args),
+        } = Cli::try_parse_from(["microbox", "run", "myapp", "--", "--no-sandbox"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut appimage_profile = Profile::with_defaults(&appimage_args.profile);
+        resolve_run_profile_defaults(
+            &mut appimage_profile,
+            ExplicitProfileFields::default(),
+            false,
+            &appimage_args,
+            false,
+            Some("MyApp.AppImage"),
+        )
+        .expect("resolve direct AppImage");
+        assert!(appimage_profile.wayland);
+        assert_eq!(
+            appimage_profile.command,
+            vec!["/opt/microbox-appimage/MyApp.AppImage", "--no-sandbox"]
+        );
+
+        let Cli {
+            command: Commands::Run(appimage_fp_args),
+        } = Cli::try_parse_from(["microbox", "run", "myapp", "--flatpak", "com.example.App"])
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut appimage_fp_profile = Profile::with_defaults(&appimage_fp_args.profile);
+        assert!(
+            resolve_run_profile_defaults(
+                &mut appimage_fp_profile,
+                ExplicitProfileFields::default(),
+                false,
+                &appimage_fp_args,
+                false,
+                Some("MyApp.AppImage"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn detect_appimage_arg_derives_profile_and_rejects_missing() {
+        assert_eq!(
+            detect_appimage_arg("firefox").expect("non-appimage name"),
+            None
+        );
+        assert_eq!(
+            detect_appimage_arg("com.spotify.Client").expect("flatpak id"),
+            None
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-detect-appimage-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let appimage_path = root.join("My Cool App-1.2.AppImage");
+        fs::write(&appimage_path, b"appimage-bytes").unwrap();
+
+        let detected = detect_appimage_arg(appimage_path.to_str().unwrap())
+            .expect("detect existing AppImage")
+            .expect("expected Some for .AppImage");
+        assert_eq!(detected.0, "my-cool-app-1.2");
+        assert_eq!(detected.1, fs::canonicalize(&appimage_path).unwrap());
+        assert_eq!(detected.2, "My Cool App-1.2.AppImage");
+
+        let missing_path = root.join("Missing.AppImage");
+        assert!(
+            detect_appimage_arg(missing_path.to_str().unwrap()).is_err(),
+            "missing AppImage must error"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_single_appimage_isolates_file_and_sets_exec_bit() {
+        use std::os::unix::fs::MetadataExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-stage-appimage-{}-{nanos}",
+            std::process::id()
+        ));
+        let host_dir = root.join("host");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&host_dir).unwrap();
+
+        // Pre-populate stage_dir with stale file and directory.
+        let stage_dir_pre = state_dir.join("appimage");
+        fs::create_dir_all(stage_dir_pre.join("stale-dir")).unwrap();
+        fs::write(stage_dir_pre.join("stale-dir/nested.txt"), b"old").unwrap();
+        fs::write(stage_dir_pre.join("old.AppImage"), b"old").unwrap();
+
+        // 1. Executable host AppImage is hardlinked (same inode) and stale entries removed.
+        let exec_app = host_dir.join("ExecApp.AppImage");
+        fs::write(&exec_app, b"exec-appimage").unwrap();
+        fs::set_permissions(&exec_app, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stage_dir = stage_single_appimage(&state_dir, &exec_app, "ExecApp.AppImage")
+            .expect("stage executable AppImage");
+        assert_eq!(stage_dir, stage_dir_pre);
+        assert!(!stage_dir.join("stale-dir").exists());
+        assert!(!stage_dir.join("old.AppImage").exists());
+
+        let staged_exec = stage_dir.join("ExecApp.AppImage");
+        assert!(staged_exec.is_file());
+        assert_eq!(
+            fs::metadata(&staged_exec).unwrap().ino(),
+            fs::metadata(&exec_app).unwrap().ino()
+        );
+
+        // 2. Non-executable (0o644) host AppImage is copied with 0o755 without mutating host mode.
+        let non_exec_app = host_dir.join("NonExecApp.AppImage");
+        fs::write(&non_exec_app, b"non-exec-appimage").unwrap();
+        fs::set_permissions(&non_exec_app, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let stage_dir_2 = stage_single_appimage(&state_dir, &non_exec_app, "NonExecApp.AppImage")
+            .expect("stage non-executable AppImage");
+        assert!(!stage_dir_2.join("ExecApp.AppImage").exists());
+
+        let staged_non_exec = stage_dir_2.join("NonExecApp.AppImage");
+        assert_eq!(
+            fs::metadata(&staged_non_exec).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&non_exec_app).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&staged_non_exec).unwrap(), b"non-exec-appimage");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
