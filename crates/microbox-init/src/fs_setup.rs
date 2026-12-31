@@ -126,6 +126,15 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
     };
     env.insert("SSL_CERT_FILE".to_string(), ssl_cert_file.to_string());
     env.insert("APPIMAGE_EXTRACT_AND_RUN".to_string(), "1".to_string());
+    env.insert(
+        "LANG".to_string(),
+        cfg.host_lang
+            .clone()
+            .unwrap_or_else(|| "C.UTF-8".to_string()),
+    );
+    if let Some(ref desktop) = cfg.host_current_desktop {
+        env.insert("XDG_CURRENT_DESKTOP".to_string(), desktop.clone());
+    }
 
     if let GuestNetworkConfig::AllowlistProxy { listen_port, .. } = cfg.network {
         let proxy_url = format!("http://127.0.0.1:{listen_port}");
@@ -149,6 +158,16 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
             "WAYLAND_DISPLAY".to_string(),
             GUEST_WAYLAND_DISPLAY.to_string(),
         );
+        env.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+        env.insert("GDK_BACKEND".to_string(), "wayland,x11,*".to_string());
+        env.insert("QT_QPA_PLATFORM".to_string(), "wayland;xcb".to_string());
+        env.insert("SDL_VIDEODRIVER".to_string(), "wayland,x11".to_string());
+        env.insert("MOZ_ENABLE_WAYLAND".to_string(), "1".to_string());
+        env.insert(
+            "ELECTRON_OZONE_PLATFORM_HINT".to_string(),
+            "auto".to_string(),
+        );
+        env.insert("CLUTTER_BACKEND".to_string(), "wayland".to_string());
     }
 
     if cfg.audio {
@@ -763,6 +782,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: Some("fr_FR.UTF-8".to_string()),
+            host_current_desktop: Some("GNOME".to_string()),
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -779,15 +800,27 @@ mod tests {
             Some(FEDORA_CA_BUNDLE)
         );
         assert_eq!(built.get("RUST_LOG").map(String::as_str), Some("debug"));
+        assert_eq!(built.get("LANG").map(String::as_str), Some("fr_FR.UTF-8"));
+        assert_eq!(
+            built.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("GNOME")
+        );
 
         let mut default_cfg = cfg;
         default_cfg.env.clear();
+        default_cfg.host_lang = None;
+        default_cfg.host_current_desktop = None;
         let default_built: BTreeMap<String, String> =
             build_child_env(&default_cfg).into_iter().collect();
         assert_eq!(
             default_built.get("TERM").map(String::as_str),
             Some("xterm-256color")
         );
+        assert_eq!(
+            default_built.get("LANG").map(String::as_str),
+            Some("C.UTF-8")
+        );
+        assert!(!default_built.contains_key("XDG_CURRENT_DESKTOP"));
     }
 
     #[test]
@@ -826,6 +859,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -859,6 +894,9 @@ mod tests {
     fn build_child_env_sets_wayland_vars_when_enabled() {
         let mut overrides = BTreeMap::new();
         overrides.insert("WAYLAND_DISPLAY".to_string(), "wayland-custom".to_string());
+        overrides.insert("GDK_BACKEND".to_string(), "x11".to_string());
+        overrides.insert("LANG".to_string(), "ja_JP.UTF-8".to_string());
+        overrides.insert("XDG_CURRENT_DESKTOP".to_string(), "sway".to_string());
 
         let mut cfg = GuestLaunchConfig {
             rootfs_mode: RootfsMode::HostFiltered,
@@ -888,6 +926,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: Some("en_GB.UTF-8".to_string()),
+            host_current_desktop: Some("KDE".to_string()),
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -895,6 +935,25 @@ mod tests {
         assert!(!disabled.contains_key("WAYLAND_DISPLAY"));
         assert!(!disabled.contains_key("DBUS_SESSION_BUS_ADDRESS"));
         assert!(!disabled.contains_key("GTK_USE_PORTAL"));
+        for var in [
+            "XDG_SESSION_TYPE",
+            "GDK_BACKEND",
+            "QT_QPA_PLATFORM",
+            "SDL_VIDEODRIVER",
+            "MOZ_ENABLE_WAYLAND",
+            "ELECTRON_OZONE_PLATFORM_HINT",
+            "CLUTTER_BACKEND",
+        ] {
+            assert!(!disabled.contains_key(var), "expected {var} omitted");
+        }
+        assert_eq!(
+            disabled.get("LANG").map(String::as_str),
+            Some("en_GB.UTF-8")
+        );
+        assert_eq!(
+            disabled.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("KDE")
+        );
 
         cfg.wayland = true;
         let enabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -911,6 +970,36 @@ mod tests {
             Some("unix:path=/run/user/1000/bus")
         );
         assert!(!enabled.contains_key("GTK_USE_PORTAL"));
+        assert_eq!(
+            enabled.get("XDG_SESSION_TYPE").map(String::as_str),
+            Some("wayland")
+        );
+        assert_eq!(
+            enabled.get("GDK_BACKEND").map(String::as_str),
+            Some("wayland,x11,*")
+        );
+        assert_eq!(
+            enabled.get("QT_QPA_PLATFORM").map(String::as_str),
+            Some("wayland;xcb")
+        );
+        assert_eq!(
+            enabled.get("SDL_VIDEODRIVER").map(String::as_str),
+            Some("wayland,x11")
+        );
+        assert_eq!(
+            enabled.get("MOZ_ENABLE_WAYLAND").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            enabled
+                .get("ELECTRON_OZONE_PLATFORM_HINT")
+                .map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            enabled.get("CLUTTER_BACKEND").map(String::as_str),
+            Some("wayland")
+        );
 
         cfg.env = overrides;
         let overridden: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -921,6 +1010,18 @@ mod tests {
         assert_eq!(
             overridden.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-custom")
+        );
+        assert_eq!(
+            overridden.get("GDK_BACKEND").map(String::as_str),
+            Some("x11")
+        );
+        assert_eq!(
+            overridden.get("LANG").map(String::as_str),
+            Some("ja_JP.UTF-8")
+        );
+        assert_eq!(
+            overridden.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("sway")
         );
         assert_eq!(
             overridden
@@ -961,6 +1062,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1091,6 +1194,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         // 1. gpu: false + Venus -> omitted
@@ -1197,6 +1302,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1283,6 +1390,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1369,6 +1478,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

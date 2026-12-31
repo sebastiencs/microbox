@@ -1240,6 +1240,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
 
         let mut param_env = BTreeMap::new();

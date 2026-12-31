@@ -192,6 +192,7 @@ pub fn apply_desktop_preset(profile: &mut Profile, vcpus_explicit: bool, memory_
     profile.file_chooser = true;
     profile.user_fonts = true;
     profile.user_themes = true;
+    profile.xwayland = true;
     if !vcpus_explicit {
         profile.vcpus = host_vcpus();
     }
@@ -1039,6 +1040,9 @@ mod kdl_parser {
             if !seen_singletons.contains("user-themes") {
                 profile.user_themes = true;
             }
+            if !seen_singletons.contains("xwayland") && profile.wayland {
+                profile.xwayland = true;
+            }
             if !seen_singletons.contains("vcpus") {
                 profile.vcpus = host_vcpus();
             }
@@ -1667,6 +1671,7 @@ mod tests {
         assert!(desktop_only.file_chooser);
         assert!(desktop_only.user_fonts);
         assert!(desktop_only.user_themes);
+        assert!(desktop_only.xwayland);
         assert!(!desktop_only.camera);
         assert!(!desktop_only.screen_cast);
         assert_eq!(desktop_only.vcpus, host_vcpus());
@@ -1694,6 +1699,38 @@ mod tests {
         assert!(overridden.file_chooser);
         assert!(overridden.user_fonts);
         assert!(overridden.user_themes);
+        assert!(overridden.xwayland);
+
+        let xwayland_off = parse_profile_kdl(
+            "desk-no-xwayland",
+            r#"
+                command "/usr/bin/sh"
+                desktop #true
+                xwayland #false
+            "#,
+        )
+        .expect("desktop preset with xwayland #false parses");
+        assert!(xwayland_off.wayland);
+        assert!(!xwayland_off.xwayland);
+        validate_profile(&xwayland_off).expect("desktop preset with xwayland #false validates");
+
+        let no_wayland = parse_profile_kdl(
+            "desk-no-wayland",
+            r#"
+                command "/usr/bin/sh"
+                desktop #true
+                wayland #false
+            "#,
+        )
+        .expect("desktop preset with wayland #false parses");
+        assert!(!no_wayland.wayland);
+        assert!(!no_wayland.xwayland);
+        validate_profile(&no_wayland).expect("desktop preset with wayland #false validates");
+
+        let mut preset_profile = Profile::with_defaults("cli-desk");
+        apply_desktop_preset(&mut preset_profile, false, false);
+        assert!(preset_profile.wayland);
+        assert!(preset_profile.xwayland);
 
         let dup = parse_profile_kdl("p", "desktop #true\ndesktop #false").unwrap_err();
         assert!(matches!(dup, ProfileError::DuplicateDirective(ref d) if d == "desktop"));

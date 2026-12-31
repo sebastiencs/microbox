@@ -135,6 +135,10 @@ pub struct GuestLaunchConfig {
     pub camera: bool,
     #[serde(default)]
     pub screen_cast: bool,
+    #[serde(default)]
+    pub host_lang: Option<String>,
+    #[serde(default)]
+    pub host_current_desktop: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,12 +242,29 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: Some("en_US.UTF-8".to_string()),
+            host_current_desktop: Some("GNOME".to_string()),
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
         let guest_decoded: GuestLaunchConfig =
             serde_json::from_str(&guest_json).expect("deserialize GuestLaunchConfig");
         assert_eq!(guest_decoded, guest_config);
+
+        let mut omitted_val =
+            serde_json::to_value(&guest_config).expect("to_value GuestLaunchConfig");
+        omitted_val
+            .as_object_mut()
+            .unwrap()
+            .remove("host_lang");
+        omitted_val
+            .as_object_mut()
+            .unwrap()
+            .remove("host_current_desktop");
+        let omitted_decoded: GuestLaunchConfig = serde_json::from_value(omitted_val)
+            .expect("deserialize GuestLaunchConfig without host_lang/host_current_desktop");
+        assert_eq!(omitted_decoded.host_lang, None);
+        assert_eq!(omitted_decoded.host_current_desktop, None);
 
         let vmm_spec = VmmLaunchSpec {
             vcpus: 4,
@@ -396,6 +417,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -446,6 +469,8 @@ mod tests {
                 xwayland: false,
                 camera: false,
                 screen_cast: false,
+                host_lang: None,
+                host_current_desktop: None,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -492,6 +517,8 @@ mod tests {
                 xwayland: false,
                 camera: false,
                 screen_cast: false,
+                host_lang: None,
+                host_current_desktop: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -555,6 +582,8 @@ mod tests {
                 xwayland: false,
                 camera: false,
                 screen_cast: false,
+                host_lang: None,
+                host_current_desktop: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -633,6 +662,8 @@ mod tests {
             xwayland: false,
             camera: false,
             screen_cast: false,
+            host_lang: None,
+            host_current_desktop: None,
         };
         let guest_json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
         let guest_decoded: GuestLaunchConfig =

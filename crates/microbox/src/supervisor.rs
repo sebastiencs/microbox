@@ -720,6 +720,10 @@ pub fn build_launch_spec(
         xwayland: profile.xwayland,
         camera: profile.camera,
         screen_cast: profile.screen_cast,
+        host_lang: std::env::var("LANG").ok().filter(|v| !v.is_empty()),
+        host_current_desktop: std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .filter(|v| !v.is_empty()),
     };
 
     Ok(VmmLaunchSpec {

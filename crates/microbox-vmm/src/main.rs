@@ -486,6 +486,8 @@ mod tests {
                 xwayland: false,
                 camera: false,
                 screen_cast: false,
+                host_lang: None,
+                host_current_desktop: None,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
