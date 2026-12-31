@@ -393,6 +393,10 @@ impl XwmModel {
                         x11_wm.on_wayland_data_source_cancelled(kind);
                     }
                 }
+                WlProxyEvent::DndEnter { .. }
+                | WlProxyEvent::DndMotion { .. }
+                | WlProxyEvent::DndLeave
+                | WlProxyEvent::DndDrop => {}
             }
         }
         Self::drain_clipboard_actions(state, dispatcher);
