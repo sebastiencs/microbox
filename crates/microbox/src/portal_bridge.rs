@@ -2276,6 +2276,17 @@ fn handle_portal_request(
         PortalRequest::OAuthResponse { .. } => {
             err_resp("unexpected oauth-response outside active OAuth relay")
         }
+        PortalRequest::CameraIsPresent
+        | PortalRequest::CameraAccess
+        | PortalRequest::CameraOpenPipeWireRemote
+        | PortalRequest::ScreenCastCapabilities
+        | PortalRequest::ScreenCastCreateSession
+        | PortalRequest::ScreenCastSelectSources { .. }
+        | PortalRequest::ScreenCastStart { .. }
+        | PortalRequest::ScreenCastOpenPipeWireRemote { .. }
+        | PortalRequest::ScreenCastCloseSession { .. } => {
+            err_resp("camera/screen-cast bridge not wired yet")
+        }
     }
 }
 

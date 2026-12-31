@@ -163,6 +163,23 @@ pub fn sanitize_file_filters(filters: &[FileFilter]) -> Vec<FileFilter> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenCastStream {
+    pub node_id: u32,
+    #[serde(default)]
+    pub source_type: Option<u32>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PortalRequest {
     OpenUri {
@@ -210,6 +227,29 @@ pub enum PortalRequest {
     TraySubscribe,
     OAuthResponse {
         response: Vec<u8>,
+    },
+    CameraIsPresent,
+    CameraAccess,
+    CameraOpenPipeWireRemote,
+    ScreenCastCapabilities,
+    ScreenCastCreateSession,
+    ScreenCastSelectSources {
+        session_id: u64,
+        #[serde(default)]
+        types: u32,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        cursor_mode: u32,
+    },
+    ScreenCastStart {
+        session_id: u64,
+    },
+    ScreenCastOpenPipeWireRemote {
+        session_id: u64,
+    },
+    ScreenCastCloseSession {
+        session_id: u64,
     },
 }
 
@@ -586,6 +626,14 @@ pub enum PortalResponse {
         key: String,
         value: SettingValue,
     },
+    CameraPresent { present: bool },
+    PipeWireRemote { token_hex: String },
+    ScreenCastCapabilitiesReply {
+        available_source_types: u32,
+        available_cursor_modes: u32,
+    },
+    ScreenCastSessionCreated { session_id: u64 },
+    ScreenCastStarted { streams: Vec<ScreenCastStream> },
     Error { message: String },
 }
 
@@ -889,6 +937,20 @@ mod tests {
             PortalRequest::OAuthResponse {
                 response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec(),
             },
+            PortalRequest::CameraIsPresent,
+            PortalRequest::CameraAccess,
+            PortalRequest::CameraOpenPipeWireRemote,
+            PortalRequest::ScreenCastCapabilities,
+            PortalRequest::ScreenCastCreateSession,
+            PortalRequest::ScreenCastSelectSources {
+                session_id: 1,
+                types: 3,
+                multiple: true,
+                cursor_mode: 2,
+            },
+            PortalRequest::ScreenCastStart { session_id: 1 },
+            PortalRequest::ScreenCastOpenPipeWireRemote { session_id: 1 },
+            PortalRequest::ScreenCastCloseSession { session_id: 1 },
         ];
 
         let mut req_buf = Vec::new();
@@ -976,6 +1038,37 @@ mod tests {
                 namespace: "org.freedesktop.appearance".to_string(),
                 key: "accent-color".to_string(),
                 value: SettingValue::AccentColorRgb([13107, 26214, 65535]),
+            },
+            PortalResponse::CameraPresent { present: true },
+            PortalResponse::PipeWireRemote {
+                token_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            },
+            PortalResponse::ScreenCastCapabilitiesReply {
+                available_source_types: 3,
+                available_cursor_modes: 7,
+            },
+            PortalResponse::ScreenCastSessionCreated { session_id: 9 },
+            PortalResponse::ScreenCastStarted {
+                streams: vec![
+                    ScreenCastStream {
+                        node_id: 42,
+                        source_type: Some(1),
+                        width: Some(1920),
+                        height: Some(1080),
+                        x: Some(0),
+                        y: Some(0),
+                        id: Some("stream-0".to_string()),
+                    },
+                    ScreenCastStream {
+                        node_id: 43,
+                        source_type: None,
+                        width: None,
+                        height: None,
+                        x: None,
+                        y: None,
+                        id: None,
+                    },
+                ],
             },
             PortalResponse::Error {
                 message: "permission denied".to_string(),
