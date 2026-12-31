@@ -1,0 +1,382 @@
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    pub name: &'static str,
+    pub status: CheckStatus,
+    pub detail: String,
+    pub required: bool,
+}
+
+fn check_kvm() -> CheckResult {
+    match fs::OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+        Ok(_) => CheckResult {
+            name: "/dev/kvm",
+            status: CheckStatus::Ok,
+            detail: "read/write access ok".to_string(),
+            required: true,
+        },
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => CheckResult {
+            name: "/dev/kvm",
+            status: CheckStatus::Fail,
+            detail: "permission denied opening /dev/kvm (add your user to the `kvm` group)".to_string(),
+            required: true,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => CheckResult {
+            name: "/dev/kvm",
+            status: CheckStatus::Fail,
+            detail: "/dev/kvm not found (enable virtualization in firmware and load the kvm kernel module)".to_string(),
+            required: true,
+        },
+        Err(err) => CheckResult {
+            name: "/dev/kvm",
+            status: CheckStatus::Fail,
+            detail: format!("cannot open /dev/kvm: {err}"),
+            required: true,
+        },
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn check_command_in_dirs(
+    name: &'static str,
+    path_env: Option<&OsStr>,
+    extra_dirs: &[&Path],
+) -> CheckResult {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return CheckResult {
+                    name,
+                    status: CheckStatus::Ok,
+                    detail: candidate.display().to_string(),
+                    required: false,
+                };
+            }
+        }
+    }
+
+    for dir in extra_dirs {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return CheckResult {
+                name,
+                status: CheckStatus::Ok,
+                detail: candidate.display().to_string(),
+                required: false,
+            };
+        }
+    }
+
+    let detail = if extra_dirs.is_empty() {
+        format!("{name} not found in $PATH")
+    } else {
+        let extras: Vec<String> = extra_dirs.iter().map(|d| d.display().to_string()).collect();
+        format!("{name} not found in $PATH or {}", extras.join(", "))
+    };
+
+    CheckResult {
+        name,
+        status: CheckStatus::Warn,
+        detail,
+        required: false,
+    }
+}
+
+fn check_command_in_path(name: &'static str, extra_dirs: &[&Path]) -> CheckResult {
+    let path_env = std::env::var_os("PATH");
+    check_command_in_dirs(name, path_env.as_deref(), extra_dirs)
+}
+
+fn check_helper_binary(name: &'static str, env_var: &str, required: bool) -> CheckResult {
+    match crate::resolve_binary(name, None, env_var) {
+        Ok(path) => CheckResult {
+            name,
+            status: CheckStatus::Ok,
+            detail: path.display().to_string(),
+            required,
+        },
+        Err(err) => CheckResult {
+            name,
+            status: if required {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
+            detail: err.to_string(),
+            required,
+        },
+    }
+}
+
+fn check_wayland_display_with(
+    resolved: Result<PathBuf, crate::supervisor::SupervisorError>,
+) -> CheckResult {
+    match resolved {
+        Ok(path) if path.exists() => CheckResult {
+            name: "WAYLAND_DISPLAY",
+            status: CheckStatus::Ok,
+            detail: path.display().to_string(),
+            required: false,
+        },
+        Ok(path) => CheckResult {
+            name: "WAYLAND_DISPLAY",
+            status: CheckStatus::Warn,
+            detail: format!("socket `{}` does not exist (stale WAYLAND_DISPLAY?)", path.display()),
+            required: false,
+        },
+        Err(err) => CheckResult {
+            name: "WAYLAND_DISPLAY",
+            status: CheckStatus::Warn,
+            detail: err.to_string(),
+            required: false,
+        },
+    }
+}
+
+fn check_wayland_display() -> CheckResult {
+    check_wayland_display_with(crate::wayland_ctx::resolve_host_wayland_socket())
+}
+
+fn check_pipewire_socket_from(xdg_runtime_dir: Option<&OsStr>) -> CheckResult {
+    let Some(runtime_dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) else {
+        return CheckResult {
+            name: "pipewire",
+            status: CheckStatus::Warn,
+            detail: "XDG_RUNTIME_DIR is unset or empty".to_string(),
+            required: false,
+        };
+    };
+
+    let socket_path = PathBuf::from(runtime_dir).join("pipewire-0");
+    if socket_path.exists() {
+        CheckResult {
+            name: "pipewire",
+            status: CheckStatus::Ok,
+            detail: socket_path.display().to_string(),
+            required: false,
+        }
+    } else {
+        CheckResult {
+            name: "pipewire",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{} not found (camera and screen-cast will be unavailable)",
+                socket_path.display()
+            ),
+            required: false,
+        }
+    }
+}
+
+fn check_pipewire_socket() -> CheckResult {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    check_pipewire_socket_from(runtime_dir.as_deref())
+}
+
+pub fn doctor_exit_code(results: &[CheckResult]) -> i32 {
+    if results
+        .iter()
+        .any(|r| r.required && r.status == CheckStatus::Fail)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn format_doctor_report(results: &[CheckResult]) -> String {
+    let mut out = String::new();
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
+
+    for r in results {
+        let tag = match r.status {
+            CheckStatus::Ok => {
+                ok_count += 1;
+                "[ok]  "
+            }
+            CheckStatus::Warn => {
+                warn_count += 1;
+                "[warn]"
+            }
+            CheckStatus::Fail => {
+                fail_count += 1;
+                "[fail]"
+            }
+        };
+        let _ = writeln!(out, "{tag} {}: {}", r.name, r.detail);
+    }
+
+    let status_summary = if doctor_exit_code(results) == 0 {
+        "required checks passed"
+    } else {
+        "missing required prerequisites"
+    };
+    let _ = writeln!(
+        out,
+        "\nSummary: {status_summary} ({ok_count} ok, {warn_count} warn, {fail_count} fail)"
+    );
+    out
+}
+
+pub fn run_doctor() -> i32 {
+    let sbin_dirs = [Path::new("/usr/sbin"), Path::new("/sbin")];
+    let results = vec![
+        check_kvm(),
+        check_helper_binary("microbox-vmm", "MICROBOX_VMM", true),
+        check_helper_binary("microbox-init", "MICROBOX_INIT", true),
+        check_helper_binary("microbox-wl-proxy", "MICROBOX_WL_PROXY", false),
+        check_helper_binary("microbox-portal", "MICROBOX_PORTAL", false),
+        check_helper_binary("microbox-xwm", "MICROBOX_XWM", false),
+        check_helper_binary("microbox-pw-proxy", "MICROBOX_PW_PROXY", false),
+        check_command_in_path("pasta", &[]),
+        check_command_in_path("passt", &[]),
+        check_command_in_path("nft", &sbin_dirs),
+        check_command_in_path("unshare", &[]),
+        check_command_in_path("dbus-daemon", &[]),
+        check_command_in_path("Xwayland", &[]),
+        check_command_in_path("zenity", &[]),
+        check_command_in_path("gdbus", &[]),
+        check_wayland_display(),
+        check_pipewire_socket(),
+    ];
+
+    print!("{}", format_doctor_report(&results));
+    doctor_exit_code(&results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_doctor_report_and_exit_code_distinguish_required_and_optional() {
+        let ok_and_warn = vec![
+            CheckResult {
+                name: "/dev/kvm",
+                status: CheckStatus::Ok,
+                detail: "read/write access ok".to_string(),
+                required: true,
+            },
+            CheckResult {
+                name: "pasta",
+                status: CheckStatus::Warn,
+                detail: "pasta not found in $PATH".to_string(),
+                required: false,
+            },
+        ];
+
+        assert_eq!(doctor_exit_code(&ok_and_warn), 0);
+        let report = format_doctor_report(&ok_and_warn);
+        assert!(report.contains("[ok]   /dev/kvm: read/write access ok"));
+        assert!(report.contains("[warn] pasta: pasta not found in $PATH"));
+        assert!(report.contains("1 ok, 1 warn, 0 fail"));
+
+        let with_required_fail = vec![
+            CheckResult {
+                name: "/dev/kvm",
+                status: CheckStatus::Fail,
+                detail: "/dev/kvm not found".to_string(),
+                required: true,
+            },
+            CheckResult {
+                name: "zenity",
+                status: CheckStatus::Warn,
+                detail: "zenity not found in $PATH".to_string(),
+                required: false,
+            },
+        ];
+
+        assert_eq!(doctor_exit_code(&with_required_fail), 1);
+        let fail_report = format_doctor_report(&with_required_fail);
+        assert!(fail_report.contains("[fail] /dev/kvm: /dev/kvm not found"));
+        assert!(fail_report.contains("[warn] zenity: zenity not found in $PATH"));
+        assert!(fail_report.contains("0 ok, 1 warn, 1 fail"));
+    }
+
+    #[test]
+    fn check_command_in_dirs_finds_executable_in_extra_sbin() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-doctor-cmd-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin_dir = root.join("bin");
+        let sbin_dir = root.join("sbin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&sbin_dir).unwrap();
+
+        // Non-executable file in $PATH should be ignored.
+        let non_exec = bin_dir.join("nft");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Executable file in extra sbin dir should be found.
+        let sbin_nft = sbin_dir.join("nft");
+        fs::write(&sbin_nft, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&sbin_nft, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = check_command_in_dirs("nft", Some(bin_dir.as_os_str()), &[&sbin_dir]);
+        assert_eq!(res.status, CheckStatus::Ok);
+        assert_eq!(res.detail, sbin_nft.display().to_string());
+        assert!(!res.required);
+
+        let missing = check_command_in_dirs("nft", Some(bin_dir.as_os_str()), &[]);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(!missing.required);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_wayland_display_warns_when_socket_is_missing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-doctor-wl-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let missing_sock = root.join("wayland-99");
+        let warn_res = check_wayland_display_with(Ok(missing_sock.clone()));
+        assert_eq!(warn_res.status, CheckStatus::Warn);
+        assert!(warn_res.detail.contains(&missing_sock.display().to_string()));
+
+        let present_sock = root.join("wayland-0");
+        fs::write(&present_sock, b"").unwrap();
+        let ok_res = check_wayland_display_with(Ok(present_sock.clone()));
+        assert_eq!(ok_res.status, CheckStatus::Ok);
+        assert_eq!(ok_res.detail, present_sock.display().to_string());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
