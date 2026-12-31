@@ -75,24 +75,38 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
 
 ## Quick Start
 
-### Run a Sandboxed Browser with Full Desktop Stack
+### Run a Sandboxed Browser or Desktop App
 
 ```bash
-microbox run browser --desktop -- firefox
+microbox run firefox
 ```
 
-`--desktop` enables Wayland forwarding, GPU acceleration, audio, XDG portals (`open-uri`, `notifications`, `file-chooser`), host user fonts/themes, rootless Xwayland, and defaults vCPUs and memory to host capacity (unless overridden).
+When no `~/.config/microbox/profiles/<profile>.kdl` exists, `microbox run` automatically enables the full desktop stack (Wayland forwarding, GPU acceleration, audio, XDG portals, host user fonts/themes, rootless Xwayland, and host CPU/RAM defaults) and defaults the command to `<profile>`. Desktop (`wayland`) launches automatically disable host TTY raw mode and close stdin (`StdinEof`) so GUI apps never stall or corrupt your terminal (pass `-i`/`--interactive` to force interactive TTY/stdin forwarding).
 
 ### Run an Installed Flatpak App
 
 ```bash
-microbox run spotify --desktop --flatpak com.spotify.Client -- spotify
+microbox run com.spotify.Client
+# Detach immediately once the app spawns (VM stays alive until the app exits):
+microbox run -d com.spotify.Client
+# Or use a custom profile name:
+microbox run spotify --flatpak com.spotify.Client
 ```
+
+`microbox run` auto-detects installed Flatpak app IDs and launches the `command=` declared in the Flatpak's metadata.
+
+### Run a Minimal Headless CLI Sandbox
+
+```bash
+microbox run dev --cli -- bash
+```
+
+`--cli` (alias `--headless`) disables the ad-hoc desktop preset so you get a lightweight headless microVM with full interactive TTY support.
 
 ### Run an AppImage with Custom Env and GPU Disabled
 
 ```bash
-microbox run app --desktop --env FOO=bar --no-gpu -- ./app.AppImage
+microbox run app --env FOO=bar --no-gpu -- ./app.AppImage
 ```
 
 ### Manage Running Session VMs
@@ -149,7 +163,8 @@ microbox doctor
 | `--allow-host <PATTERN>` | Allowlisted host or `*.domain` pattern for `--net allowlist` (repeatable) |
 | `--allow-lan` | Allow egress to LAN/Tailscale private IP ranges (RFC1918, CGNAT, ULA) in `--net internet` mode |
 | `-e, --env <KEY=VAL>` | Set an environment variable inside the guest (repeatable) |
-| `--desktop` | Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes, Xwayland) with host CPU/RAM defaults |
+| `--desktop` | Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes, Xwayland) with host CPU/RAM defaults (enabled automatically for ad-hoc runs without `--cli`) |
+| `--cli` (`--headless`) | Disable the default desktop preset for ad-hoc runs and boot a minimal headless CLI sandbox (conflicts with `--desktop`) |
 | `--wayland` | Enable sandboxed Wayland display forwarding (`wp_security_context_v1` + virtio-gpu) |
 | `--gpu` | Enable GPU acceleration (virtio-gpu Venus + Zink by default; see `--gpu-backend`) |
 | `--gpu-backend <BACKEND>` | GPU acceleration backend: `venus` or `drm` |
@@ -167,6 +182,8 @@ microbox doctor
 | `--no-wayland`, `--no-gpu`, `--no-audio`, `--no-microphone`, `--no-open-uri`, `--no-notifications`, `--no-file-chooser`, `--no-user-fonts`, `--no-user-themes`, `--no-xwayland`, `--no-camera`, `--no-screen-cast`, `--no-allow-lan` | Explicitly disable the corresponding feature (overrides `--desktop` and profile settings) |
 | `--grant <HOST_FILE>` | Stage a host file into `/run/microbox-grants` and append its guest path to the command (repeatable) |
 | `--stage-files` | Treat trailing arguments (after `--`) as host files to stage into `/run/microbox-grants` |
+| `-d, --detach` | Detach once the guest process starts, keeping the VM alive until it exits (conflicts with `-i, --interactive`) |
+| `-i, --interactive` | Force interactive TTY and stdin forwarding even for desktop (Wayland) launches (conflicts with `-d, --detach`) |
 | `--wl-proxy`, `--portal`, `--xwm`, `--pw-proxy`, `--init`, `--vmm <PATH>` | Override path to helper binary (also configurable via `MICROBOX_WL_PROXY`, `MICROBOX_PORTAL`, `MICROBOX_XWM`, `MICROBOX_PW_PROXY`, `MICROBOX_INIT`, `MICROBOX_VMM`) |
 
 ### `microbox exec` Options

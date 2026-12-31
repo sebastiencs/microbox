@@ -342,6 +342,26 @@ fn parse_runtime_extension_decls(
     out
 }
 
+/// Returns `true` if `app_id` is a valid Flatpak application ID installed in one of `roots`.
+pub(crate) fn is_installed_flatpak_in(roots: &[PathBuf], app_id: &str) -> bool {
+    if validate_flatpak_app_id(app_id).is_err() {
+        return false;
+    }
+    roots.iter().any(|root| {
+        root.join("app")
+            .join(app_id)
+            .join("current")
+            .join("active")
+            .join("files")
+            .is_dir()
+    })
+}
+
+/// Returns `true` if `app_id` is a valid Flatpak application ID installed in the user or system Flatpak roots.
+pub fn is_installed_flatpak(app_id: &str) -> bool {
+    is_installed_flatpak_in(&default_flatpak_roots(), app_id)
+}
+
 /// Resolves an installed Flatpak application, its runtime, and its `GL.default` extension
 /// from the user Flatpak installation (`$XDG_DATA_HOME/flatpak` / `$HOME/.local/share/flatpak`)
 /// or the system installation (`/var/lib/flatpak`).
@@ -783,5 +803,29 @@ versions=../bad
                 },
             ]
         );
+    }
+
+    #[test]
+    fn is_installed_flatpak_in_detects_installed_and_rejects_non_app_id() {
+        let tmp = TempDir::new("is-installed");
+        let user_root = tmp.path().join("user-flatpak");
+        let sys_root = tmp.path().join("sys-flatpak");
+        let roots = vec![user_root.clone(), sys_root.clone()];
+
+        assert!(!is_installed_flatpak_in(&roots, "com.spotify.Client"));
+        assert!(!is_installed_flatpak_in(&roots, "firefox"));
+        assert!(!is_installed_flatpak_in(&roots, "../evil"));
+
+        let app_files = sys_root
+            .join("app")
+            .join("com.spotify.Client")
+            .join("current")
+            .join("active")
+            .join("files");
+        fs::create_dir_all(&app_files).unwrap();
+
+        assert!(is_installed_flatpak_in(&roots, "com.spotify.Client"));
+        assert!(!is_installed_flatpak_in(&roots, "org.mozilla.firefox"));
+        assert!(!is_installed_flatpak_in(&roots, "firefox"));
     }
 }

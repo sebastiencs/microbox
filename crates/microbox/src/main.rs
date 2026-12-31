@@ -40,7 +40,8 @@ use microbox_core::{
 };
 
 use crate::session_client::{
-    build_exec_params, query_session_status, run_exec_over_socket, stop_session,
+    build_exec_params, build_exec_params_with_options, query_session_status, run_exec_over_socket,
+    run_exec_over_socket_with_options, stop_session,
 };
 use crate::session_daemon::run_supervisor;
 use crate::supervisor::{
@@ -175,6 +176,10 @@ struct RunArgs {
     #[arg(long)]
     desktop: bool,
 
+    /// Disable the default desktop preset for ad-hoc runs and boot a minimal headless CLI sandbox.
+    #[arg(long, alias = "headless", conflicts_with = "desktop")]
+    cli: bool,
+
     /// Enable sandboxed Wayland display forwarding (wp_security_context_v1 + virtio-gpu).
     #[arg(long)]
     wayland: bool,
@@ -290,6 +295,14 @@ struct RunArgs {
     /// Treat trailing arguments (after --) as host files to stage into /run/microbox-grants.
     #[arg(long = "stage-files")]
     stage_files: bool,
+
+    /// Detach once the guest process starts, keeping the VM alive until it exits.
+    #[arg(short = 'd', long, conflicts_with = "interactive")]
+    detach: bool,
+
+    /// Force interactive TTY/stdin forwarding even for desktop (Wayland) launches.
+    #[arg(short = 'i', long, conflicts_with = "detach")]
+    interactive: bool,
 
     /// Path to the static microbox-wl-proxy binary.
     #[arg(long = "wl-proxy", value_name = "PATH")]
@@ -515,31 +528,135 @@ fn resolve_binary(
 
 fn load_or_synthesize_profile(
     args: &RunArgs,
-) -> Result<(Profile, ExplicitProfileFields), SupervisorError> {
+) -> Result<(Profile, ExplicitProfileFields, bool), SupervisorError> {
     validate_profile_name(&args.profile)?;
     let profile_path = default_profile_path(&args.profile)?;
 
     match fs::read_to_string(&profile_path) {
-        Ok(contents) => Ok(parse_profile_kdl_with_explicit(&args.profile, &contents)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if (args.cmd.is_empty() || args.stage_files) && args.flatpak.is_none() {
-                return Err(SupervisorError::Io {
-                    context: format!(
-                        "read profile `{}` (pass `-- <cmd...>` to run without a profile file)",
-                        profile_path.display()
-                    ),
-                    source: err,
-                });
-            }
-            Ok((
-                Profile::with_defaults(&args.profile),
-                ExplicitProfileFields::default(),
-            ))
+        Ok(contents) => {
+            let (profile, explicit) = parse_profile_kdl_with_explicit(&args.profile, &contents)?;
+            Ok((profile, explicit, true))
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((
+            Profile::with_defaults(&args.profile),
+            ExplicitProfileFields::default(),
+            false,
+        )),
         Err(err) => Err(SupervisorError::Io {
             context: format!("read profile `{}`", profile_path.display()),
             source: err,
         }),
+    }
+}
+
+fn resolve_run_profile_defaults(
+    profile: &mut Profile,
+    explicit: ExplicitProfileFields,
+    from_kdl: bool,
+    args: &RunArgs,
+    auto_detected_flatpak: bool,
+) -> Result<Vec<PathBuf>, SupervisorError> {
+    if !from_kdl
+        && args.flatpak.is_none()
+        && profile.flatpak.is_none()
+        && auto_detected_flatpak
+    {
+        profile.flatpak = Some(profile.name.clone());
+    }
+
+    if args.desktop || (!from_kdl && !args.cli) {
+        apply_desktop_preset(
+            profile,
+            explicit.vcpus || args.vcpus.is_some(),
+            explicit.memory_mib || args.memory.is_some(),
+        );
+    }
+
+    for raw_mount in &args.mounts {
+        profile.mounts.push(parse_mount_arg(raw_mount)?);
+    }
+    for raw_env in &args.env_vars {
+        let (k, v) = parse_env_arg(raw_env)?;
+        profile.env.insert(k, v);
+    }
+    if let Some(ref workdir) = args.workdir {
+        profile.workdir = Some(workdir.clone());
+    }
+    if let Some(vcpus) = args.vcpus {
+        profile.vcpus = vcpus;
+    }
+    if let Some(memory) = args.memory {
+        profile.memory_mib = memory;
+    }
+    if let Some(net) = args.net {
+        profile.network = net.into();
+    }
+    profile
+        .allow_hosts
+        .extend(args.allow_hosts.iter().map(|h| h.to_ascii_lowercase()));
+    if args.allow_lan {
+        profile.allow_lan = true;
+    }
+    if args.wayland {
+        profile.wayland = true;
+    }
+    if args.gpu {
+        profile.gpu = true;
+    }
+    if let Some(backend) = args.gpu_backend {
+        profile.gpu_backend = backend.into();
+    }
+    if let Some(cb) = args.clipboard {
+        profile.clipboard = cb.into();
+    }
+    if args.audio {
+        profile.audio = true;
+    }
+    if args.microphone {
+        profile.microphone = true;
+    }
+    if args.open_uri {
+        profile.open_uri = true;
+    }
+    if args.notifications {
+        profile.notifications = true;
+    }
+    if args.file_chooser {
+        profile.file_chooser = true;
+    }
+    if args.user_fonts {
+        profile.user_fonts = true;
+    }
+    if args.user_themes {
+        profile.user_themes = true;
+    }
+    if args.xwayland {
+        profile.xwayland = true;
+    }
+    if args.camera {
+        profile.camera = true;
+    }
+    if args.screen_cast {
+        profile.screen_cast = true;
+    }
+    apply_negation_flags(profile, args);
+    if let Some(ref flatpak) = args.flatpak {
+        profile.flatpak = Some(flatpak.clone());
+    }
+
+    let mut files_to_stage = args.grants.clone();
+    if args.stage_files {
+        files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
+    } else if !args.cmd.is_empty() {
+        profile.command = args.cmd.clone();
+    }
+
+    Ok(files_to_stage)
+}
+
+fn finalize_run_profile_command(profile: &mut Profile, from_kdl: bool, stage_files: bool) {
+    if profile.command.is_empty() && !stage_files && !from_kdl {
+        profile.command = vec![profile.name.clone()];
     }
 }
 
@@ -827,6 +944,7 @@ fn apply_negation_flags(profile: &mut Profile, args: &RunArgs) {
 
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let passed_boot_overrides = args.desktop
+        || args.cli
         || args.flatpak.is_some()
         || args.vcpus.is_some()
         || args.memory.is_some()
@@ -861,93 +979,18 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.no_camera
         || args.no_screen_cast
         || args.no_allow_lan;
-    let (mut profile, explicit) = load_or_synthesize_profile(&args)?;
-
-    if args.desktop {
-        apply_desktop_preset(
-            &mut profile,
-            explicit.vcpus || args.vcpus.is_some(),
-            explicit.memory_mib || args.memory.is_some(),
-        );
-    }
-
-    for raw_mount in &args.mounts {
-        profile.mounts.push(parse_mount_arg(raw_mount)?);
-    }
-    for raw_env in &args.env_vars {
-        let (k, v) = parse_env_arg(raw_env)?;
-        profile.env.insert(k, v);
-    }
-    if let Some(ref workdir) = args.workdir {
-        profile.workdir = Some(workdir.clone());
-    }
-    if let Some(vcpus) = args.vcpus {
-        profile.vcpus = vcpus;
-    }
-    if let Some(memory) = args.memory {
-        profile.memory_mib = memory;
-    }
-    if let Some(net) = args.net {
-        profile.network = net.into();
-    }
-    profile
-        .allow_hosts
-        .extend(args.allow_hosts.iter().map(|h| h.to_ascii_lowercase()));
-    if args.allow_lan {
-        profile.allow_lan = true;
-    }
-    if args.wayland {
-        profile.wayland = true;
-    }
-    if args.gpu {
-        profile.gpu = true;
-    }
-    if let Some(backend) = args.gpu_backend {
-        profile.gpu_backend = backend.into();
-    }
-    if let Some(cb) = args.clipboard {
-        profile.clipboard = cb.into();
-    }
-    if args.audio {
-        profile.audio = true;
-    }
-    if args.microphone {
-        profile.microphone = true;
-    }
-    if args.open_uri {
-        profile.open_uri = true;
-    }
-    if args.notifications {
-        profile.notifications = true;
-    }
-    if args.file_chooser {
-        profile.file_chooser = true;
-    }
-    if args.user_fonts {
-        profile.user_fonts = true;
-    }
-    if args.user_themes {
-        profile.user_themes = true;
-    }
-    if args.xwayland {
-        profile.xwayland = true;
-    }
-    if args.camera {
-        profile.camera = true;
-    }
-    if args.screen_cast {
-        profile.screen_cast = true;
-    }
-    apply_negation_flags(&mut profile, &args);
-    if let Some(flatpak) = args.flatpak {
-        profile.flatpak = Some(flatpak);
-    }
-    let mut files_to_stage = args.grants;
-    if args.stage_files {
-        files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
-    } else if !args.cmd.is_empty() {
-        profile.command = args.cmd;
-    }
+    let (mut profile, explicit, from_kdl) = load_or_synthesize_profile(&args)?;
+    let auto_detected_flatpak = !from_kdl
+        && args.flatpak.is_none()
+        && profile.flatpak.is_none()
+        && flatpak::is_installed_flatpak(&profile.name);
+    let files_to_stage = resolve_run_profile_defaults(
+        &mut profile,
+        explicit,
+        from_kdl,
+        &args,
+        auto_detected_flatpak,
+    )?;
 
     let mut resolved_flatpak = None;
     if let Some(ref app_id) = profile.flatpak {
@@ -965,6 +1008,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         }
         resolved_flatpak = Some(resolved);
     }
+    finalize_run_profile_command(&mut profile, from_kdl, args.stage_files);
 
     validate_profile(&profile)?;
 
@@ -987,13 +1031,20 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         .workdir
         .clone()
         .unwrap_or_else(|| PathBuf::from(SANDBOX_HOME));
-    let mut exec_params =
-        build_exec_params(profile.command.clone(), exec_workdir, profile.env.clone());
+    let desktop_non_interactive = profile.wayland && !args.interactive;
+    let mut exec_params = build_exec_params_with_options(
+        profile.command.clone(),
+        exec_workdir,
+        profile.env.clone(),
+        desktop_non_interactive,
+        args.detach,
+    );
+    let send_stdin = !args.detach && !desktop_non_interactive;
 
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast/--no-* apply only on initial VM boot",
+                "note: attaching to running session `{}`; --desktop/--cli/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast/--no-* apply only on initial VM boot",
                 profile.name
             );
         }
@@ -1003,7 +1054,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
             &files_to_stage,
             &mut exec_params.command,
         )?;
-        return run_exec_over_socket(&sock_path, exec_params);
+        return run_exec_over_socket_with_options(&sock_path, exec_params, send_stdin);
     }
 
     if !files_to_stage.is_empty() {
@@ -1121,7 +1172,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         &files_to_stage,
         &mut exec_params.command,
     )?;
-    run_exec_over_socket(&sock_path, exec_params)
+    run_exec_over_socket_with_options(&sock_path, exec_params, send_stdin)
 }
 
 fn exec_command(args: ExecArgs) -> Result<i32, SupervisorError> {
@@ -1914,5 +1965,198 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_parses_cli_detach_and_interactive_flags() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let firefox_cli = Cli::try_parse_from(["microbox", "run", "firefox"])
+            .expect("parse bare microbox run firefox");
+        let Commands::Run(firefox_args) = firefox_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(firefox_args.profile, "firefox");
+        assert!(firefox_args.cmd.is_empty());
+        assert!(!firefox_args.cli);
+        assert!(!firefox_args.detach);
+        assert!(!firefox_args.interactive);
+
+        let spotify_cli = Cli::try_parse_from(["microbox", "run", "com.spotify.Client"])
+            .expect("parse bare microbox run com.spotify.Client");
+        let Commands::Run(spotify_args) = spotify_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(spotify_args.profile, "com.spotify.Client");
+        assert!(spotify_args.cmd.is_empty());
+
+        let cli_flag = Cli::try_parse_from(["microbox", "run", "dev", "--cli", "--", "bash"])
+            .expect("parse --cli");
+        let Commands::Run(cli_args) = cli_flag.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(cli_args.cli);
+        assert_eq!(cli_args.cmd, vec!["bash"]);
+
+        let headless_alias =
+            Cli::try_parse_from(["microbox", "run", "dev", "--headless", "--", "bash"])
+                .expect("parse --headless alias");
+        let Commands::Run(headless_args) = headless_alias.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(headless_args.cli);
+
+        for flag in ["-d", "--detach"] {
+            let parsed = Cli::try_parse_from(["microbox", "run", flag, "com.spotify.Client"])
+                .expect("parse detach flag");
+            let Commands::Run(run_args) = parsed.command else {
+                panic!("expected Commands::Run");
+            };
+            assert!(run_args.detach);
+            assert!(!run_args.interactive);
+        }
+
+        for flag in ["-i", "--interactive"] {
+            let parsed = Cli::try_parse_from(["microbox", "run", flag, "firefox"])
+                .expect("parse interactive flag");
+            let Commands::Run(run_args) = parsed.command else {
+                panic!("expected Commands::Run");
+            };
+            assert!(run_args.interactive);
+            assert!(!run_args.detach);
+        }
+
+        assert!(
+            Cli::try_parse_from(["microbox", "run", "dev", "--desktop", "--cli", "--", "bash"])
+                .is_err(),
+            "--desktop and --cli must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["microbox", "run", "dev", "--desktop", "--headless", "--", "bash"])
+                .is_err(),
+            "--desktop and --headless must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["microbox", "run", "-d", "-i", "firefox"]).is_err(),
+            "-d and -i must conflict"
+        );
+        assert!(
+            Cli::try_parse_from(["microbox", "run", "--detach", "--interactive", "firefox"])
+                .is_err(),
+            "--detach and --interactive must conflict"
+        );
+    }
+
+    #[test]
+    fn resolve_run_profile_defaults_handles_adhoc_desktop_cli_flatpak_and_kdl() {
+        // 1. Ad-hoc `microbox run firefox`: gets desktop preset + command = ["firefox"].
+        let Cli {
+            command: Commands::Run(firefox_args),
+        } = Cli::try_parse_from(["microbox", "run", "firefox"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut firefox_profile = Profile::with_defaults(&firefox_args.profile);
+        let staged = resolve_run_profile_defaults(
+            &mut firefox_profile,
+            ExplicitProfileFields::default(),
+            false,
+            &firefox_args,
+            false,
+        )
+        .expect("resolve ad-hoc firefox");
+        assert!(staged.is_empty());
+        finalize_run_profile_command(&mut firefox_profile, false, firefox_args.stage_files);
+        assert!(firefox_profile.wayland);
+        assert!(firefox_profile.gpu);
+        assert!(firefox_profile.audio);
+        assert!(firefox_profile.xwayland);
+        assert_eq!(firefox_profile.command, vec!["firefox"]);
+        assert_eq!(firefox_profile.flatpak, None);
+        validate_profile(&firefox_profile).expect("ad-hoc firefox validates");
+
+        // 2. Ad-hoc `microbox run dev --cli -- bash`: stays headless with command = ["bash"].
+        let Cli {
+            command: Commands::Run(cli_args),
+        } = Cli::try_parse_from(["microbox", "run", "dev", "--cli", "--", "bash"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut cli_profile = Profile::with_defaults(&cli_args.profile);
+        resolve_run_profile_defaults(
+            &mut cli_profile,
+            ExplicitProfileFields::default(),
+            false,
+            &cli_args,
+            false,
+        )
+        .expect("resolve ad-hoc --cli");
+        finalize_run_profile_command(&mut cli_profile, false, cli_args.stage_files);
+        assert!(!cli_profile.wayland);
+        assert!(!cli_profile.gpu);
+        assert!(!cli_profile.audio);
+        assert_eq!(cli_profile.command, vec!["bash"]);
+        validate_profile(&cli_profile).expect("ad-hoc --cli validates");
+
+        // 3. Ad-hoc Flatpak auto-detection sets profile.flatpak + desktop preset.
+        let Cli {
+            command: Commands::Run(fp_args),
+        } = Cli::try_parse_from(["microbox", "run", "com.spotify.Client"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut fp_profile = Profile::with_defaults(&fp_args.profile);
+        resolve_run_profile_defaults(
+            &mut fp_profile,
+            ExplicitProfileFields::default(),
+            false,
+            &fp_args,
+            true,
+        )
+        .expect("resolve ad-hoc flatpak");
+        assert!(fp_profile.wayland);
+        assert_eq!(fp_profile.flatpak.as_deref(), Some("com.spotify.Client"));
+        // Simulates Flatpak metadata command population before finalize_run_profile_command.
+        fp_profile.command = vec!["spotify".to_string()];
+        finalize_run_profile_command(&mut fp_profile, false, fp_args.stage_files);
+        assert_eq!(fp_profile.command, vec!["spotify"]);
+
+        // 4. Existing KDL profile is not mutated to desktop by default.
+        let Cli {
+            command: Commands::Run(kdl_args),
+        } = Cli::try_parse_from(["microbox", "run", "mykdl"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut kdl_profile = Profile::with_defaults("mykdl");
+        kdl_profile.command = vec!["sh".to_string()];
+        resolve_run_profile_defaults(
+            &mut kdl_profile,
+            ExplicitProfileFields::default(),
+            true,
+            &kdl_args,
+            true,
+        )
+        .expect("resolve existing KDL profile");
+        finalize_run_profile_command(&mut kdl_profile, true, kdl_args.stage_files);
+        assert!(!kdl_profile.wayland);
+        assert!(!kdl_profile.gpu);
+        assert_eq!(kdl_profile.flatpak, None);
+        assert_eq!(kdl_profile.command, vec!["sh"]);
+
+        // 5. Existing KDL profile with no command is not filled by ad-hoc fallback.
+        let mut empty_kdl_profile = Profile::with_defaults("mykdl");
+        resolve_run_profile_defaults(
+            &mut empty_kdl_profile,
+            ExplicitProfileFields::default(),
+            true,
+            &kdl_args,
+            false,
+        )
+        .expect("resolve empty KDL profile");
+        finalize_run_profile_command(&mut empty_kdl_profile, true, kdl_args.stage_files);
+        assert!(empty_kdl_profile.command.is_empty());
+        assert!(validate_profile(&empty_kdl_profile).is_err());
     }
 }
