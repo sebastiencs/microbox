@@ -13,7 +13,7 @@ PREFIX="${PREFIX:-/usr/local}"
 for tool in git meson ninja gcc pkg-config; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "error: missing required build tool '${tool}'" >&2
-        echo "hint (Fedora): sudo dnf install git meson ninja-build gcc pkgconf-pkg-config libdrm-devel libepoxy-devel" >&2
+        echo "hint (Fedora): sudo dnf install git meson ninja-build gcc pkgconf-pkg-config libdrm-devel libepoxy-devel vulkan-headers" >&2
         exit 1
     fi
 done
@@ -29,13 +29,13 @@ if [[ -d "${BUILD_DIR}/build" ]]; then
     meson setup --reconfigure "${BUILD_DIR}/build" "${BUILD_DIR}" \
         --prefix="${PREFIX}" \
         -Ddrm-renderers=amdgpu-experimental \
-        -Dvenus=false \
+        -Dvenus=true \
         -Dtests=false
 else
     meson setup "${BUILD_DIR}/build" "${BUILD_DIR}" \
         --prefix="${PREFIX}" \
         -Ddrm-renderers=amdgpu-experimental \
-        -Dvenus=false \
+        -Dvenus=true \
         -Dtests=false
 fi
 

@@ -57,6 +57,7 @@ const GUEST_APPIMAGE_MOUNT_DIR: &str = "/opt/microbox-appimage";
 #[derive(Debug, Parser)]
 #[command(
     name = "microbox",
+    version,
     about = "Hardware-isolated KVM microVM sandbox runner"
 )]
 struct Cli {
@@ -1757,6 +1758,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_version_flags_display_package_version() {
+        for flag in ["--version", "-V"] {
+            let err = Cli::try_parse_from(["microbox", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
+        }
+    }
 
     #[test]
     fn cli_parses_run_with_overrides_and_command() {

@@ -4,3 +4,4 @@ crates/microbox-wl-proxy/target
 crates/microbox-portal/target
 crates/microbox-xwm/target
 crates/microbox-pw-proxy/target
+.claude/

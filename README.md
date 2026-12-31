@@ -37,18 +37,18 @@ Run `microbox doctor` after installing to check required and optional prerequisi
   ```bash
   rustup target add x86_64-unknown-linux-musl
   ```
-- **GPU passthrough build dependencies:** `microbox-vmm` enables `gpu-virgl` (`krun/gpu-virglrenderer`) by default, which requires `virglrenderer` development headers (`virglrenderer-devel` on Fedora).
+- **GPU passthrough build dependencies:** `microbox-vmm` enables `gpu-virgl` (`krun/gpu-virglrenderer`) by default, which requires `virglrenderer` development headers (`virglrenderer-devel` on Fedora, `libvirglrenderer-dev` on Debian/Ubuntu, `virglrenderer` on Arch).
   - For AMD DRM native-context (`--gpu-backend drm`), build `virglrenderer` 1.3.0 with `-Ddrm-renderers=amdgpu-experimental` using `./scripts/build-virglrenderer-drm.sh`.
 
 ### Optional Feature Dependencies
 
 Checked by `microbox doctor` (warnings only if absent; needed when using the corresponding features):
 
-- **Networking (`--net internet` / `--net allowlist`):** `pasta`, `passt`, `nft` (checked on `$PATH`, `/usr/sbin`, `/sbin`), `unshare`
+- **Networking (`--net internet` / `--net allowlist`):** `pasta`, `passt`, `nft` (checked on `$PATH`, `/usr/sbin`, `/sbin`), `unshare` (`passt` and `nftables` packages on Fedora/Debian/Ubuntu/Arch)
 - **Desktop & Wayland (`--desktop` / `--wayland`):** host Wayland compositor (`WAYLAND_DISPLAY` socket supporting `wp_security_context_v1`), `dbus-daemon`, `Xwayland` (for `--xwayland`)
 - **Audio (`--audio`, `--microphone`):** PulseAudio / `pipewire-pulse` socket (`$PULSE_SERVER` or `$XDG_RUNTIME_DIR/pulse/native`)
 - **Camera & Screen-Cast (`--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
-- **Desktop Portals (`--file-chooser`, `--camera`, `--screen-cast`):** `zenity`, `gdbus`
+- **Desktop Portals (`--file-chooser`, `--open-uri`):** `zenity`, `xdg-open`
 
 ## Building & Installing
 
@@ -241,8 +241,9 @@ env {
 | `workdir` | String (abs path) | `"/home/sandbox"` | Guest working directory |
 | `vcpus` | Integer (`1..=255`) | `2` | Defaults to host CPU count when `desktop #true` |
 | `memory-mib` | Integer (`>= 128`) | `2048` | Defaults to host RAM (MiB) when `desktop #true` |
-| `rootfs` | `"host-filtered"` or abs path | `"host-filtered"` | Custom rootfs cannot be combined with `flatpak` |
+| `rootfs` | `"host-filtered"` or abs path | `"host-filtered"` | Custom rootfs cannot be combined with `flatpak` or `appimage` |
 | `flatpak` | String (`APP_ID`) | None | Reverse-DNS Flatpak app ID (e.g. `"com.spotify.Client"`) |
+| `appimage` | string (abs host path) | none | Launch a host `.AppImage` mounted read-only at `/opt/microbox-appimage/<file>`; mutually exclusive with `flatpak` and custom `rootfs`; defaults `command` when omitted |
 | `home` | String (abs path) | `~/.local/share/microbox/homes/<name>` | Host path mounted as `/home/sandbox` |
 | `network` | `"none"`, `"internet"`, `"allowlist"` | `"internet"` | Guest network mode |
 | `allow-hosts` | One or more strings (repeatable) | `[]` | Host or `*.domain` patterns; required when `network "allowlist"` |
