@@ -91,6 +91,7 @@ pub struct Profile {
     pub memory_mib: u32,    // default: 2048, bounds: 128..=u32::MAX
     pub rootfs: RootfsMode, // default: HostFiltered
     pub flatpak: Option<String>,
+    pub appimage: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub mounts: Vec<MountSpec>,
     pub env: BTreeMap<String, String>,
@@ -124,6 +125,7 @@ impl Profile {
             memory_mib: DEFAULT_MEMORY_MIB,
             rootfs: RootfsMode::HostFiltered,
             flatpak: None,
+            appimage: None,
             home: None,
             mounts: Vec::new(),
             env: BTreeMap::new(),
@@ -410,6 +412,22 @@ pub fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
             return Err(ProfileError::InvalidValue {
                 field: "flatpak",
                 reason: "flatpak cannot be combined with a custom rootfs".to_string(),
+            });
+        }
+    }
+
+    if let Some(ref appimage) = profile.appimage {
+        validate_normalized_abs_path(appimage, "appimage")?;
+        if profile.flatpak.is_some() {
+            return Err(ProfileError::InvalidValue {
+                field: "appimage",
+                reason: "appimage cannot be combined with flatpak".to_string(),
+            });
+        }
+        if matches!(profile.rootfs, RootfsMode::Custom(_)) {
+            return Err(ProfileError::InvalidValue {
+                field: "appimage",
+                reason: "appimage cannot be combined with a custom rootfs".to_string(),
             });
         }
     }
@@ -853,11 +871,11 @@ mod kdl_parser {
         for node in doc.nodes() {
             let directive = node.name().value();
             match directive {
-                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "flatpak" | "home"
-                | "network" | "allow-lan" | "desktop" | "wayland" | "gpu" | "gpu-backend"
-                | "clipboard" | "audio" | "microphone" | "open-uri" | "notifications"
-                | "file-chooser" | "user-fonts" | "user-themes" | "xwayland" | "camera"
-                | "screen-cast" => {
+                "command" | "workdir" | "vcpus" | "memory-mib" | "rootfs" | "flatpak"
+                | "appimage" | "home" | "network" | "allow-lan" | "desktop" | "wayland" | "gpu"
+                | "gpu-backend" | "clipboard" | "audio" | "microphone" | "open-uri"
+                | "notifications" | "file-chooser" | "user-fonts" | "user-themes" | "xwayland"
+                | "camera" | "screen-cast" => {
                     if !seen_singletons.insert(directive) {
                         return Err(ProfileError::DuplicateDirective(directive.to_string()));
                     }
@@ -910,6 +928,11 @@ mod kdl_parser {
                             let val = single_string_arg(node, "flatpak")?;
                             validate_flatpak_app_id(val)?;
                             profile.flatpak = Some(val.to_string());
+                        }
+                        "appimage" => {
+                            let path = PathBuf::from(single_string_arg(node, "appimage")?);
+                            validate_normalized_abs_path(&path, "appimage")?;
+                            profile.appimage = Some(path);
                         }
                         "home" => {
                             let path = PathBuf::from(single_string_arg(node, "home")?);
@@ -1095,6 +1118,7 @@ mod tests {
         assert_eq!(minimal.memory_mib, 2048);
         assert_eq!(minimal.rootfs, RootfsMode::HostFiltered);
         assert_eq!(minimal.flatpak, None);
+        assert_eq!(minimal.appimage, None);
         assert_eq!(minimal.home, None);
         assert!(minimal.mounts.is_empty());
         assert!(minimal.env.is_empty());
@@ -1881,6 +1905,80 @@ mod tests {
             validate_profile(&none_lan),
             Err(ProfileError::InvalidValue {
                 field: "allow-lan",
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "kdl")]
+    #[test]
+    fn kdl_appimage_directive_and_validation() {
+        let mut p = parse_profile_kdl(
+            "obsidian",
+            r#"
+                appimage "/opt/apps/Obsidian.AppImage"
+                desktop #true
+            "#,
+        )
+        .expect("appimage KDL parses");
+        assert_eq!(
+            p.appimage.as_deref(),
+            Some(Path::new("/opt/apps/Obsidian.AppImage"))
+        );
+        assert!(p.command.is_empty());
+
+        p.command = vec!["/opt/microbox-appimage/Obsidian.AppImage".to_string()];
+        validate_profile(&p).expect("appimage with HostFiltered validates");
+
+        let dup = parse_profile_kdl(
+            "dup",
+            "appimage \"/opt/apps/A.AppImage\"\nappimage \"/opt/apps/B.AppImage\"",
+        )
+        .unwrap_err();
+        assert!(matches!(dup, ProfileError::DuplicateDirective(ref d) if d == "appimage"));
+
+        for bad in [
+            "appimage \"./Obsidian.AppImage\"",
+            "appimage \"Obsidian.AppImage\"",
+            "appimage \"/opt/apps/../Obsidian.AppImage\"",
+            "appimage \"\"",
+            "appimage 123",
+            "appimage \"/opt/a.AppImage\" \"/opt/b.AppImage\"",
+            "appimage \"/opt/a.AppImage\" { child 1; }",
+        ] {
+            let err = parse_profile_kdl("bad", bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProfileError::InvalidValue {
+                        field: "appimage",
+                        ..
+                    }
+                ),
+                "expected InvalidValue for `{bad}`, got {err:?}"
+            );
+        }
+
+        let mut flatpak_combo = Profile::with_defaults("combo");
+        flatpak_combo.command = vec!["/opt/microbox-appimage/Obsidian.AppImage".to_string()];
+        flatpak_combo.appimage = Some(PathBuf::from("/opt/apps/Obsidian.AppImage"));
+        flatpak_combo.flatpak = Some("md.obsidian.Obsidian".to_string());
+        assert!(matches!(
+            validate_profile(&flatpak_combo),
+            Err(ProfileError::InvalidValue {
+                field: "appimage",
+                ..
+            })
+        ));
+
+        let mut custom_combo = Profile::with_defaults("combo");
+        custom_combo.command = vec!["/opt/microbox-appimage/Obsidian.AppImage".to_string()];
+        custom_combo.appimage = Some(PathBuf::from("/opt/apps/Obsidian.AppImage"));
+        custom_combo.rootfs = RootfsMode::Custom(PathBuf::from("/var/lib/microbox/alpine"));
+        assert!(matches!(
+            validate_profile(&custom_combo),
+            Err(ProfileError::InvalidValue {
+                field: "appimage",
                 ..
             })
         ));

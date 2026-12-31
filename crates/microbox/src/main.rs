@@ -658,12 +658,7 @@ fn derive_appimage_profile_name(stem: &str) -> String {
     profile_name
 }
 
-fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, SupervisorError> {
-    if !raw.to_ascii_lowercase().ends_with(".appimage") {
-        return Ok(None);
-    }
-
-    let path = Path::new(raw);
+fn resolve_appimage_file(path: &Path) -> Result<(PathBuf, String), SupervisorError> {
     let canonical_path = fs::canonicalize(path)
         .map_err(|e| io_err(format!("resolve AppImage `{}`", path.display()), e))?;
     let meta = fs::metadata(&canonical_path)
@@ -686,6 +681,16 @@ fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, S
                 canonical_path.display()
             ))
         })?;
+
+    Ok((canonical_path, filename))
+}
+
+fn detect_appimage_arg(raw: &str) -> Result<Option<(String, PathBuf, String)>, SupervisorError> {
+    if !raw.to_ascii_lowercase().ends_with(".appimage") {
+        return Ok(None);
+    }
+
+    let (canonical_path, filename) = resolve_appimage_file(Path::new(raw))?;
 
     let stem = if filename.len() >= ".appimage".len()
         && filename.as_bytes()[filename.len() - ".appimage".len()..]
@@ -927,13 +932,19 @@ fn resolve_run_profile_defaults(
     let mut files_to_stage = args.grants.clone();
     if args.stage_files {
         files_to_stage.extend(args.cmd.iter().map(PathBuf::from));
-        if let Some(exe) = guest_appimage_exe {
+        if let Some(exe) = guest_appimage_exe
+            && (!from_kdl || profile.command.is_empty())
+        {
             profile.command = vec![exe];
         }
     } else if let Some(exe) = guest_appimage_exe {
-        profile.command = std::iter::once(exe)
-            .chain(args.cmd.iter().cloned())
-            .collect();
+        if !args.cmd.is_empty() {
+            profile.command = std::iter::once(exe)
+                .chain(args.cmd.iter().cloned())
+                .collect();
+        } else if !from_kdl || profile.command.is_empty() {
+            profile.command = vec![exe];
+        }
     } else if !args.cmd.is_empty() {
         profile.command = args.cmd.clone();
     }
@@ -1266,9 +1277,14 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         || args.no_camera
         || args.no_screen_cast
         || args.no_allow_lan;
-    let appimage_launch = resolve_run_appimage_launch(&mut args)?;
+    let mut appimage_launch = resolve_run_appimage_launch(&mut args)?;
 
     let (mut profile, explicit, from_kdl) = load_or_synthesize_profile(&args)?;
+    if appimage_launch.is_none()
+        && let Some(ref kdl_appimage) = profile.appimage
+    {
+        appimage_launch = Some(resolve_appimage_file(kdl_appimage)?);
+    }
     let auto_detected_flatpak = !from_kdl
         && args.flatpak.is_none()
         && profile.flatpak.is_none()
@@ -2611,6 +2627,81 @@ mod tests {
                 Some("MyApp.AppImage"),
             )
             .is_err()
+        );
+
+        // 7. KDL profile with `appimage` defaults `command` to `/opt/microbox-appimage/<file>`
+        //    when omitted, and preserves explicit KDL `command` when `args.cmd` is empty.
+        let Cli {
+            command: Commands::Run(kdl_app_args),
+        } = Cli::try_parse_from(["microbox", "run", "obsidian"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut kdl_app_profile = Profile::with_defaults("obsidian");
+        kdl_app_profile.appimage = Some(PathBuf::from("/opt/apps/Obsidian.AppImage"));
+        resolve_run_profile_defaults(
+            &mut kdl_app_profile,
+            ExplicitProfileFields::default(),
+            true,
+            &kdl_app_args,
+            false,
+            Some("Obsidian.AppImage"),
+        )
+        .expect("resolve KDL appimage without command");
+        assert_eq!(
+            kdl_app_profile.command,
+            vec!["/opt/microbox-appimage/Obsidian.AppImage"]
+        );
+
+        let mut kdl_app_explicit_cmd = Profile::with_defaults("obsidian");
+        kdl_app_explicit_cmd.appimage = Some(PathBuf::from("/opt/apps/Obsidian.AppImage"));
+        kdl_app_explicit_cmd.command = vec![
+            "/opt/microbox-appimage/Obsidian.AppImage".to_string(),
+            "--no-sandbox".to_string(),
+        ];
+        resolve_run_profile_defaults(
+            &mut kdl_app_explicit_cmd,
+            ExplicitProfileFields::default(),
+            true,
+            &kdl_app_args,
+            false,
+            Some("Obsidian.AppImage"),
+        )
+        .expect("resolve KDL appimage preserving explicit command");
+        assert_eq!(
+            kdl_app_explicit_cmd.command,
+            vec!["/opt/microbox-appimage/Obsidian.AppImage", "--no-sandbox"]
+        );
+
+        let Cli {
+            command: Commands::Run(kdl_app_stage_args),
+        } = Cli::try_parse_from(["microbox", "run", "obsidian", "--stage-files", "--", "./note.md"])
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut kdl_app_stage_profile = Profile::with_defaults("obsidian");
+        kdl_app_stage_profile.appimage = Some(PathBuf::from("/opt/apps/Obsidian.AppImage"));
+        kdl_app_stage_profile.command = vec![
+            "/opt/microbox-appimage/Obsidian.AppImage".to_string(),
+            "--enable-features=UseOzonePlatform".to_string(),
+        ];
+        let staged_kdl = resolve_run_profile_defaults(
+            &mut kdl_app_stage_profile,
+            ExplicitProfileFields::default(),
+            true,
+            &kdl_app_stage_args,
+            false,
+            Some("Obsidian.AppImage"),
+        )
+        .expect("resolve KDL appimage with --stage-files preserving explicit command");
+        assert_eq!(staged_kdl, vec![PathBuf::from("./note.md")]);
+        assert_eq!(
+            kdl_app_stage_profile.command,
+            vec![
+                "/opt/microbox-appimage/Obsidian.AppImage",
+                "--enable-features=UseOzonePlatform",
+            ]
         );
     }
 

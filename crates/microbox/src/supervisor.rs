@@ -1111,6 +1111,7 @@ mod tests {
             memory_mib: 4096,
             rootfs: RootfsMode::HostFiltered,
             flatpak: None,
+            appimage: None,
             home: Some(home.clone()),
             mounts: vec![
                 // Intentionally nested before parent to test sorting.
@@ -1291,6 +1292,7 @@ mod tests {
             memory_mib: 1024,
             rootfs: RootfsMode::Custom(rootfs.clone()),
             flatpak: None,
+            appimage: None,
             home: Some(home.clone()),
             mounts: Vec::new(),
             env: BTreeMap::new(),
@@ -1441,6 +1443,7 @@ mod tests {
             memory_mib: 512,
             rootfs: RootfsMode::HostFiltered,
             flatpak: None,
+            appimage: None,
             home: Some(home.clone()),
             mounts: Vec::new(),
             env: BTreeMap::new(),
