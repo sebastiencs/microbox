@@ -19,9 +19,9 @@ mod wayland_dnd_proxy;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -941,8 +941,8 @@ fn resolve_run_profile_defaults(
     Ok(files_to_stage)
 }
 
-fn finalize_run_profile_command(profile: &mut Profile, from_kdl: bool, stage_files: bool) {
-    if profile.command.is_empty() && !stage_files && !from_kdl {
+fn finalize_run_profile_command(profile: &mut Profile, from_kdl: bool) {
+    if profile.command.is_empty() && !from_kdl {
         profile.command = vec![profile.name.clone()];
     }
 }
@@ -1299,7 +1299,7 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         }
         resolved_flatpak = Some(resolved);
     }
-    finalize_run_profile_command(&mut profile, from_kdl, args.stage_files);
+    finalize_run_profile_command(&mut profile, from_kdl);
 
     validate_profile(&profile)?;
 
@@ -1333,6 +1333,17 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
     let send_stdin = !args.detach && !desktop_non_interactive;
 
     if UnixStream::connect(&sock_path).is_ok() {
+        if let Some((_, ref filename)) = appimage_launch {
+            let staged = default_state_dir(&profile.name)?
+                .join("appimage")
+                .join(filename);
+            if !staged.is_file() {
+                return Err(SupervisorError::Protocol(format!(
+                    "profile `{}` is already running without staged AppImage `{filename}`; stop it first with `microbox stop {}`",
+                    profile.name, profile.name
+                )));
+            }
+        }
         if passed_boot_overrides {
             eprintln!(
                 "note: attaching to running session `{}`; --desktop/--cli/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast/--no-* apply only on initial VM boot",
@@ -1397,7 +1408,20 @@ fn run_command(mut args: RunArgs) -> Result<i32, SupervisorError> {
         .then(|| profile_proxy_path(&runtime_dir, &profile.name))
         .transpose()?;
     let (wayland_socket, wl_proxy_bin) = if profile.wayland {
-        wayland_ctx::resolve_host_wayland_socket()?;
+        wayland_ctx::resolve_host_wayland_socket().map_err(|err| {
+            if !from_kdl && !args.wayland && !args.desktop {
+                match err {
+                    SupervisorError::Protocol(msg) => SupervisorError::Protocol(format!(
+                        "{msg} (hint: pass --cli for a headless terminal sandbox, or --no-wayland)"
+                    )),
+                    other => SupervisorError::Protocol(format!(
+                        "{other} (hint: pass --cli for a headless terminal sandbox, or --no-wayland)"
+                    )),
+                }
+            } else {
+                err
+            }
+        })?;
         let wl_proxy = resolve_binary("microbox-wl-proxy", args.wl_proxy, "MICROBOX_WL_PROXY")?;
         let wl_sock = profile_wayland_path(&runtime_dir, &profile.name)?;
         (Some(wl_sock), Some(wl_proxy))
@@ -1568,6 +1592,39 @@ fn stop_command(args: StopArgs) -> Result<(), SupervisorError> {
     stop_session(&sock_path, args.force).map_err(|err| map_not_running(&args.profile, err))
 }
 
+fn maybe_reopen_or_rewind_log(
+    log_path: &Path,
+    file: &mut fs::File,
+    ino: &mut u64,
+    pos: &mut u64,
+) -> Result<bool, SupervisorError> {
+    if let Ok(meta) = fs::metadata(log_path)
+        && meta.ino() != *ino
+    {
+        if let Ok(reopened) = fs::File::open(log_path) {
+            let reopened_ino = reopened
+                .metadata()
+                .map(|m| m.ino())
+                .unwrap_or_else(|_| meta.ino());
+            *file = reopened;
+            *ino = reopened_ino;
+            *pos = 0;
+            return Ok(true);
+        }
+    } else if file
+        .metadata()
+        .map_err(|e| io_err(format!("stat log `{}`", log_path.display()), e))?
+        .len()
+        < *pos
+    {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| io_err(format!("seek log `{}`", log_path.display()), e))?;
+        *pos = 0;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_logs(args: LogsArgs) -> Result<(), SupervisorError> {
     validate_profile_name(&args.profile)?;
     let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
@@ -1591,6 +1648,11 @@ fn run_logs(args: LogsArgs) -> Result<(), SupervisorError> {
         }
     })?;
 
+    let mut pos: u64 = 0;
+    let mut ino: u64 = file
+        .metadata()
+        .map_err(|e| io_err(format!("stat log `{}`", log_path.display()), e))?
+        .ino();
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut buf = [0u8; 8192];
@@ -1606,9 +1668,13 @@ fn run_logs(args: LogsArgs) -> Result<(), SupervisorError> {
                 if !args.follow {
                     return Ok(());
                 }
+                if maybe_reopen_or_rewind_log(&log_path, &mut file, &mut ino, &mut pos)? {
+                    continue;
+                }
                 thread::sleep(Duration::from_millis(100));
             }
             Ok(n) => {
+                pos += n as u64;
                 if let Err(err) = out.write_all(&buf[..n]) {
                     if err.kind() == io::ErrorKind::BrokenPipe {
                         return Ok(());
@@ -2385,7 +2451,7 @@ mod tests {
         )
         .expect("resolve ad-hoc firefox");
         assert!(staged.is_empty());
-        finalize_run_profile_command(&mut firefox_profile, false, firefox_args.stage_files);
+        finalize_run_profile_command(&mut firefox_profile, false);
         assert!(firefox_profile.wayland);
         assert!(firefox_profile.gpu);
         assert!(firefox_profile.audio);
@@ -2393,6 +2459,29 @@ mod tests {
         assert_eq!(firefox_profile.command, vec!["firefox"]);
         assert_eq!(firefox_profile.flatpak, None);
         validate_profile(&firefox_profile).expect("ad-hoc firefox validates");
+
+        // 1b. Ad-hoc `microbox run firefox --stage-files -- ./doc.pdf`: still gets command = ["firefox"].
+        let Cli {
+            command: Commands::Run(firefox_stage_args),
+        } = Cli::try_parse_from(["microbox", "run", "firefox", "--stage-files", "--", "./doc.pdf"])
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let mut firefox_stage_profile = Profile::with_defaults(&firefox_stage_args.profile);
+        let staged_docs = resolve_run_profile_defaults(
+            &mut firefox_stage_profile,
+            ExplicitProfileFields::default(),
+            false,
+            &firefox_stage_args,
+            false,
+            None,
+        )
+        .expect("resolve ad-hoc firefox --stage-files");
+        assert_eq!(staged_docs, vec![PathBuf::from("./doc.pdf")]);
+        finalize_run_profile_command(&mut firefox_stage_profile, false);
+        assert_eq!(firefox_stage_profile.command, vec!["firefox"]);
+        validate_profile(&firefox_stage_profile).expect("ad-hoc firefox --stage-files validates");
 
         // 2. Ad-hoc `microbox run dev --cli -- bash`: stays headless with command = ["bash"].
         let Cli {
@@ -2411,7 +2500,7 @@ mod tests {
             None,
         )
         .expect("resolve ad-hoc --cli");
-        finalize_run_profile_command(&mut cli_profile, false, cli_args.stage_files);
+        finalize_run_profile_command(&mut cli_profile, false);
         assert!(!cli_profile.wayland);
         assert!(!cli_profile.gpu);
         assert!(!cli_profile.audio);
@@ -2439,7 +2528,7 @@ mod tests {
         assert_eq!(fp_profile.flatpak.as_deref(), Some("com.spotify.Client"));
         // Simulates Flatpak metadata command population before finalize_run_profile_command.
         fp_profile.command = vec!["spotify".to_string()];
-        finalize_run_profile_command(&mut fp_profile, false, fp_args.stage_files);
+        finalize_run_profile_command(&mut fp_profile, false);
         assert_eq!(fp_profile.command, vec!["spotify"]);
 
         // 4. Existing KDL profile is not mutated to desktop by default.
@@ -2460,7 +2549,7 @@ mod tests {
             None,
         )
         .expect("resolve existing KDL profile");
-        finalize_run_profile_command(&mut kdl_profile, true, kdl_args.stage_files);
+        finalize_run_profile_command(&mut kdl_profile, true);
         assert!(!kdl_profile.wayland);
         assert!(!kdl_profile.gpu);
         assert_eq!(kdl_profile.flatpak, None);
@@ -2477,7 +2566,7 @@ mod tests {
             None,
         )
         .expect("resolve empty KDL profile");
-        finalize_run_profile_command(&mut empty_kdl_profile, true, kdl_args.stage_files);
+        finalize_run_profile_command(&mut empty_kdl_profile, true);
         assert!(empty_kdl_profile.command.is_empty());
         assert!(validate_profile(&empty_kdl_profile).is_err());
 
@@ -2689,7 +2778,6 @@ mod tests {
 
     #[test]
     fn stage_single_appimage_isolates_file_and_sets_exec_bit() {
-        use std::os::unix::fs::MetadataExt;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2746,6 +2834,56 @@ mod tests {
             0o644
         );
         assert_eq!(fs::read(&staged_non_exec).unwrap(), b"non-exec-appimage");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maybe_reopen_or_rewind_log_handles_truncation_and_replacement() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-log-follow-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("vm.log");
+
+        fs::write(&log_path, b"first-boot-output\n").unwrap();
+        let mut file = fs::File::open(&log_path).unwrap();
+        let mut ino = file.metadata().unwrap().ino();
+        let mut buf = String::new();
+        let n = file.read_to_string(&mut buf).unwrap();
+        let mut pos = n as u64;
+        assert_eq!(buf, "first-boot-output\n");
+
+        // No change yet -> returns Ok(false).
+        assert!(!maybe_reopen_or_rewind_log(&log_path, &mut file, &mut ino, &mut pos).unwrap());
+
+        // 1. Truncate in place and write shorter content -> rewinds to offset 0.
+        fs::write(&log_path, b"reboot\n").unwrap();
+        assert!(maybe_reopen_or_rewind_log(&log_path, &mut file, &mut ino, &mut pos).unwrap());
+        assert_eq!(pos, 0);
+        buf.clear();
+        let n = file.read_to_string(&mut buf).unwrap();
+        pos += n as u64;
+        assert_eq!(buf, "reboot\n");
+
+        // 2. Replace log file with a new inode -> reopens new file from offset 0.
+        let rotated_path = root.join("vm.log.new");
+        fs::write(&rotated_path, b"replaced-log-file-content\n").unwrap();
+        let expected_ino = fs::metadata(&rotated_path).unwrap().ino();
+        assert_ne!(expected_ino, ino);
+        fs::rename(&rotated_path, &log_path).unwrap();
+
+        assert!(maybe_reopen_or_rewind_log(&log_path, &mut file, &mut ino, &mut pos).unwrap());
+        assert_eq!(ino, expected_ino);
+        assert_eq!(pos, 0);
+        buf.clear();
+        file.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "replaced-log-file-content\n");
 
         let _ = fs::remove_dir_all(&root);
     }
