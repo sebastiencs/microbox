@@ -39,6 +39,8 @@ pub enum SupervisorError {
 pub struct HostEtcPaths {
     pub pki_ca_trust: Option<PathBuf>,
     pub pki_tls_certs: Option<PathBuf>,
+    pub ssl_certs: Option<PathBuf>,
+    pub ca_certificates: Option<PathBuf>,
     pub fonts: Option<PathBuf>,
     pub ld_so_cache: Option<PathBuf>,
 }
@@ -108,6 +110,8 @@ pub fn probe_host_etc() -> HostEtcPaths {
     HostEtcPaths {
         pki_ca_trust: dir_if_exists("/etc/pki/ca-trust"),
         pki_tls_certs: dir_if_exists("/etc/pki/tls/certs"),
+        ssl_certs: dir_if_exists("/etc/ssl/certs"),
+        ca_certificates: dir_if_exists("/etc/ca-certificates"),
         fonts: dir_if_exists("/etc/fonts"),
         ld_so_cache: file_if_exists("/etc/ld.so.cache"),
     }
@@ -593,6 +597,12 @@ pub fn build_launch_spec(
                         "pki-tls-certs",
                         &host_etc.pki_tls_certs,
                         "/etc/pki/tls/certs",
+                    ),
+                    ("etc-ssl-certs", &host_etc.ssl_certs, "/etc/ssl/certs"),
+                    (
+                        "etc-ca-certificates",
+                        &host_etc.ca_certificates,
+                        "/etc/ca-certificates",
                     ),
                     ("etc-fonts", &host_etc.fonts, "/etc/fonts"),
                 ] {
@@ -1130,6 +1140,8 @@ mod tests {
         let host_etc = HostEtcPaths {
             pki_ca_trust: Some(PathBuf::from("/etc/pki/ca-trust")),
             pki_tls_certs: Some(PathBuf::from("/etc/pki/tls/certs")),
+            ssl_certs: Some(PathBuf::from("/etc/ssl/certs")),
+            ca_certificates: Some(PathBuf::from("/etc/ca-certificates")),
             fonts: Some(PathBuf::from("/etc/fonts")),
             ld_so_cache: Some(PathBuf::from("/etc/ld.so.cache")),
         };
@@ -1192,7 +1204,13 @@ mod tests {
         assert_eq!(usr_mount.target, PathBuf::from("/usr"));
 
         // Verify TLS trust shares are RO and private TLS / host secrets are never shared.
-        for tag in ["pki-ca-trust", "pki-tls-certs", "etc-fonts"] {
+        for (tag, target) in [
+            ("pki-ca-trust", "/etc/pki/ca-trust"),
+            ("pki-tls-certs", "/etc/pki/tls/certs"),
+            ("etc-ssl-certs", "/etc/ssl/certs"),
+            ("etc-ca-certificates", "/etc/ca-certificates"),
+            ("etc-fonts", "/etc/fonts"),
+        ] {
             let share = spec
                 .fs_shares
                 .iter()
@@ -1200,6 +1218,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing share {tag}"));
             assert!(share.read_only);
             assert_eq!(share.fixed_owner, Some((0, 0)));
+
+            let mount = spec
+                .guest_config
+                .mounts
+                .iter()
+                .find(|m| m.tag == tag)
+                .unwrap_or_else(|| panic!("missing guest mount {tag}"));
+            assert!(mount.read_only);
+            assert!(mount.nosuid);
+            assert_eq!(mount.target, PathBuf::from(target));
         }
         assert!(
             !spec
@@ -1279,6 +1307,8 @@ mod tests {
         let host_etc = HostEtcPaths {
             pki_ca_trust: Some(PathBuf::from("/etc/pki/ca-trust")),
             pki_tls_certs: Some(PathBuf::from("/etc/pki/tls/certs")),
+            ssl_certs: None,
+            ca_certificates: None,
             fonts: Some(PathBuf::from("/etc/fonts")),
             ld_so_cache: Some(PathBuf::from("/etc/ld.so.cache")),
         };
@@ -2549,6 +2579,8 @@ mod tests {
         let host_etc = HostEtcPaths {
             pki_ca_trust: Some(PathBuf::from("/etc/pki/ca-trust")),
             pki_tls_certs: Some(PathBuf::from("/etc/pki/tls/certs")),
+            ssl_certs: Some(PathBuf::from("/etc/ssl/certs")),
+            ca_certificates: Some(PathBuf::from("/etc/ca-certificates")),
             fonts: Some(PathBuf::from("/etc/fonts")),
             ld_so_cache: Some(PathBuf::from("/etc/ld.so.cache")),
         };
@@ -2583,7 +2615,13 @@ mod tests {
         assert_eq!(spec.ld_so_cache_path, None);
         assert!(!spec.guest_config.has_ld_so_cache);
 
-        for omitted_tag in ["pki-ca-trust", "pki-tls-certs", "etc-fonts"] {
+        for omitted_tag in [
+            "pki-ca-trust",
+            "pki-tls-certs",
+            "etc-ssl-certs",
+            "etc-ca-certificates",
+            "etc-fonts",
+        ] {
             assert!(!spec.fs_shares.iter().any(|s| s.tag == omitted_tag));
             assert!(
                 !spec
