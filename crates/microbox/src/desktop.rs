@@ -420,9 +420,10 @@ pub fn write_desktop_entry(
         && !profile_path.exists()
     {
         eprintln!(
-            "microbox: note: profile config `{}` does not exist yet; create it before launching from the desktop entry (or run `microbox run {} --desktop -- <cmd>` ad-hoc)",
+            "microbox: note: profile config `{}` does not exist yet; run `microbox run {}` (or create `{}`)",
             profile_path.display(),
-            opts.profile
+            opts.profile,
+            profile_path.display(),
         );
     }
 
