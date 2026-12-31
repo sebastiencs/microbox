@@ -49,7 +49,8 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
 - **Audio (`--audio`, `--microphone`):** PulseAudio / `pipewire-pulse` socket (`$PULSE_SERVER` or `$XDG_RUNTIME_DIR/pulse/native`)
 - **Camera & Screen-Cast (`--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
 - **Desktop Portals (`--file-chooser`, `--open-uri`):** `zenity`, `xdg-open`
-- **AMD DRM Native Context (`--gpu-backend drm`):** optional `amdgpu-virtio` bundle (`~/.local/share/microbox/amdgpu-virtio/`), built via `./scripts/build-amdgpu-virtio.sh` (checked on AMD hosts by `microbox doctor`)
+- **Venus Vulkan GPU (`--gpu-backend venus`):** host `/usr/share/vulkan/icd.d/virtio_icd.<arch>.json` (`mesa-vulkan-drivers` / `vulkan-virtio`), or optional fallback `venus-icd` bundle (`~/.local/share/microbox/venus-icd/`) installed with zero `sudo` via `microbox setup` or `./scripts/install-venus-icd.sh` (checked by `microbox doctor`)
+- **AMD DRM Native Context (`--gpu-backend drm`):** optional `amdgpu-virtio` bundle (`~/.local/share/microbox/amdgpu-virtio/`), built via `microbox setup` or `./scripts/build-amdgpu-virtio.sh` (checked on AMD hosts by `microbox doctor`)
 
 ## Building & Installing
 
@@ -69,10 +70,28 @@ Checked by `microbox doctor` (warnings only if absent; needed when using the cor
    ./scripts/install.sh
    ```
    Override the installation prefix with `PREFIX=/usr/local ./scripts/install.sh` if desired.
-4. Verify your environment:
+4. Verify your environment and install any optional GPU acceleration bundles if needed:
    ```bash
    microbox doctor
+   microbox setup
    ```
+
+### Venus Vulkan ICD Fallback (`venus-icd`)
+
+Custom Mesa distributions such as Fedora Aurora (`mesa-aurora-vulkan-drivers`) omit the `virtio` Vulkan driver (`/usr/share/vulkan/icd.d/virtio_icd.<arch>.json`), causing guest Vulkan/Venus workloads to fall back to software rendering. `microbox` supports a side-by-side `venus-icd` fallback bundle installed with zero `sudo` and zero compilation:
+
+```bash
+microbox setup
+# Or run the standalone script directly (supports --from-source on non-RPM distros):
+./scripts/install-venus-icd.sh
+microbox doctor
+```
+
+Once installed into `~/.local/share/microbox/venus-icd/` (override with `INSTALL_DIR` at install time or `MICROBOX_VENUS_ICD_DIR` at runtime):
+
+- **Host ICD always wins:** When `/usr/share/vulkan/icd.d/virtio_icd.<arch>.json` exists on the host, `microbox` uses it directly without extra mounts or environment overrides.
+- **Automatic fallback wiring:** When the host ICD is absent for a Venus GPU `host-filtered` (non-Flatpak) VM, `microbox` validates `libvulkan_virtio.so` with `ldd`, mounts the bundle read-only at `/opt/venus-icd`, and sets `VK_DRIVER_FILES=/opt/venus-icd/virtio_icd.guest.json` (preserving explicit `-e`/`--env` overrides).
+- **Pre-flight warning:** If neither a host Venus ICD nor a healthy fallback bundle is present, `microbox` prints a 1-line warning at VM boot and `microbox doctor` reports `venus-icd` as a warning with remediation instructions.
 
 ### AMD DRM Native Context (`amdgpu-virtio`)
 
@@ -159,6 +178,9 @@ microbox desktop browser --from firefox.desktop --name "Firefox (Microbox)"
 
 # Check host prerequisites and helper binaries
 microbox doctor
+
+# Auto-detect and install missing GPU acceleration bundles (zero sudo for Venus ICD)
+microbox setup
 ```
 
 ## CLI Reference
@@ -173,6 +195,7 @@ microbox doctor
 | `microbox stop [--force] <PROFILE>` | Stop a running Session VM |
 | `microbox logs [--supervisor] [-f\|--follow] <PROFILE>` | Show or follow the VM or supervisor log for a profile |
 | `microbox desktop [OPTIONS] <PROFILE>` | Generate an XDG `.desktop` launcher for a profile |
+| `microbox setup [gpu\|venus-icd\|amdgpu-virtio]` | Auto-detect and install optional GPU acceleration bundles (`--dry-run`, `--force`) |
 | `microbox doctor` | Check host prerequisites and helper binaries |
 
 ### `microbox run` Options
@@ -223,6 +246,12 @@ microbox doctor
 - `--name <NAME>` — Override the desktop entry `Name`
 - `--icon <ICON>` — Override the desktop entry `Icon`
 - `--out <PATH>` — Output `.desktop` file path (defaults to `$XDG_DATA_HOME/applications/microbox-<profile>.desktop`)
+
+### `microbox setup` Options
+
+- `[TARGET]` — Component to set up: `gpu` (auto-detect, default), `venus-icd`, or `amdgpu-virtio`
+- `--dry-run` — Show what would be installed without modifying disk
+- `--force` — Reinstall even if the component is already healthy
 
 ## KDL Profile Configuration
 
