@@ -42,6 +42,8 @@ pub struct ExecParams {
     pub tty: bool,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub detach: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -787,6 +789,7 @@ mod tests {
             tty: true,
             cols: 120,
             rows: 40,
+            detach: false,
         };
 
         let guest_msgs = vec![
@@ -867,6 +870,34 @@ mod tests {
             read_json_frame::<_, HostControl>(&mut cursor).expect("EOF"),
             None
         );
+    }
+
+    #[test]
+    fn exec_params_detach_json_roundtrip_and_default() {
+        let omitted_json = r#"{
+            "command": ["/bin/echo", "hi"],
+            "workdir": "/workspace",
+            "env": {},
+            "tty": false,
+            "cols": 80,
+            "rows": 24
+        }"#;
+        let decoded: ExecParams =
+            serde_json::from_str(omitted_json).expect("decode ExecParams without detach");
+        assert!(!decoded.detach);
+
+        let detached = ExecParams {
+            detach: true,
+            ..decoded.clone()
+        };
+        let mut buf = Vec::new();
+        write_json_frame(&mut buf, &GuestControl::Exec(detached.clone()))
+            .expect("write detached GuestControl");
+        let mut cursor = Cursor::new(&buf);
+        let roundtrip = read_json_frame::<_, GuestControl>(&mut cursor)
+            .expect("read detached GuestControl")
+            .expect("expected Exec frame");
+        assert_eq!(roundtrip, GuestControl::Exec(detached));
     }
 
     #[test]

@@ -355,6 +355,7 @@ fn relay_exec(mut cli_stream: UnixStream, vsock_path: &Path, params: ExecParams)
         }
     };
 
+    let detach = params.detach;
     if let Err(err) = write_json_frame(&mut vsock_stream, &GuestControl::Exec(params)) {
         let _ = write_json_frame(
             &mut cli_stream,
@@ -466,7 +467,12 @@ fn relay_exec(mut cli_stream: UnixStream, vsock_path: &Path, params: ExecParams)
                     continue;
                 };
                 let host_ctrl = match ctrl {
-                    GuestControl::Started { id, pid } => Some(HostControl::Started { id, pid }),
+                    GuestControl::Started { id, pid } => {
+                        if detach {
+                            saw_terminal_reply = true;
+                        }
+                        Some(HostControl::Started { id, pid })
+                    }
                     GuestControl::Exited { code } => {
                         saw_terminal_reply = true;
                         Some(HostControl::Exited { code })

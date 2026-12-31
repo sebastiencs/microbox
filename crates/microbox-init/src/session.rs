@@ -482,6 +482,7 @@ enum ChildIo {
         stderr_r: OwnedFd,
         stderr_w: OwnedFd,
     },
+    Detached,
 }
 
 fn spawn_output_reader(
@@ -540,7 +541,7 @@ fn handle_exec(
         Ok(ResolvedExe::Path(cstr)) => cstr,
         Ok(ResolvedExe::NotFound(code)) => {
             let msg = format!("microbox-init: command not found: {}\n", params.command[0]);
-            let stream_kind = if params.tty {
+            let stream_kind = if params.tty && !params.detach {
                 FrameKind::StdoutData
             } else {
                 FrameKind::StderrData
@@ -621,7 +622,9 @@ fn handle_exec(
         .chain(std::iter::once(std::ptr::null()))
         .collect();
 
-    let child_io = if params.tty {
+    let child_io = if params.detach {
+        ChildIo::Detached
+    } else if params.tty {
         match open_pty(cfg.uid, cfg.gid, params.cols, params.rows) {
             Ok(pair) => ChildIo::Tty(pair),
             Err(err) => {
@@ -734,6 +737,20 @@ fn handle_exec(
                     }
                 }
             },
+            ChildIo::Detached => unsafe {
+                let _ = libc::setpgid(0, 0);
+                let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                if devnull_fd < 0
+                    || libc::dup2(devnull_fd, libc::STDIN_FILENO) < 0
+                    || libc::dup2(devnull_fd, libc::STDOUT_FILENO) < 0
+                    || libc::dup2(devnull_fd, libc::STDERR_FILENO) < 0
+                {
+                    libc::_exit(125);
+                }
+                if devnull_fd > libc::STDERR_FILENO {
+                    let _ = libc::close(devnull_fd);
+                }
+            },
         }
 
         if unsafe { libc::chdir(workdir_cstr.as_ptr()) } != 0 {
@@ -819,6 +836,7 @@ fn handle_exec(
             );
             (None, Some(stdin_w), vec![stdout_reader, stderr_reader])
         }
+        ChildIo::Detached => (None, None, Vec::new()),
     };
 
     let proc_id = {
@@ -844,6 +862,19 @@ fn handle_exec(
         id: proc_id,
         pid: child_pid,
     });
+
+    if params.detach {
+        let wait_registry = Arc::clone(registry);
+        thread::spawn(move || {
+            let _ = exit_rx.recv();
+            let (lock, cvar) = &*wait_registry;
+            let mut reg = lock.lock().expect("session registry lock poisoned");
+            reg.procs.remove(&proc_id);
+            cvar.notify_all();
+        });
+        drain_vsock_peer_before_shutdown(conn.raw_fd());
+        return;
+    }
 
     let wait_conn = Arc::clone(&conn);
     let wait_registry = Arc::clone(registry);

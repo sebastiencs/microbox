@@ -46,13 +46,16 @@ fn query_terminal_size() -> (u16, u16) {
 }
 
 /// Builds [`ExecParams`] by detecting whether host stdin/stdout are a TTY and reading terminal dimensions.
-pub fn build_exec_params(
+pub fn build_exec_params_with_options(
     command: Vec<String>,
     workdir: PathBuf,
     mut env: BTreeMap<String, String>,
+    force_no_tty: bool,
+    detach: bool,
 ) -> ExecParams {
-    let tty =
-        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let tty = !force_no_tty
+        && !detach
+        && unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     let (cols, rows) = if tty { query_terminal_size() } else { (80, 24) };
     if tty
         && !env.contains_key("TERM")
@@ -69,7 +72,17 @@ pub fn build_exec_params(
         tty,
         cols,
         rows,
+        detach,
     }
+}
+
+/// Builds [`ExecParams`] by detecting whether host stdin/stdout are a TTY and reading terminal dimensions.
+pub fn build_exec_params(
+    command: Vec<String>,
+    workdir: PathBuf,
+    env: BTreeMap<String, String>,
+) -> ExecParams {
+    build_exec_params_with_options(command, workdir, env, false, false)
 }
 
 fn create_nonblocking_pipe() -> Result<(OwnedFd, OwnedFd), SupervisorError> {
@@ -273,6 +286,63 @@ fn run_input_loop(
     }
 }
 
+fn read_exec_frames(
+    stream_reader: &mut UnixStream,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    detach: bool,
+) -> Result<i32, SupervisorError> {
+    loop {
+        match read_frame(stream_reader) {
+            Ok(Some((FrameKind::StdoutData, payload))) => {
+                if let Err(err) = stdout.write_all(&payload).and_then(|()| stdout.flush()) {
+                    return Err(io_err("write stdout", err));
+                }
+            }
+            Ok(Some((FrameKind::StderrData, payload))) => {
+                if let Err(err) = stderr.write_all(&payload).and_then(|()| stderr.flush()) {
+                    return Err(io_err("write stderr", err));
+                }
+            }
+            Ok(Some((FrameKind::ControlJson, payload))) => {
+                let msg: HostControl = match serde_json::from_slice(&payload) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Err(SupervisorError::Protocol(format!(
+                            "decode host control frame: {err}"
+                        )));
+                    }
+                };
+                match msg {
+                    HostControl::Started { .. } => {
+                        if detach {
+                            return Ok(0);
+                        }
+                    }
+                    HostControl::Exited { code } => return Ok(code),
+                    HostControl::Error { message } => {
+                        return Err(SupervisorError::Protocol(message));
+                    }
+                    other => {
+                        return Err(SupervisorError::Protocol(format!(
+                            "unexpected control frame from supervisor: {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Some((FrameKind::StdinData, _))) => {}
+            Ok(None) => {
+                return Err(SupervisorError::Protocol(
+                    "session socket closed before exit status".to_string(),
+                ));
+            }
+            Err(err) => {
+                return Err(io_err("read session frame", err));
+            }
+        }
+    }
+}
+
 fn run_exec_with_io(
     sock_path: &Path,
     params: ExecParams,
@@ -280,6 +350,7 @@ fn run_exec_with_io(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     install_signals: bool,
+    send_stdin: bool,
 ) -> Result<i32, SupervisorError> {
     let stream = UnixStream::connect(sock_path)
         .map_err(|e| io_err(format!("connect `{}`", sock_path.display()), e))?;
@@ -288,76 +359,42 @@ fn run_exec_with_io(
         .map_err(|e| io_err("clone session socket", e))?;
     let mut stream_writer = stream;
 
-    write_json_frame(&mut stream_writer, &HostControl::Exec(params.clone()))
+    let detach = params.detach;
+    let tty = params.tty;
+    write_json_frame(&mut stream_writer, &HostControl::Exec(params))
         .map_err(|e| io_err("send exec request", e))?;
+
+    if detach {
+        return read_exec_frames(&mut stream_reader, stdout, stderr, true);
+    }
 
     let (sig_pipe_r, sig_pipe_w) = create_nonblocking_pipe()?;
     let (stop_pipe_r, stop_pipe_w) = create_nonblocking_pipe()?;
 
-    let _raw_guard = if params.tty {
+    let _raw_guard = if tty {
         Some(RawTermiosGuard::enter(stdin_fd)?)
     } else {
         None
     };
     let _sig_guard = if install_signals {
-        Some(ClientSignalGuard::install(
-            params.tty,
-            sig_pipe_w.as_raw_fd(),
-        )?)
+        Some(ClientSignalGuard::install(tty, sig_pipe_w.as_raw_fd())?)
     } else {
         None
     };
 
-    let tty = params.tty;
+    let input_stdin_fd = if !send_stdin && !tty {
+        write_json_frame(&mut stream_writer, &HostControl::StdinEof)
+            .map_err(|e| io_err("send stdin eof", e))?;
+        -1
+    } else {
+        stdin_fd
+    };
+
     let input_handle = thread::spawn(move || {
-        run_input_loop(stdin_fd, tty, sig_pipe_r, stop_pipe_r, stream_writer);
+        run_input_loop(input_stdin_fd, tty, sig_pipe_r, stop_pipe_r, stream_writer);
     });
 
-    let result = loop {
-        match read_frame(&mut stream_reader) {
-            Ok(Some((FrameKind::StdoutData, payload))) => {
-                if let Err(err) = stdout.write_all(&payload).and_then(|()| stdout.flush()) {
-                    break Err(io_err("write stdout", err));
-                }
-            }
-            Ok(Some((FrameKind::StderrData, payload))) => {
-                if let Err(err) = stderr.write_all(&payload).and_then(|()| stderr.flush()) {
-                    break Err(io_err("write stderr", err));
-                }
-            }
-            Ok(Some((FrameKind::ControlJson, payload))) => {
-                let msg: HostControl = match serde_json::from_slice(&payload) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        break Err(SupervisorError::Protocol(format!(
-                            "decode host control frame: {err}"
-                        )));
-                    }
-                };
-                match msg {
-                    HostControl::Started { .. } => {}
-                    HostControl::Exited { code } => break Ok(code),
-                    HostControl::Error { message } => {
-                        break Err(SupervisorError::Protocol(message));
-                    }
-                    other => {
-                        break Err(SupervisorError::Protocol(format!(
-                            "unexpected control frame from supervisor: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Some((FrameKind::StdinData, _))) => {}
-            Ok(None) => {
-                break Err(SupervisorError::Protocol(
-                    "session socket closed before exit status".to_string(),
-                ));
-            }
-            Err(err) => {
-                break Err(io_err("read session frame", err));
-            }
-        }
-    };
+    let result = read_exec_frames(&mut stream_reader, stdout, stderr, false);
 
     let wake: u8 = 1;
     unsafe {
@@ -369,8 +406,12 @@ fn run_exec_with_io(
     result
 }
 
-/// Attaches to an active Session VM supervisor socket, executes `params`, and returns the guest exit code.
-pub fn run_exec_over_socket(sock_path: &Path, params: ExecParams) -> Result<i32, SupervisorError> {
+/// Attaches to an active Session VM supervisor socket, executes `params`, and sends stdin only when `send_stdin` is true.
+pub fn run_exec_over_socket_with_options(
+    sock_path: &Path,
+    params: ExecParams,
+    send_stdin: bool,
+) -> Result<i32, SupervisorError> {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut stdout_lock = stdout.lock();
@@ -382,7 +423,14 @@ pub fn run_exec_over_socket(sock_path: &Path, params: ExecParams) -> Result<i32,
         &mut stdout_lock,
         &mut stderr_lock,
         true,
+        send_stdin,
     )
+}
+
+/// Attaches to an active Session VM supervisor socket, executes `params`, and returns the guest exit code.
+pub fn run_exec_over_socket(sock_path: &Path, params: ExecParams) -> Result<i32, SupervisorError> {
+    let send_stdin = !params.detach;
+    run_exec_over_socket_with_options(sock_path, params, send_stdin)
 }
 
 /// Queries active session information from a running supervisor socket.
@@ -547,6 +595,7 @@ mod tests {
             tty: false,
             cols: 80,
             rows: 24,
+            detach: false,
         };
 
         let mut stdout_buf = Vec::new();
@@ -558,6 +607,7 @@ mod tests {
             &mut stdout_buf,
             &mut stderr_buf,
             false,
+            true,
         )
         .expect("run exec over mock socket");
 
@@ -565,6 +615,150 @@ mod tests {
         assert_eq!(code, 7);
         assert_eq!(stdout_buf, b"hello-stdout\n");
         assert_eq!(stderr_buf, b"warn-stderr\n");
+    }
+
+    #[test]
+    fn detach_exec_returns_zero_on_started_and_handles_early_exit() {
+        let dir = TempDir::new("mock-detach");
+        let sock_path = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            // 1. Detached launch returns Ok(0) immediately on Started without waiting for Exited.
+            let (mut s1, _) = listener.accept().expect("accept detach client");
+            let req1 = read_json_frame::<_, HostControl>(&mut s1)
+                .expect("read detach exec")
+                .expect("expected HostControl::Exec");
+            match req1 {
+                HostControl::Exec(params) => assert!(params.detach),
+                other => panic!("expected HostControl::Exec, got {other:?}"),
+            }
+            write_json_frame(&mut s1, &HostControl::Started { id: 1, pid: 101 })
+                .expect("send Started");
+            // Keep socket open until client returns Ok(0).
+            let _ = hold_rx.recv();
+
+            // 2. Early exit before Started (e.g. command not found) forwards stderr and returns code.
+            let (mut s2, _) = listener.accept().expect("accept early-exit client");
+            let req2 = read_json_frame::<_, HostControl>(&mut s2)
+                .expect("read early-exit exec")
+                .expect("expected HostControl::Exec");
+            match req2 {
+                HostControl::Exec(params) => assert!(params.detach),
+                other => panic!("expected HostControl::Exec, got {other:?}"),
+            }
+            write_frame(
+                &mut s2,
+                FrameKind::StderrData,
+                b"microbox-init: command not found: missing\n",
+            )
+            .expect("send stderr");
+            write_json_frame(&mut s2, &HostControl::Exited { code: 127 }).expect("send Exited");
+        });
+
+        let params = ExecParams {
+            command: vec!["/usr/bin/app".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            tty: false,
+            cols: 80,
+            rows: 24,
+            detach: true,
+        };
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let code1 = run_exec_with_io(
+            &sock_path,
+            params.clone(),
+            -1,
+            &mut stdout_buf,
+            &mut stderr_buf,
+            false,
+            false,
+        )
+        .expect("detach run on Started");
+        assert_eq!(code1, 0);
+        assert!(stdout_buf.is_empty());
+        assert!(stderr_buf.is_empty());
+        let _ = hold_tx.send(());
+
+        let code2 = run_exec_with_io(
+            &sock_path,
+            params,
+            -1,
+            &mut stdout_buf,
+            &mut stderr_buf,
+            false,
+            false,
+        )
+        .expect("detach run on early exit");
+        server.join().expect("server thread panicked");
+        assert_eq!(code2, 127);
+        assert_eq!(
+            stderr_buf,
+            b"microbox-init: command not found: missing\n"
+        );
+    }
+
+    #[test]
+    fn non_tty_no_stdin_sends_stdin_eof_immediately() {
+        let dir = TempDir::new("mock-no-stdin");
+        let sock_path = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let req = read_json_frame::<_, HostControl>(&mut stream)
+                .expect("read initial frame")
+                .expect("expected HostControl::Exec");
+            match req {
+                HostControl::Exec(params) => {
+                    assert!(!params.tty);
+                    assert!(!params.detach);
+                }
+                other => panic!("expected HostControl::Exec, got {other:?}"),
+            }
+
+            let next = read_json_frame::<_, HostControl>(&mut stream)
+                .expect("read frame after Exec")
+                .expect("expected HostControl::StdinEof");
+            assert_eq!(next, HostControl::StdinEof);
+
+            write_json_frame(&mut stream, &HostControl::Started { id: 1, pid: 77 })
+                .expect("send Started");
+            write_json_frame(&mut stream, &HostControl::Exited { code: 0 }).expect("send Exited");
+        });
+
+        // Keep the write end of stdin open so the test verifies host stdin is not waited on.
+        let (stdin_r, _stdin_w) = create_nonblocking_pipe().expect("create stdin pipe");
+        let params = ExecParams {
+            command: vec!["/usr/bin/app".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            tty: false,
+            cols: 80,
+            rows: 24,
+            detach: false,
+        };
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let code = run_exec_with_io(
+            &sock_path,
+            params,
+            stdin_r.as_raw_fd(),
+            &mut stdout_buf,
+            &mut stderr_buf,
+            false,
+            false,
+        )
+        .expect("run exec with send_stdin = false");
+
+        server.join().expect("server thread panicked");
+        assert_eq!(code, 0);
     }
 
     #[test]
