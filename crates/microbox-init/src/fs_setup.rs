@@ -215,6 +215,10 @@ pub fn build_child_env(cfg: &GuestLaunchConfig) -> Vec<(String, String)> {
             "DBUS_SESSION_BUS_ADDRESS".to_string(),
             format!("unix:path={GUEST_DBUS_SOCKET}"),
         );
+        env.insert(
+            "QT_QPA_PLATFORMTHEME".to_string(),
+            "xdgdesktopportal".to_string(),
+        );
     }
 
     if cfg.open_uri || cfg.file_chooser {
@@ -455,6 +459,18 @@ pub fn write_user_fonts_conf() -> io::Result<()> {
     )
 }
 
+/// Writes `/run/host/font-dirs.xml` (`0o644`) stub for Flatpak fontconfig compatibility.
+pub fn write_flatpak_font_dirs_stub() -> io::Result<()> {
+    let host_dir = Path::new("/run/host");
+    fs::create_dir_all(host_dir)?;
+    fs::set_permissions(host_dir, Permissions::from_mode(0o755))?;
+    write_mode(
+        &host_dir.join("font-dirs.xml"),
+        b"<?xml version=\"1.0\"?>\n<fontconfig></fontconfig>\n",
+        0o644,
+    )
+}
+
 /// Renders a standalone D-Bus session daemon config listening on `bus_socket`.
 pub fn render_dbus_session_conf(bus_socket: &str) -> String {
     format!(
@@ -513,6 +529,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 "tmp",
                 "run",
                 "var",
+                "var/lib/dbus",
                 "var/tmp",
                 "oldroot",
             ] {
@@ -603,6 +620,7 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 format!("{}\n", cfg.machine_id).as_bytes(),
                 0o444,
             )?;
+            unix_fs::symlink("/etc/machine-id", newroot.join("var/lib/dbus/machine-id"))?;
             if let Some(cache) = ld_so_cache {
                 write_mode(&etc.join("ld.so.cache"), cache, 0o644)?;
             }
@@ -626,6 +644,18 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
 
             if newroot.join("usr/etc/fonts").is_dir() && !newroot.join("etc/fonts").exists() {
                 unix_fs::symlink(FLATPAK_FONTS_DIR, newroot.join("etc/fonts"))?;
+            }
+            if newroot.join("usr/lib/os-release").symlink_metadata().is_ok()
+                && newroot.join("etc/os-release").symlink_metadata().is_err()
+            {
+                unix_fs::symlink("/usr/lib/os-release", etc.join("os-release"))?;
+            }
+            if let Some(ref app_id) = cfg.flatpak_app_id {
+                write_mode(
+                    &newroot.join(".flatpak-info"),
+                    format!("[Application]\nname={app_id}\n").as_bytes(),
+                    0o644,
+                )?;
             }
 
             if let Some(ref tz) = cfg.timezone_link {
@@ -879,6 +909,7 @@ mod tests {
             host_lang: Some("fr_FR.UTF-8".to_string()),
             host_current_desktop: Some("GNOME".to_string()),
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -961,6 +992,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1029,12 +1061,14 @@ mod tests {
             host_lang: Some("en_GB.UTF-8".to_string()),
             host_current_desktop: Some("KDE".to_string()),
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
         assert!(!disabled.contains_key("XDG_RUNTIME_DIR"));
         assert!(!disabled.contains_key("WAYLAND_DISPLAY"));
         assert!(!disabled.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!disabled.contains_key("QT_QPA_PLATFORMTHEME"));
         assert!(!disabled.contains_key("GTK_USE_PORTAL"));
         for var in [
             "XDG_SESSION_TYPE",
@@ -1069,6 +1103,10 @@ mod tests {
         assert_eq!(
             enabled.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
             Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            enabled.get("QT_QPA_PLATFORMTHEME").map(String::as_str),
+            Some("xdgdesktopportal")
         );
         assert!(!enabled.contains_key("GTK_USE_PORTAL"));
         assert_eq!(
@@ -1166,6 +1204,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1173,6 +1212,7 @@ mod tests {
         assert!(!base.contains_key("PULSE_SERVER"));
         assert!(!base.contains_key("PULSE_CLIENTCONFIG"));
         assert!(!base.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!base.contains_key("QT_QPA_PLATFORMTHEME"));
         assert!(!base.contains_key("GTK_USE_PORTAL"));
         assert!(!base.contains_key("XDG_RUNTIME_DIR"));
 
@@ -1191,6 +1231,7 @@ mod tests {
             Some(GUEST_PULSE_CLIENT_CONF)
         );
         assert!(!audio_env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!audio_env.contains_key("QT_QPA_PLATFORMTHEME"));
         assert!(!audio_env.contains_key("GTK_USE_PORTAL"));
 
         cfg.audio = false;
@@ -1206,6 +1247,12 @@ mod tests {
                 .map(String::as_str),
             Some("unix:path=/run/user/1000/bus")
         );
+        assert_eq!(
+            notify_env
+                .get("QT_QPA_PLATFORMTHEME")
+                .map(String::as_str),
+            Some("xdgdesktopportal")
+        );
         assert!(!notify_env.contains_key("GTK_USE_PORTAL"));
         assert_eq!(
             notify_env.get("PATH").map(String::as_str),
@@ -1220,6 +1267,12 @@ mod tests {
                 .get("DBUS_SESSION_BUS_ADDRESS")
                 .map(String::as_str),
             Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            chooser_env
+                .get("QT_QPA_PLATFORMTHEME")
+                .map(String::as_str),
+            Some("xdgdesktopportal")
         );
         assert_eq!(
             chooser_env.get("GTK_USE_PORTAL").map(String::as_str),
@@ -1241,6 +1294,12 @@ mod tests {
                 .get("DBUS_SESSION_BUS_ADDRESS")
                 .map(String::as_str),
             Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            open_uri_env
+                .get("QT_QPA_PLATFORMTHEME")
+                .map(String::as_str),
+            Some("xdgdesktopportal")
         );
         assert_eq!(
             open_uri_env.get("GTK_USE_PORTAL").map(String::as_str),
@@ -1299,6 +1358,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         // 1. gpu: false + Venus -> omitted
@@ -1408,6 +1468,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1497,6 +1558,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1586,6 +1648,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();

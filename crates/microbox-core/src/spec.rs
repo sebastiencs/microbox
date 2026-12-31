@@ -149,6 +149,8 @@ pub struct GuestLaunchConfig {
     pub host_current_desktop: Option<String>,
     #[serde(default)]
     pub flatpak_extensions: Vec<FlatpakExtensionMount>,
+    #[serde(default)]
+    pub flatpak_app_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +262,7 @@ mod tests {
                 tag: "fp_ext_0".to_string(),
                 guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
             }],
+            flatpak_app_id: Some("org.example.App".to_string()),
         };
 
         let guest_json = serde_json::to_string(&guest_config).expect("serialize GuestLaunchConfig");
@@ -281,11 +284,16 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("flatpak_extensions");
+        omitted_val
+            .as_object_mut()
+            .unwrap()
+            .remove("flatpak_app_id");
         let omitted_decoded: GuestLaunchConfig = serde_json::from_value(omitted_val)
             .expect("deserialize GuestLaunchConfig without host_lang/host_current_desktop");
         assert_eq!(omitted_decoded.host_lang, None);
         assert_eq!(omitted_decoded.host_current_desktop, None);
         assert!(omitted_decoded.flatpak_extensions.is_empty());
+        assert_eq!(omitted_decoded.flatpak_app_id, None);
 
         let vmm_spec = VmmLaunchSpec {
             vcpus: 4,
@@ -442,6 +450,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
         let custom_json = serde_json::to_string(&custom_guest).expect("serialize custom guest");
         let custom_decoded: GuestLaunchConfig =
@@ -495,6 +504,7 @@ mod tests {
                 host_lang: None,
                 host_current_desktop: None,
                 flatpak_extensions: Vec::new(),
+                flatpak_app_id: None,
             };
 
             let json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
@@ -544,6 +554,7 @@ mod tests {
                 host_lang: None,
                 host_current_desktop: None,
                 flatpak_extensions: Vec::new(),
+                flatpak_app_id: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -612,6 +623,7 @@ mod tests {
                 host_lang: None,
                 host_current_desktop: None,
                 flatpak_extensions: Vec::new(),
+                flatpak_app_id: None,
             },
             fs_shares: vec![],
             vsock_exec_socket: Some(PathBuf::from("/run/user/1000/microbox/dev.vsock")),
@@ -694,6 +706,7 @@ mod tests {
             host_lang: None,
             host_current_desktop: None,
             flatpak_extensions: Vec::new(),
+            flatpak_app_id: None,
         };
         let guest_json = serde_json::to_string(&guest).expect("serialize GuestLaunchConfig");
         let guest_decoded: GuestLaunchConfig =

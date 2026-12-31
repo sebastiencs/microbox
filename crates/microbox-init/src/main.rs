@@ -1131,6 +1131,10 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
         fs_setup::write_user_fonts_conf()
             .map_err(|e| format!("write_user_fonts_conf: {e}"))?;
     }
+    if cfg.flatpak_app_id.is_some() {
+        fs_setup::write_flatpak_font_dirs_stub()
+            .map_err(|e| format!("write_flatpak_font_dirs_stub: {e}"))?;
+    }
     if cfg.audio {
         fs_setup::write_pulse_client_conf().map_err(|e| format!("write_pulse_client_conf: {e}"))?;
         net::start_unix_to_vsock_relay(

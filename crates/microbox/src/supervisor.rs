@@ -861,6 +861,7 @@ pub fn build_launch_spec(
             .ok()
             .filter(|v| !v.is_empty()),
         flatpak_extensions,
+        flatpak_app_id: flatpak.map(|fp| fp.app_id.clone()),
     };
 
     Ok(VmmLaunchSpec {
@@ -1374,6 +1375,7 @@ mod tests {
         );
         assert_eq!(spec.ld_so_cache_path, None);
         assert!(!spec.guest_config.has_ld_so_cache);
+        assert_eq!(spec.guest_config.flatpak_app_id, None);
         assert_eq!(spec.guest_config.workdir, PathBuf::from(SANDBOX_HOME));
 
         let home_mount = spec
@@ -2622,6 +2624,10 @@ mod tests {
 
         assert_eq!(spec.ld_so_cache_path, None);
         assert!(!spec.guest_config.has_ld_so_cache);
+        assert_eq!(
+            spec.guest_config.flatpak_app_id.as_deref(),
+            Some("com.spotify.Client")
+        );
 
         for omitted_tag in [
             "pki-ca-trust",

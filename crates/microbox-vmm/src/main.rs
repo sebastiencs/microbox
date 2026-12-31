@@ -514,6 +514,7 @@ mod tests {
                 host_lang: None,
                 host_current_desktop: None,
                 flatpak_extensions: Vec::new(),
+                flatpak_app_id: None,
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),
