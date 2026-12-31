@@ -772,6 +772,8 @@ fn spawn_guest_wayland_proxy(
     .map(Some)
 }
 
+const HOST_USR_LIB_DIRS: &[&str] = &["lib64", "lib/x86_64-linux-gnu", "lib"];
+
 fn resolve_host_usr_daemon_cmd(
     native_bin: &Path,
     host_usr: &Path,
@@ -781,19 +783,31 @@ fn resolve_host_usr_daemon_cmd(
         return Some((native_bin.to_path_buf(), Vec::new()));
     }
     let host_bin = host_usr.join(rel_bin);
-    let ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
-    if host_bin.is_file() && ld_so.is_file() {
-        let lib64 = host_usr.join("lib64");
-        return Some((
-            ld_so,
-            vec![
-                "--library-path".into(),
-                lib64.to_string_lossy().into_owned(),
-                host_bin.to_string_lossy().into_owned(),
-            ],
-        ));
+    if !host_bin.is_file() {
+        return None;
     }
-    None
+    let ld_so = HOST_USR_LIB_DIRS
+        .iter()
+        .map(|dir| host_usr.join(dir).join("ld-linux-x86-64.so.2"))
+        .find(|p| p.is_file())?;
+    let lib_path = HOST_USR_LIB_DIRS
+        .iter()
+        .map(|dir| host_usr.join(dir))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    if lib_path.is_empty() {
+        return None;
+    }
+    Some((
+        ld_so,
+        vec![
+            "--library-path".into(),
+            lib_path,
+            host_bin.to_string_lossy().into_owned(),
+        ],
+    ))
 }
 
 fn start_lazy_xwayland_activator(cfg: &GuestLaunchConfig) -> io::Result<()> {
@@ -1927,5 +1941,63 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+
+        // Debian layout (`lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`).
+        let deb_dir = std::env::temp_dir().join(format!(
+            "microbox-host-usr-daemon-deb-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&deb_dir);
+        let deb_native = deb_dir.join("native/usr/bin/dbus-daemon");
+        let deb_host_usr = deb_dir.join("host-usr");
+        let deb_host_bin = deb_host_usr.join("bin/dbus-daemon");
+        let deb_host_ld = deb_host_usr.join("lib/x86_64-linux-gnu/ld-linux-x86-64.so.2");
+        fs::create_dir_all(deb_host_bin.parent().unwrap()).expect("create deb host bin dir");
+        fs::create_dir_all(deb_host_ld.parent().unwrap()).expect("create deb host lib dir");
+        fs::write(&deb_host_bin, b"").expect("write deb host bin");
+        fs::write(&deb_host_ld, b"").expect("write deb host ld");
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&deb_native, &deb_host_usr, "bin/dbus-daemon"),
+            Some((
+                deb_host_ld,
+                vec![
+                    "--library-path".to_string(),
+                    format!(
+                        "{}:{}",
+                        deb_host_usr.join("lib/x86_64-linux-gnu").display(),
+                        deb_host_usr.join("lib").display(),
+                    ),
+                    deb_host_bin.to_string_lossy().into_owned(),
+                ],
+            ))
+        );
+        let _ = fs::remove_dir_all(&deb_dir);
+
+        // Arch layout (`lib/ld-linux-x86-64.so.2`).
+        let arch_dir = std::env::temp_dir().join(format!(
+            "microbox-host-usr-daemon-arch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&arch_dir);
+        let arch_native = arch_dir.join("native/usr/bin/dbus-daemon");
+        let arch_host_usr = arch_dir.join("host-usr");
+        let arch_host_bin = arch_host_usr.join("bin/dbus-daemon");
+        let arch_host_ld = arch_host_usr.join("lib/ld-linux-x86-64.so.2");
+        fs::create_dir_all(arch_host_bin.parent().unwrap()).expect("create arch host bin dir");
+        fs::create_dir_all(arch_host_ld.parent().unwrap()).expect("create arch host lib dir");
+        fs::write(&arch_host_bin, b"").expect("write arch host bin");
+        fs::write(&arch_host_ld, b"").expect("write arch host ld");
+        assert_eq!(
+            resolve_host_usr_daemon_cmd(&arch_native, &arch_host_usr, "bin/dbus-daemon"),
+            Some((
+                arch_host_ld,
+                vec![
+                    "--library-path".to_string(),
+                    arch_host_usr.join("lib").to_string_lossy().into_owned(),
+                    arch_host_bin.to_string_lossy().into_owned(),
+                ],
+            ))
+        );
+        let _ = fs::remove_dir_all(&arch_dir);
     }
 }

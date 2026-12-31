@@ -90,6 +90,17 @@ fn format_ipv4(octets: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
 }
 
+fn render_pasta_script(
+    rules: &str,
+    guest_ip: &str,
+    gateway_ip: &str,
+    dns_forward_ip: &str,
+) -> String {
+    format!(
+        "set -eu\nPATH=\"${{PATH:-/usr/bin:/bin}}:/usr/sbin:/sbin\"\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-ra --no-ndp --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {dns_forward_ip}\n"
+    )
+}
+
 /// Spawns `pasta` with an isolated user+netns, applies `nftables` egress isolation, and execs `passt` in a nested unprivileged userns.
 pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, SupervisorError> {
     match fs::remove_file(passt_sock) {
@@ -106,9 +117,7 @@ pub fn spawn_isolated_internet(passt_sock: &Path) -> Result<PastaNetGuard, Super
     let guest_ip = format_ipv4(GUEST_NET_IP);
     let gateway_ip = format_ipv4(GUEST_NET_GATEWAY);
     let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
-    let script = format!(
-        "set -eu\nnft -f - <<'EOF'\n{rules}EOF\nexec unshare --user --map-user=1000 --map-group=1000 -- \\\n  passt --foreground --quiet --one-off --no-map-gw \\\n  --no-dhcp --no-dhcpv6 --no-ra --no-ndp --no-dhcp-search \\\n  -s \"$1\" -a {guest_ip} -n 24 -g {gateway_ip} -D {gateway_ip} \\\n  --dns-forward {gateway_ip} --dns-host {PASTA_DNS_FORWARD_IP}\n"
-    );
+    let script = render_pasta_script(&rules, &guest_ip, &gateway_ip, PASTA_DNS_FORWARD_IP);
 
     let child = Command::new("pasta")
         .args([
@@ -212,5 +221,15 @@ mod tests {
                 "expected nftables reject rule to include `{blocked}`"
             );
         }
+    }
+
+    #[test]
+    fn render_pasta_script_prepends_sbin_to_path_before_nft() {
+        let rules = render_nftables_rules(PASTA_DNS_FORWARD_IP);
+        let script = render_pasta_script(&rules, "10.0.2.15", "10.0.2.2", PASTA_DNS_FORWARD_IP);
+        let path_line = r#"PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin""#;
+        let path_pos = script.find(path_line).expect("PATH fallback line present");
+        let nft_pos = script.find("nft -f -").expect("nft invocation present");
+        assert!(path_pos < nft_pos, "PATH must be updated before calling nft");
     }
 }

@@ -925,6 +925,26 @@ struct XwaylandLaunch {
     clear_ld_library_path: bool,
 }
 
+const HOST_USR_LIB_DIRS: &[&str] = &["lib64", "lib/x86_64-linux-gnu", "lib"];
+
+fn join_existing_host_usr_subdirs(
+    host_usr: &Path,
+    subdir: &str,
+    fallback_dir: &Path,
+) -> String {
+    let dirs: Vec<String> = HOST_USR_LIB_DIRS
+        .iter()
+        .map(|dir| host_usr.join(dir).join(subdir))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if dirs.is_empty() {
+        fallback_dir.join(subdir).to_string_lossy().into_owned()
+    } else {
+        dirs.join(":")
+    }
+}
+
 fn resolve_xwayland_launch(
     native_bin: &Path,
     host_usr: &Path,
@@ -941,16 +961,30 @@ fn resolve_xwayland_launch(
     }
 
     let host_xwayland = host_usr.join("bin/Xwayland");
-    let host_ld_so = host_usr.join("lib64/ld-linux-x86-64.so.2");
-    if host_xwayland.is_file() && host_ld_so.is_file() {
+    let host_ld = HOST_USR_LIB_DIRS.iter().find_map(|dir| {
+        let lib_dir = host_usr.join(dir);
+        let ld_so = lib_dir.join("ld-linux-x86-64.so.2");
+        ld_so.is_file().then_some((lib_dir, ld_so))
+    });
+    if host_xwayland.is_file()
+        && let Some((ld_so_dir, host_ld_so)) = host_ld
+    {
+        let lib_path = HOST_USR_LIB_DIRS
+            .iter()
+            .map(|dir| host_usr.join(dir))
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":");
+
         let mut extra_env = vec![
             (
                 "LIBGL_DRIVERS_PATH",
-                host_usr.join("lib64/dri").to_string_lossy().into_owned(),
+                join_existing_host_usr_subdirs(host_usr, "dri", &ld_so_dir),
             ),
             (
                 "GBM_BACKENDS_PATH",
-                host_usr.join("lib64/gbm").to_string_lossy().into_owned(),
+                join_existing_host_usr_subdirs(host_usr, "gbm", &ld_so_dir),
             ),
             (
                 "__EGL_VENDOR_LIBRARY_DIRS",
@@ -961,8 +995,11 @@ fn resolve_xwayland_launch(
             ),
         ];
 
-        let virtio_icd_lib = host_usr.join("lib64/libvulkan_virtio.so");
-        if use_venus && virtio_icd_lib.is_file() {
+        let virtio_icd_lib = HOST_USR_LIB_DIRS
+            .iter()
+            .map(|dir| host_usr.join(dir).join("libvulkan_virtio.so"))
+            .find(|p| p.is_file());
+        if use_venus && let Some(virtio_icd_lib) = virtio_icd_lib {
             let icd_path = runtime_dir.join("host-virtio-icd.json");
             let icd_json = format!(
                 r#"{{"file_format_version":"1.0.1","ICD":{{"library_path":"{}","api_version":"1.4.363","library_arch":"64"}}}}"#,
@@ -976,7 +1013,7 @@ fn resolve_xwayland_launch(
             program: host_ld_so,
             prefix_args: vec![
                 "--library-path".to_string(),
-                host_usr.join("lib64").to_string_lossy().into_owned(),
+                lib_path,
                 host_xwayland.to_string_lossy().into_owned(),
             ],
             extra_env,
@@ -1457,6 +1494,75 @@ mod tests {
                 extra_env: Vec::new(),
                 clear_ld_library_path: false,
             }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_xwayland_launch_supports_debian_multiarch_host_usr_layout() {
+        let base = env::temp_dir().join(format!(
+            "microbox-xwm-resolve-deb-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let native_bin = base.join("native/Xwayland");
+        let host_usr = base.join("host-usr");
+        let runtime_dir = base.join("runtime");
+
+        let multiarch = host_usr.join("lib/x86_64-linux-gnu");
+        fs::create_dir_all(host_usr.join("bin")).unwrap();
+        fs::create_dir_all(multiarch.join("dri")).unwrap();
+        fs::create_dir_all(multiarch.join("gbm")).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let host_xwayland = host_usr.join("bin/Xwayland");
+        let host_ld_so = multiarch.join("ld-linux-x86-64.so.2");
+        let host_virtio = multiarch.join("libvulkan_virtio.so");
+        fs::write(&host_xwayland, b"").unwrap();
+        fs::write(&host_ld_so, b"").unwrap();
+        fs::write(&host_virtio, b"").unwrap();
+
+        let launch = resolve_xwayland_launch(&native_bin, &host_usr, &runtime_dir, true).unwrap();
+        assert_eq!(launch.program, host_ld_so);
+        assert_eq!(
+            launch.prefix_args,
+            vec![
+                "--library-path".to_string(),
+                format!("{}:{}", multiarch.display(), host_usr.join("lib").display()),
+                host_xwayland.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(launch.clear_ld_library_path);
+        let icd_path = runtime_dir.join("host-virtio-icd.json");
+        assert_eq!(
+            launch.extra_env,
+            vec![
+                (
+                    "LIBGL_DRIVERS_PATH",
+                    multiarch.join("dri").to_string_lossy().into_owned(),
+                ),
+                (
+                    "GBM_BACKENDS_PATH",
+                    multiarch.join("gbm").to_string_lossy().into_owned(),
+                ),
+                (
+                    "__EGL_VENDOR_LIBRARY_DIRS",
+                    host_usr
+                        .join("share/glvnd/egl_vendor.d")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ("VK_DRIVER_FILES", icd_path.to_string_lossy().into_owned()),
+            ]
+        );
+        let icd_contents = fs::read_to_string(&icd_path).unwrap();
+        assert_eq!(
+            icd_contents,
+            format!(
+                r#"{{"file_format_version":"1.0.1","ICD":{{"library_path":"{}","api_version":"1.4.363","library_arch":"64"}}}}"#,
+                host_virtio.display()
+            )
         );
 
         let _ = fs::remove_dir_all(&base);
