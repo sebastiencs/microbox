@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use microbox_core::proto::{
     PortalResponse, SettingValue, TrayHostMsg, read_json_frame, sanitize_file_filter,
     write_json_frame,
 };
-use microbox_core::spec::ThemeSnapshot;
+use microbox_core::spec::{SANDBOX_HOME, ThemeSnapshot};
 use microbox_portal::secrets_store::SecretStore;
 use tema_dbus::address::BusAddress;
 use tema_dbus::bridge::{command_bridge, CommandSender};
@@ -1005,6 +1005,29 @@ impl InterfaceHandler<PortalState> for NotificationsHandler {
     }
 }
 
+fn is_supported_open_uri_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "mailto"
+    )
+}
+
+fn resolve_guest_fd_path(fd: RawFd) -> Result<String, String> {
+    let target = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .map_err(|e| format!("readlink /proc/self/fd/{fd}: {e}"))?;
+    let path = target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "fd path is not valid UTF-8".to_string())?;
+    if path.ends_with(" (deleted)") {
+        return Err("fd refers to a deleted file".to_string());
+    }
+    if path != SANDBOX_HOME && !path.starts_with("/home/sandbox/") {
+        return Err(format!("path {path} is outside {SANDBOX_HOME}"));
+    }
+    Ok(path)
+}
+
 struct OpenUriHandler;
 
 impl InterfaceHandler<PortalState> for OpenUriHandler {
@@ -1014,7 +1037,7 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
         ctx: &mut CallContext<'_, PortalState>,
         member: &str,
         args: Vec<Value>,
-        _fds: Vec<OwnedFd>,
+        fds: Vec<OwnedFd>,
     ) -> CallOutcome {
         match member {
             "OpenURI" => {
@@ -1041,7 +1064,11 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
                 let seq = state.alloc_seq();
                 let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
                 let dest = ctx.sender().map(str::to_owned);
-                let oauth_port = extract_oauth_redirect_port(&uri);
+                let oauth_port = if uri.starts_with("mailto:") {
+                    None
+                } else {
+                    extract_oauth_redirect_port(&uri)
+                };
                 let sock = state.portal_sock.clone();
                 let cmd_tx = state.cmd_tx.clone();
                 let handle_clone = handle_path.clone();
@@ -1074,6 +1101,96 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
 
                 CallOutcome::Reply(vec![Value::ObjectPath(handle_path)])
             }
+            "OpenDirectory" | "OpenFile" => {
+                let is_directory = member == "OpenDirectory";
+                let mut iter = args.into_iter();
+                let (
+                    Some(Value::String(_parent_window)),
+                    Some(Value::UnixFd(fd_idx)),
+                    Some(Value::Array { elem_sig, items }),
+                    None,
+                ) = (iter.next(), iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: format!("{member} expects (sha{{sv}})"),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: format!("{member} options must have signature a{{sv}}"),
+                    };
+                }
+                let Some(fd) = fds.get(fd_idx as usize) else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: format!("{member} fd index {fd_idx} out of bounds"),
+                    };
+                };
+
+                let seq = state.alloc_seq();
+                let handle_path = build_request_handle_path(ctx.sender(), &items, seq);
+                let dest = ctx.sender().map(str::to_owned);
+                let cmd_tx = state.cmd_tx.clone();
+                let handle_clone = handle_path.clone();
+
+                match resolve_guest_fd_path(fd.as_raw_fd()) {
+                    Ok(guest_path) => {
+                        let sock = state.portal_sock.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(20));
+                            let req = if is_directory {
+                                PortalRequest::OpenDirectory { guest_path }
+                            } else {
+                                PortalRequest::OpenUriFile { guest_path }
+                            };
+                            let response_code =
+                                match portal_roundtrip(&sock, &req, Duration::from_secs(30)) {
+                                    Ok((PortalResponse::Ok, _)) => 0,
+                                    Ok(_) | Err(_) => 2,
+                                };
+                            let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                                handle_path: handle_clone,
+                                dest,
+                                response_code,
+                                results: Vec::new(),
+                            });
+                        });
+                    }
+                    Err(_) => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(20));
+                            let _ = cmd_tx.send(PortalCommand::EmitPortalResponse {
+                                handle_path: handle_clone,
+                                dest,
+                                response_code: 2,
+                                results: Vec::new(),
+                            });
+                        });
+                    }
+                }
+
+                CallOutcome::Reply(vec![Value::ObjectPath(handle_path)])
+            }
+            "SchemeSupported" => {
+                let mut iter = args.into_iter();
+                let (Some(Value::String(scheme)), Some(Value::Array { elem_sig, .. }), None) =
+                    (iter.next(), iter.next(), iter.next())
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "SchemeSupported expects (sa{sv})".to_string(),
+                    };
+                };
+                if elem_sig != "{sv}" {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_string(),
+                        message: "SchemeSupported options must have signature a{sv}".to_string(),
+                    };
+                }
+                CallOutcome::Reply(vec![Value::Boolean(is_supported_open_uri_scheme(&scheme))])
+            }
             _ => CallOutcome::UnknownMethod,
         }
     }
@@ -1096,6 +1213,23 @@ impl InterfaceHandler<PortalState> for OpenUriHandler {
                  <arg name=\"uri\" type=\"s\" direction=\"in\"/>\n\
                  <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
                  <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"OpenFile\">\n\
+                 <arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"fd\" type=\"h\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"OpenDirectory\">\n\
+                 <arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"fd\" type=\"h\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"handle\" type=\"o\" direction=\"out\"/>\n\
+               </method>\n\
+               <method name=\"SchemeSupported\">\n\
+                 <arg name=\"scheme\" type=\"s\" direction=\"in\"/>\n\
+                 <arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>\n\
+                 <arg name=\"supported\" type=\"b\" direction=\"out\"/>\n\
                </method>\n\
                <property name=\"version\" type=\"u\" access=\"read\"/>",
         )
@@ -1978,5 +2112,45 @@ mod tests {
             )
             .expect("process unique NameOwnerChanged");
         assert!(!state.pw_portal.sessions.contains_key(&session_path));
+    }
+
+    #[test]
+    fn open_uri_handler_scheme_supported_and_introspection() {
+        assert!(is_supported_open_uri_scheme("http"));
+        assert!(is_supported_open_uri_scheme("HTTPS"));
+        assert!(is_supported_open_uri_scheme("mailto"));
+        assert!(!is_supported_open_uri_scheme("file"));
+        assert!(!is_supported_open_uri_scheme("javascript"));
+        assert!(!is_supported_open_uri_scheme(""));
+
+        let xml = OpenUriHandler
+            .introspection_xml()
+            .expect("OpenUriHandler introspection XML");
+        assert!(xml.contains("name=\"OpenURI\""));
+        assert!(xml.contains("name=\"OpenDirectory\""));
+        assert!(xml.contains("name=\"OpenFile\""));
+        assert!(xml.contains("name=\"SchemeSupported\""));
+    }
+
+    #[test]
+    fn resolve_guest_fd_path_rejects_outside_sandbox_home() {
+        let tmp_path = std::path::PathBuf::from(format!(
+            "/tmp/microbox-portal-test-outside-home-{}",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .expect("open temp file under /tmp");
+
+        let err = resolve_guest_fd_path(file.as_raw_fd())
+            .expect_err("fd under /tmp should be rejected as outside /home/sandbox");
+        assert!(err.contains(SANDBOX_HOME));
+
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
