@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -181,6 +183,7 @@ fn run_input_loop(
     sig_pipe_r: OwnedFd,
     stop_pipe_r: OwnedFd,
     mut stream_writer: UnixStream,
+    detached_by_sigint: Arc<AtomicBool>,
 ) {
     let mut pfds = [
         libc::pollfd {
@@ -200,6 +203,7 @@ fn run_input_loop(
         },
     ];
     let mut buf = vec![0u8; STDIN_CHUNK_SIZE];
+    let mut sigint_count: u32 = 0;
 
     loop {
         pfds[0].revents = 0;
@@ -234,6 +238,20 @@ fn run_input_loop(
                     break;
                 }
                 for &sig_byte in &sig_buf[..n as usize] {
+                    if !tty && sig_byte == libc::SIGINT as u8 {
+                        sigint_count = sigint_count.saturating_add(1);
+                        if sigint_count == 1 {
+                            let msg = HostControl::Signal { sig: libc::SIGINT };
+                            if write_json_frame(&mut stream_writer, &msg).is_err() {
+                                return;
+                            }
+                            eprintln!("\nmicrobox: sent SIGINT (press Ctrl-C again to detach)");
+                            continue;
+                        }
+                        detached_by_sigint.store(true, Ordering::Release);
+                        let _ = stream_writer.shutdown(Shutdown::Both);
+                        return;
+                    }
                     let msg = if sig_byte == libc::SIGWINCH as u8 {
                         let (cols, rows) = query_terminal_size();
                         HostControl::Resize { cols, rows }
@@ -343,6 +361,7 @@ fn read_exec_frames(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_exec_with_io(
     sock_path: &Path,
     params: ExecParams,
@@ -351,6 +370,7 @@ fn run_exec_with_io(
     stderr: &mut dyn Write,
     install_signals: bool,
     send_stdin: bool,
+    injected_sig_pipe_r: Option<OwnedFd>,
 ) -> Result<i32, SupervisorError> {
     let stream = UnixStream::connect(sock_path)
         .map_err(|e| io_err(format!("connect `{}`", sock_path.display()), e))?;
@@ -368,7 +388,13 @@ fn run_exec_with_io(
         return read_exec_frames(&mut stream_reader, stdout, stderr, true);
     }
 
-    let (sig_pipe_r, sig_pipe_w) = create_nonblocking_pipe()?;
+    let (sig_pipe_r, _sig_pipe_w) = match injected_sig_pipe_r {
+        Some(r) => (r, None),
+        None => {
+            let (r, w) = create_nonblocking_pipe()?;
+            (r, Some(w))
+        }
+    };
     let (stop_pipe_r, stop_pipe_w) = create_nonblocking_pipe()?;
 
     let _raw_guard = if tty {
@@ -377,7 +403,12 @@ fn run_exec_with_io(
         None
     };
     let _sig_guard = if install_signals {
-        Some(ClientSignalGuard::install(tty, sig_pipe_w.as_raw_fd())?)
+        let sig_w_fd = _sig_pipe_w.as_ref().ok_or_else(|| {
+            SupervisorError::Protocol(
+                "install_signals requires an owned signal pipe write end".to_string(),
+            )
+        })?;
+        Some(ClientSignalGuard::install(tty, sig_w_fd.as_raw_fd())?)
     } else {
         None
     };
@@ -390,8 +421,17 @@ fn run_exec_with_io(
         stdin_fd
     };
 
+    let detached_by_sigint = Arc::new(AtomicBool::new(false));
+    let input_detached = Arc::clone(&detached_by_sigint);
     let input_handle = thread::spawn(move || {
-        run_input_loop(input_stdin_fd, tty, sig_pipe_r, stop_pipe_r, stream_writer);
+        run_input_loop(
+            input_stdin_fd,
+            tty,
+            sig_pipe_r,
+            stop_pipe_r,
+            stream_writer,
+            input_detached,
+        );
     });
 
     let result = read_exec_frames(&mut stream_reader, stdout, stderr, false);
@@ -403,6 +443,10 @@ fn run_exec_with_io(
     drop(stop_pipe_w);
     let _ = input_handle.join();
 
+    if result.is_err() && detached_by_sigint.load(Ordering::Acquire) {
+        return Ok(130);
+    }
+
     result
 }
 
@@ -412,18 +456,17 @@ pub fn run_exec_over_socket_with_options(
     params: ExecParams,
     send_stdin: bool,
 ) -> Result<i32, SupervisorError> {
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let mut stdout_lock = stdout.lock();
-    let mut stderr_lock = stderr.lock();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     run_exec_with_io(
         sock_path,
         params,
         libc::STDIN_FILENO,
-        &mut stdout_lock,
-        &mut stderr_lock,
+        &mut stdout,
+        &mut stderr,
         true,
         send_stdin,
+        None,
     )
 }
 
@@ -608,6 +651,7 @@ mod tests {
             &mut stderr_buf,
             false,
             true,
+            None,
         )
         .expect("run exec over mock socket");
 
@@ -678,6 +722,7 @@ mod tests {
             &mut stderr_buf,
             false,
             false,
+            None,
         )
         .expect("detach run on Started");
         assert_eq!(code1, 0);
@@ -693,6 +738,7 @@ mod tests {
             &mut stderr_buf,
             false,
             false,
+            None,
         )
         .expect("detach run on early exit");
         server.join().expect("server thread panicked");
@@ -754,6 +800,7 @@ mod tests {
             &mut stderr_buf,
             false,
             false,
+            None,
         )
         .expect("run exec with send_stdin = false");
 
@@ -803,5 +850,86 @@ mod tests {
 
         stop_session(&sock_path, true).expect("stop session");
         server.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn double_sigint_in_non_tty_mode_detaches_cleanly_with_130() {
+        let dir = TempDir::new("mock-double-sigint");
+        let sock_path = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (first_sig_tx, first_sig_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let req = read_json_frame::<_, HostControl>(&mut stream)
+                .expect("read initial frame")
+                .expect("expected HostControl::Exec");
+            match req {
+                HostControl::Exec(params) => {
+                    assert!(!params.tty);
+                    assert!(!params.detach);
+                }
+                other => panic!("expected HostControl::Exec, got {other:?}"),
+            }
+            let eof = read_json_frame::<_, HostControl>(&mut stream)
+                .expect("read stdin eof")
+                .expect("expected StdinEof");
+            assert_eq!(eof, HostControl::StdinEof);
+
+            write_json_frame(&mut stream, &HostControl::Started { id: 1, pid: 55 })
+                .expect("send Started");
+            started_tx.send(()).expect("notify started");
+
+            let sig1 = read_json_frame::<_, HostControl>(&mut stream)
+                .expect("read first signal")
+                .expect("expected HostControl::Signal");
+            assert_eq!(sig1, HostControl::Signal { sig: libc::SIGINT });
+            first_sig_tx.send(()).expect("notify first signal");
+
+            // Never send Exited; wait until the client shuts down the socket on the 2nd SIGINT.
+            while let Ok(Some(_)) = read_frame(&mut stream) {}
+        });
+
+        let (sig_r, sig_w) = create_nonblocking_pipe().expect("create signal pipe");
+        let signal_sender = thread::spawn(move || {
+            started_rx.recv().expect("wait for Started");
+            let byte = libc::SIGINT as u8;
+            let n1 = unsafe { libc::write(sig_w.as_raw_fd(), (&raw const byte).cast(), 1) };
+            assert_eq!(n1, 1);
+
+            first_sig_rx.recv().expect("wait for first SIGINT");
+            let n2 = unsafe { libc::write(sig_w.as_raw_fd(), (&raw const byte).cast(), 1) };
+            assert_eq!(n2, 1);
+        });
+
+        let params = ExecParams {
+            command: vec!["/usr/bin/gui-app".to_string()],
+            workdir: PathBuf::from(SANDBOX_HOME),
+            env: BTreeMap::new(),
+            tty: false,
+            cols: 80,
+            rows: 24,
+            detach: false,
+        };
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let code = run_exec_with_io(
+            &sock_path,
+            params,
+            -1,
+            &mut stdout_buf,
+            &mut stderr_buf,
+            false,
+            false,
+            Some(sig_r),
+        )
+        .expect("double SIGINT detaches cleanly");
+
+        signal_sender.join().expect("signal sender panicked");
+        server.join().expect("server thread panicked");
+        assert_eq!(code, 130);
     }
 }
