@@ -189,6 +189,12 @@ pub enum PortalRequest {
         #[serde(default)]
         oauth_port: Option<u16>,
     },
+    OpenDirectory {
+        guest_path: String,
+    },
+    OpenUriFile {
+        guest_path: String,
+    },
     Notify {
         app_name: String,
         summary: String,
@@ -910,6 +916,12 @@ mod tests {
             PortalRequest::OpenUri {
                 uri: "http://localhost:3000".to_string(),
                 oauth_port: None,
+            },
+            PortalRequest::OpenDirectory {
+                guest_path: "/home/sandbox/Downloads".to_string(),
+            },
+            PortalRequest::OpenUriFile {
+                guest_path: "/home/sandbox/Downloads/file.pdf".to_string(),
             },
             PortalRequest::Notify {
                 app_name: "Firefox".to_string(),

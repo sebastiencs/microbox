@@ -776,6 +776,11 @@ pub fn run_supervisor(
                     notifications: spec.guest_config.notifications,
                     file_chooser: spec.guest_config.file_chooser,
                     grants_dir: spec.grants_dir.clone(),
+                    home_dir: spec
+                        .fs_shares
+                        .iter()
+                        .find(|s| s.tag == "home")
+                        .map(|s| s.host_path.clone()),
                     camera: spec.guest_config.camera,
                     screen_cast: spec.guest_config.screen_cast,
                     pw_handle,

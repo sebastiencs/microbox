@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use microbox_core::{
     FileFilter, GUEST_GRANTS_DIR, MAX_OAUTH_HTTP_BYTES, PortalRequest, PortalResponse,
-    SettingValue, read_json_frame, sanitize_file_filter, sanitize_file_filters, write_json_frame,
+    SANDBOX_HOME, SettingValue, read_json_frame, sanitize_file_filter, sanitize_file_filters,
+    write_json_frame,
 };
 use tema_dbus::blocking::BlockingClient;
 use tema_dbus::wire::{Message, Value};
@@ -54,6 +55,7 @@ pub struct PortalBridgeConfig {
     pub notifications: bool,
     pub file_chooser: bool,
     pub grants_dir: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub camera: bool,
     pub screen_cast: bool,
     pub pw_handle: Option<PwBridgeHandle>,
@@ -118,6 +120,72 @@ pub fn validate_open_uri(uri: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Resolves a guest `/home/sandbox` path onto the host profile's `home_dir`, rejecting
+/// traversals, invalid path components, and symlink escapes outside `home_dir`.
+pub fn resolve_guest_home_path_on_host(
+    home_dir: &Path,
+    guest_path: &str,
+    open_parent_if_file: bool,
+) -> Result<PathBuf, String> {
+    if guest_path.is_empty() {
+        return Err("guest path must not be empty".to_string());
+    }
+    if guest_path.len() > MAX_OPEN_URI_LEN {
+        return Err(format!("guest path exceeds {MAX_OPEN_URI_LEN} bytes"));
+    }
+    if guest_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || guest_path.chars().any(|c| c.is_control())
+    {
+        return Err("guest path must not contain control characters".to_string());
+    }
+
+    let sandbox_home_prefix = format!("{SANDBOX_HOME}/");
+    let rel_str = if guest_path == SANDBOX_HOME {
+        ""
+    } else if let Some(rest) = guest_path.strip_prefix(&sandbox_home_prefix) {
+        rest.trim_start_matches('/')
+    } else {
+        return Err(format!("guest path must be inside {SANDBOX_HOME}"));
+    };
+
+    let rel = Path::new(rel_str);
+    if rel_str.split('/').any(|seg| seg == "." || seg == "..")
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("guest path contains invalid path component".to_string());
+    }
+
+    let canonical_home = fs::canonicalize(home_dir)
+        .map_err(|err| format!("canonicalize profile home `{}`: {err}", home_dir.display()))?;
+    let candidate = home_dir.join(rel);
+    let canonical_target = fs::canonicalize(&candidate)
+        .map_err(|err| format!("canonicalize target `{}`: {err}", candidate.display()))?;
+
+    if !canonical_target.starts_with(&canonical_home) {
+        return Err("target path escapes profile home directory".to_string());
+    }
+
+    if open_parent_if_file {
+        if canonical_target.is_dir() {
+            Ok(canonical_target)
+        } else if canonical_target.is_file() {
+            let parent = canonical_target
+                .parent()
+                .ok_or_else(|| "target file has no parent directory".to_string())?;
+            if !parent.starts_with(&canonical_home) {
+                return Err("target parent escapes profile home directory".to_string());
+            }
+            Ok(parent.to_path_buf())
+        } else {
+            Err("target path is not a regular file or directory".to_string())
+        }
+    } else if canonical_target.is_file() {
+        Ok(canonical_target)
+    } else {
+        Err("target path is not a regular file".to_string())
+    }
 }
 
 /// Prepends `[microbox:<profile>] ` to a desktop notification summary.
@@ -2094,6 +2162,45 @@ fn pick_host_files(
     }
 }
 
+fn spawn_xdg_open(xdg_open: &Path, target: &OsStr) -> Result<(), String> {
+    let mut child = Command::new(xdg_open)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("spawn `{}`: {err}", xdg_open.display()))?;
+    let _ = thread::Builder::new()
+        .name("microbox-xdg-open-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+fn open_guest_home_target(
+    cfg: &PortalBridgeConfig,
+    bins: &PortalBinaries,
+    guest_path: &str,
+    open_parent_if_file: bool,
+) -> PortalResponse {
+    if !cfg.open_uri {
+        return err_resp("open-uri bridge is disabled");
+    }
+    let Some(ref home_dir) = cfg.home_dir else {
+        return err_resp("profile home directory unavailable");
+    };
+    let host_target =
+        match resolve_guest_home_path_on_host(home_dir, guest_path, open_parent_if_file) {
+            Ok(path) => path,
+            Err(msg) => return err_resp(msg),
+        };
+    match spawn_xdg_open(&bins.xdg_open, host_target.as_os_str()) {
+        Ok(()) => PortalResponse::Ok,
+        Err(msg) => err_resp(msg),
+    }
+}
+
 fn handle_portal_request(
     req: PortalRequest,
     cfg: &PortalBridgeConfig,
@@ -2111,23 +2218,16 @@ fn handle_portal_request(
             if let Err(msg) = validate_open_uri(&uri) {
                 return err_resp(msg);
             }
-            match Command::new(&bins.xdg_open)
-                .arg(&uri)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    let _ = thread::Builder::new()
-                        .name("microbox-xdg-open-reap".to_string())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        });
-                    PortalResponse::Ok
-                }
-                Err(err) => err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display())),
+            match spawn_xdg_open(&bins.xdg_open, OsStr::new(&uri)) {
+                Ok(()) => PortalResponse::Ok,
+                Err(msg) => err_resp(msg),
             }
+        }
+        PortalRequest::OpenDirectory { guest_path } => {
+            open_guest_home_target(cfg, bins, &guest_path, true)
+        }
+        PortalRequest::OpenUriFile { guest_path } => {
+            open_guest_home_target(cfg, bins, &guest_path, false)
         }
         PortalRequest::Notify {
             app_name,
@@ -2565,33 +2665,13 @@ fn handle_portal_connection(mut stream: UnixStream, ctx: &PortalConnContext) {
                         continue;
                     }
                 };
-                match Command::new(&bins.xdg_open)
-                    .arg(&uri)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        let _ = thread::Builder::new()
-                            .name("microbox-xdg-open-reap".to_string())
-                            .spawn(move || {
-                                let _ = child.wait();
-                            });
+                if let Err(msg) = spawn_xdg_open(&bins.xdg_open, OsStr::new(&uri)) {
+                    drop(listener);
+                    drop(relay_guard);
+                    if write_json_frame(&mut stream, &err_resp(msg)).is_err() {
+                        break;
                     }
-                    Err(err) => {
-                        drop(listener);
-                        drop(relay_guard);
-                        if write_json_frame(
-                            &mut stream,
-                            &err_resp(format!("spawn `{}`: {err}", bins.xdg_open.display())),
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
+                    continue;
                 }
                 if write_json_frame(&mut stream, &PortalResponse::Ok).is_err() {
                     break;
@@ -2928,6 +3008,7 @@ mod tests {
                 notifications: false,
                 file_chooser: false,
                 grants_dir: None,
+                home_dir: None,
                 camera: false,
                 screen_cast: false,
                 pw_handle: None,
@@ -2944,6 +3025,12 @@ mod tests {
             PortalRequest::OpenUri {
                 uri: "https://example.com".to_string(),
                 oauth_port: None,
+            },
+            PortalRequest::OpenDirectory {
+                guest_path: "/home/sandbox/Downloads".to_string(),
+            },
+            PortalRequest::OpenUriFile {
+                guest_path: "/home/sandbox/Downloads/file.pdf".to_string(),
             },
             PortalRequest::Notify {
                 app_name: "app".to_string(),
@@ -3029,6 +3116,7 @@ mod tests {
                 notifications: true,
                 file_chooser: true,
                 grants_dir: Some(grants_dir.clone()),
+                home_dir: None,
                 camera: false,
                 screen_cast: false,
                 pw_handle: None,
@@ -3261,6 +3349,7 @@ mod tests {
             notifications: false,
             file_chooser: false,
             grants_dir: None,
+            home_dir: None,
             camera: false,
             screen_cast: false,
             pw_handle: None,
@@ -3653,6 +3742,7 @@ mod tests {
             notifications: false,
             file_chooser: true,
             grants_dir: Some(grants_dir.clone()),
+            home_dir: None,
             camera: false,
             screen_cast: false,
             pw_handle: None,
@@ -4182,6 +4272,7 @@ mod tests {
             notifications: false,
             file_chooser: true,
             grants_dir: Some(grants_dir.clone()),
+            home_dir: None,
             camera: false,
             screen_cast: false,
             pw_handle: None,
@@ -4294,5 +4385,158 @@ mod tests {
         assert_eq!(bins.gdbus, PathBuf::from("gdbus"));
         assert_eq!(bins.zenity, PathBuf::from("zenity"));
         assert!(bins.prefer_dbus);
+    }
+
+    #[test]
+    fn resolve_guest_home_path_on_host_confines_to_home_and_blocks_escapes() {
+        let dir = TempDir::new("resolve-home");
+        let home = dir.path().join("home");
+        let downloads = home.join("Downloads");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let pdf = downloads.join("file.pdf");
+        fs::write(&pdf, b"pdf-bytes").unwrap();
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+
+        let escape_file_link = downloads.join("escape-file");
+        symlink(&outside_file, &escape_file_link).unwrap();
+        let escape_dir_link = downloads.join("escape-dir");
+        symlink(&outside, &escape_dir_link).unwrap();
+
+        let canonical_home = fs::canonicalize(&home).unwrap();
+        let canonical_downloads = fs::canonicalize(&downloads).unwrap();
+        let canonical_pdf = fs::canonicalize(&pdf).unwrap();
+
+        assert_eq!(
+            resolve_guest_home_path_on_host(&home, "/home/sandbox/Downloads/file.pdf", true)
+                .unwrap(),
+            canonical_downloads
+        );
+        assert_eq!(
+            resolve_guest_home_path_on_host(&home, "/home/sandbox/Downloads/file.pdf", false)
+                .unwrap(),
+            canonical_pdf
+        );
+        assert_eq!(
+            resolve_guest_home_path_on_host(&home, "/home/sandbox/Downloads", true).unwrap(),
+            canonical_downloads
+        );
+        assert_eq!(
+            resolve_guest_home_path_on_host(&home, SANDBOX_HOME, true).unwrap(),
+            canonical_home
+        );
+        assert!(
+            resolve_guest_home_path_on_host(&home, "/home/sandbox/Downloads", false).is_err()
+        );
+
+        for bad in [
+            "",
+            "/etc/passwd",
+            "/home/sandbox2/Downloads",
+            "/home/sandbox/../etc",
+            "/home/sandbox/Downloads/../outside/secret.txt",
+            "/home/sandbox/./Downloads/file.pdf",
+            "/home/sandbox/Downloads/escape-file",
+            "/home/sandbox/Downloads/escape-dir",
+            "/home/sandbox/Downloads/file.pdf\0",
+        ] {
+            assert!(
+                resolve_guest_home_path_on_host(&home, bad, true).is_err(),
+                "expected OpenDirectory to reject `{bad:?}`"
+            );
+            assert!(
+                resolve_guest_home_path_on_host(&home, bad, false).is_err(),
+                "expected OpenFile to reject `{bad:?}`"
+            );
+        }
+
+        // Verify handle_portal_request rejects when home_dir is None and spawns xdg-open when set.
+        let mock_xdg_open = dir.path().join("mock-xdg-open");
+        let xdg_log = dir.path().join("xdg-open.txt");
+        write_exec_script(
+            &mock_xdg_open,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > \"{}\"\n", xdg_log.display()),
+        );
+        let bins = PortalBinaries {
+            xdg_open: mock_xdg_open,
+            gdbus: PathBuf::from("/bin/false"),
+            zenity: PathBuf::from("/bin/false"),
+            prefer_dbus: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let pw_portal = PwPortalManager::new(false, false, None, Arc::clone(&stop));
+        let active_watchers = Arc::new(AtomicUsize::new(0));
+
+        let no_home_cfg = PortalBridgeConfig {
+            profile: "test".to_string(),
+            open_uri: true,
+            notifications: false,
+            file_chooser: false,
+            grants_dir: None,
+            home_dir: None,
+            camera: false,
+            screen_cast: false,
+            pw_handle: None,
+        };
+        assert!(matches!(
+            handle_portal_request(
+                PortalRequest::OpenDirectory {
+                    guest_path: "/home/sandbox/Downloads/file.pdf".to_string(),
+                },
+                &no_home_cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                None,
+            ),
+            PortalResponse::Error { .. }
+        ));
+
+        let with_home_cfg = PortalBridgeConfig {
+            home_dir: Some(home.clone()),
+            ..no_home_cfg
+        };
+        assert_eq!(
+            handle_portal_request(
+                PortalRequest::OpenDirectory {
+                    guest_path: "/home/sandbox/Downloads/file.pdf".to_string(),
+                },
+                &with_home_cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                None,
+            ),
+            PortalResponse::Ok
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&xdg_log).ok().as_deref()
+                == Some(&format!("{}\n", canonical_downloads.display()))
+        }));
+
+        let _ = fs::remove_file(&xdg_log);
+        assert_eq!(
+            handle_portal_request(
+                PortalRequest::OpenUriFile {
+                    guest_path: "/home/sandbox/Downloads/file.pdf".to_string(),
+                },
+                &with_home_cfg,
+                &bins,
+                &stop,
+                &pw_portal,
+                &active_watchers,
+                None,
+            ),
+            PortalResponse::Ok
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(&xdg_log).ok().as_deref()
+                == Some(&format!("{}\n", canonical_pdf.display()))
+        }));
     }
 }
