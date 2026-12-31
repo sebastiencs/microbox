@@ -1,3 +1,4 @@
+mod amdgpu_virtio;
 mod audio_bridge;
 mod desktop;
 mod doctor;
