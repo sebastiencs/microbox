@@ -16,8 +16,9 @@ mod wayland_ctx;
 mod wayland_dnd_proxy;
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -68,6 +69,8 @@ enum Commands {
     Ps,
     /// Stop a running Session VM.
     Stop(StopArgs),
+    /// Show or follow the VM or supervisor log for a profile.
+    Logs(LogsArgs),
     /// Generate an XDG .desktop launcher for a profile.
     Desktop(DesktopArgs),
     /// Internal per-profile Session VM supervisor daemon.
@@ -157,6 +160,10 @@ struct RunArgs {
     #[arg(long = "allow-host", value_name = "PATTERN")]
     allow_hosts: Vec<String>,
 
+    /// Set an environment variable inside the guest (`KEY=VAL`, repeatable).
+    #[arg(long = "env", short = 'e', value_name = "KEY=VAL")]
+    env_vars: Vec<String>,
+
     /// Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes) with host CPU/RAM defaults.
     #[arg(long)]
     desktop: bool,
@@ -217,6 +224,54 @@ struct RunArgs {
     #[arg(long = "screen-cast")]
     screen_cast: bool,
 
+    /// Disable sandboxed Wayland display forwarding (overrides --desktop and profile settings).
+    #[arg(long = "no-wayland", conflicts_with = "wayland")]
+    no_wayland: bool,
+
+    /// Disable GPU acceleration (overrides --desktop and profile settings).
+    #[arg(long = "no-gpu", conflicts_with = "gpu")]
+    no_gpu: bool,
+
+    /// Disable audio forwarding (overrides --desktop and profile settings).
+    #[arg(long = "no-audio", conflicts_with = "audio")]
+    no_audio: bool,
+
+    /// Disable microphone capture (overrides profile settings).
+    #[arg(long = "no-microphone", conflicts_with = "microphone")]
+    no_microphone: bool,
+
+    /// Disable host URL opening via xdg-open (overrides --desktop and profile settings).
+    #[arg(long = "no-open-uri", conflicts_with = "open_uri")]
+    no_open_uri: bool,
+
+    /// Disable desktop notification forwarding (overrides --desktop and profile settings).
+    #[arg(long = "no-notifications", conflicts_with = "notifications")]
+    no_notifications: bool,
+
+    /// Disable host file chooser grants (overrides --desktop and profile settings).
+    #[arg(long = "no-file-chooser", conflicts_with = "file_chooser")]
+    no_file_chooser: bool,
+
+    /// Disable mounting host user fonts (overrides --desktop and profile settings).
+    #[arg(long = "no-user-fonts", conflicts_with = "user_fonts")]
+    no_user_fonts: bool,
+
+    /// Disable mounting host user themes/icons (overrides --desktop and profile settings).
+    #[arg(long = "no-user-themes", conflicts_with = "user_themes")]
+    no_user_themes: bool,
+
+    /// Disable rootless Xwayland inside the guest (overrides --desktop and profile settings).
+    #[arg(long = "no-xwayland", conflicts_with = "xwayland")]
+    no_xwayland: bool,
+
+    /// Disable camera portal access (overrides profile settings).
+    #[arg(long = "no-camera", conflicts_with = "camera")]
+    no_camera: bool,
+
+    /// Disable screen-cast portal access (overrides profile settings).
+    #[arg(long = "no-screen-cast", conflicts_with = "screen_cast")]
+    no_screen_cast: bool,
+
     /// Stage a host file into /run/microbox-grants and append its guest path to the command (repeatable).
     #[arg(long = "grant", value_name = "HOST_FILE")]
     grants: Vec<PathBuf>,
@@ -263,9 +318,25 @@ struct ExecArgs {
     #[arg(long, value_name = "PATH")]
     workdir: Option<PathBuf>,
 
+    /// Set an environment variable inside the guest (`KEY=VAL`, repeatable).
+    #[arg(long = "env", short = 'e', value_name = "KEY=VAL")]
+    env_vars: Vec<String>,
+
     /// Command and arguments to run inside the guest (after --).
     #[arg(last = true, required = true, value_name = "CMD")]
     cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct LogsArgs {
+    /// Profile name.
+    profile: String,
+    /// Show the host supervisor log instead of the guest VM log.
+    #[arg(long)]
+    supervisor: bool,
+    /// Follow appended log output until interrupted.
+    #[arg(short = 'f', long)]
+    follow: bool,
 }
 
 #[derive(Debug, Args)]
@@ -321,10 +392,43 @@ struct SupervisorArgs {
     ready_fd: Option<RawFd>,
 }
 
-fn resolve_binary(
+fn parse_env_arg(raw: &str) -> Result<(String, String), SupervisorError> {
+    let Some((key, val)) = raw.split_once('=') else {
+        return Err(ProfileError::InvalidValue {
+            field: "env",
+            reason: format!("expected KEY=VAL, got `{raw}`"),
+        }
+        .into());
+    };
+    if key.is_empty()
+        || key
+            .chars()
+            .any(|c| c == '\0' || c.is_whitespace() || c.is_control())
+    {
+        return Err(ProfileError::InvalidValue {
+            field: "env",
+            reason: format!("invalid environment variable name `{key}`"),
+        }
+        .into());
+    }
+    if val.contains('\0') {
+        return Err(ProfileError::InvalidValue {
+            field: "env",
+            reason: format!("environment variable `{key}` value must not contain NUL"),
+        }
+        .into());
+    }
+    Ok((key.to_string(), val.to_string()))
+}
+
+fn resolve_binary_in(
     name: &str,
     cli_override: Option<PathBuf>,
-    env_var: &str,
+    env_var_name: &str,
+    env_override: Option<OsString>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+    libexec_dir: &Path,
 ) -> Result<PathBuf, SupervisorError> {
     if let Some(path) = cli_override {
         if path.is_file() {
@@ -336,30 +440,66 @@ fn resolve_binary(
         )));
     }
 
-    if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+    if let Some(val) = env_override.filter(|v| !v.is_empty()) {
         let path = PathBuf::from(val);
         if path.is_file() {
             return Ok(path);
         }
         return Err(SupervisorError::BinaryNotFound(format!(
-            "{name} from {env_var} at `{}`",
+            "{name} from {env_var_name} at `{}`",
             path.display()
         )));
     }
 
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(dir) = current_exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         let sibling = dir.join(name);
         if sibling.is_file() {
             return Ok(sibling);
         }
     }
 
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let libexec_candidate = libexec_dir.join(name);
+    if libexec_candidate.is_file() {
+        return Ok(libexec_candidate);
+    }
+
     Err(SupervisorError::BinaryNotFound(format!(
-        "{name} (checked sibling of microbox; pass --{} or set {env_var})",
+        "{name} (checked sibling of microbox, $PATH, and {}; pass --{} or set {env_var_name})",
+        libexec_dir.display(),
         name.trim_start_matches("microbox-")
     )))
+}
+
+fn resolve_binary(
+    name: &str,
+    cli_override: Option<PathBuf>,
+    env_var: &str,
+) -> Result<PathBuf, SupervisorError> {
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(|p| p.parent());
+    let env_override = std::env::var_os(env_var);
+    let path_env = std::env::var_os("PATH");
+    resolve_binary_in(
+        name,
+        cli_override,
+        env_var,
+        env_override,
+        exe_dir,
+        path_env.as_deref(),
+        Path::new("/usr/libexec/microbox"),
+    )
 }
 
 fn load_or_synthesize_profile(
@@ -620,6 +760,57 @@ fn stage_cli_files(
     Ok(())
 }
 
+fn apply_negation_flags(profile: &mut Profile, args: &RunArgs) {
+    if args.no_wayland {
+        profile.wayland = false;
+        if !args.xwayland {
+            profile.xwayland = false;
+        }
+        if !args.camera {
+            profile.camera = false;
+        }
+        if !args.screen_cast {
+            profile.screen_cast = false;
+        }
+    }
+    if args.no_gpu {
+        profile.gpu = false;
+    }
+    if args.no_audio {
+        profile.audio = false;
+        if !args.microphone {
+            profile.microphone = false;
+        }
+    }
+    if args.no_microphone {
+        profile.microphone = false;
+    }
+    if args.no_open_uri {
+        profile.open_uri = false;
+    }
+    if args.no_notifications {
+        profile.notifications = false;
+    }
+    if args.no_file_chooser {
+        profile.file_chooser = false;
+    }
+    if args.no_user_fonts {
+        profile.user_fonts = false;
+    }
+    if args.no_user_themes {
+        profile.user_themes = false;
+    }
+    if args.no_xwayland {
+        profile.xwayland = false;
+    }
+    if args.no_camera {
+        profile.camera = false;
+    }
+    if args.no_screen_cast {
+        profile.screen_cast = false;
+    }
+}
+
 fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     let passed_boot_overrides = args.desktop
         || args.flatpak.is_some()
@@ -641,7 +832,19 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         || args.user_themes
         || args.xwayland
         || args.camera
-        || args.screen_cast;
+        || args.screen_cast
+        || args.no_wayland
+        || args.no_gpu
+        || args.no_audio
+        || args.no_microphone
+        || args.no_open_uri
+        || args.no_notifications
+        || args.no_file_chooser
+        || args.no_user_fonts
+        || args.no_user_themes
+        || args.no_xwayland
+        || args.no_camera
+        || args.no_screen_cast;
     let (mut profile, explicit) = load_or_synthesize_profile(&args)?;
 
     if args.desktop {
@@ -655,8 +858,12 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     for raw_mount in &args.mounts {
         profile.mounts.push(parse_mount_arg(raw_mount)?);
     }
-    if let Some(workdir) = args.workdir {
-        profile.workdir = Some(workdir);
+    for raw_env in &args.env_vars {
+        let (k, v) = parse_env_arg(raw_env)?;
+        profile.env.insert(k, v);
+    }
+    if let Some(ref workdir) = args.workdir {
+        profile.workdir = Some(workdir.clone());
     }
     if let Some(vcpus) = args.vcpus {
         profile.vcpus = vcpus;
@@ -712,6 +919,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if args.screen_cast {
         profile.screen_cast = true;
     }
+    apply_negation_flags(&mut profile, &args);
     if let Some(flatpak) = args.flatpak {
         profile.flatpak = Some(flatpak);
     }
@@ -766,7 +974,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
     if UnixStream::connect(&sock_path).is_ok() {
         if passed_boot_overrides {
             eprintln!(
-                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast apply only on initial VM boot",
+                "note: attaching to running session `{}`; --desktop/--flatpak/--vcpus/--memory/--mount/--net/--allow-host/--wayland/--gpu/--gpu-backend/--clipboard/--audio/--microphone/--open-uri/--notifications/--file-chooser/--user-fonts/--user-themes/--xwayland/--camera/--screen-cast/--no-* apply only on initial VM boot",
                 profile.name
             );
         }
@@ -911,9 +1119,15 @@ fn exec_command(args: ExecArgs) -> Result<i32, SupervisorError> {
         None => PathBuf::from(SANDBOX_HOME),
     };
 
+    let mut env = BTreeMap::new();
+    for raw_env in &args.env_vars {
+        let (k, v) = parse_env_arg(raw_env)?;
+        env.insert(k, v);
+    }
+
     let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
     let sock_path = profile_socket_path(&runtime_dir, &args.profile)?;
-    let params = build_exec_params(args.cmd, workdir, BTreeMap::new());
+    let params = build_exec_params(args.cmd, workdir, env);
     run_exec_over_socket(&sock_path, params).map_err(|err| map_not_running(&args.profile, err))
 }
 
@@ -976,6 +1190,65 @@ fn stop_command(args: StopArgs) -> Result<(), SupervisorError> {
     stop_session(&sock_path, args.force).map_err(|err| map_not_running(&args.profile, err))
 }
 
+fn run_logs(args: LogsArgs) -> Result<(), SupervisorError> {
+    validate_profile_name(&args.profile)?;
+    let runtime_dir = default_runtime_dir(unsafe { libc::geteuid() });
+    let log_path = if args.supervisor {
+        profile_socket_path(&runtime_dir, &args.profile)?.with_extension("supervisor.log")
+    } else {
+        profile_log_path(&runtime_dir, &args.profile)?
+    };
+    let mut file = fs::File::open(&log_path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io_err(
+                format!(
+                    "log file `{}` not found (has profile `{}` been started?)",
+                    log_path.display(),
+                    args.profile
+                ),
+                e,
+            )
+        } else {
+            io_err(format!("open log file `{}`", log_path.display()), e)
+        }
+    })?;
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut buf = [0u8; 8192];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => {
+                if let Err(err) = out.flush() {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(io_err("flush stdout", err));
+                }
+                if !args.follow {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(n) => {
+                if let Err(err) = out.write_all(&buf[..n]) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(io_err("write log output to stdout", err));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(io_err(
+                    format!("read log file `{}`", log_path.display()),
+                    err,
+                ));
+            }
+        }
+    }
+}
+
 fn desktop_command(args: DesktopArgs) -> Result<(), SupervisorError> {
     let microbox_bin =
         std::env::current_exe().map_err(|e| io_err("resolve current executable", e))?;
@@ -998,6 +1271,7 @@ fn main() -> ExitCode {
         Commands::Exec(args) => exec_command(args),
         Commands::Ps => ps_command().map(|()| 0),
         Commands::Stop(args) => stop_command(args).map(|()| 0),
+        Commands::Logs(args) => run_logs(args).map(|()| 0),
         Commands::Desktop(args) => desktop_command(args).map(|()| 0),
         Commands::Supervisor(args) => run_supervisor(
             &args.profile,
@@ -1356,5 +1630,217 @@ mod tests {
         )
         .expect("wait timeout");
         assert_eq!(outcome, ReadyPipeOutcome::TimedOut);
+    }
+
+    #[test]
+    fn parse_env_arg_validates_key_value() {
+        assert_eq!(
+            parse_env_arg("FOO=bar").expect("valid FOO=bar"),
+            ("FOO".to_string(), "bar".to_string())
+        );
+        assert_eq!(
+            parse_env_arg("FOO=a=b").expect("valid FOO=a=b"),
+            ("FOO".to_string(), "a=b".to_string())
+        );
+        assert_eq!(
+            parse_env_arg("FOO=").expect("valid empty value"),
+            ("FOO".to_string(), String::new())
+        );
+
+        assert!(parse_env_arg("FOO").is_err(), "missing '=' must fail");
+        assert!(parse_env_arg("=bar").is_err(), "empty key must fail");
+        assert!(parse_env_arg("FOO\0=bar").is_err(), "NUL in key must fail");
+        assert!(parse_env_arg("FOO=bar\0baz").is_err(), "NUL in val must fail");
+        assert!(
+            parse_env_arg("FOO BAR=baz").is_err(),
+            "whitespace in key must fail"
+        );
+        assert!(
+            parse_env_arg("FOO\n=baz").is_err(),
+            "control char in key must fail"
+        );
+    }
+
+    #[test]
+    fn cli_parses_no_flags_env_and_logs() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let run_cli = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "gui",
+            "--desktop",
+            "--no-xwayland",
+            "--no-gpu",
+            "-e",
+            "FOO=bar",
+            "--env",
+            "BAZ=qux=1",
+            "--",
+            "firefox",
+        ])
+        .expect("parse run with --no-* and -e");
+        let Commands::Run(run_args) = run_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(run_args.desktop);
+        assert!(run_args.no_xwayland);
+        assert!(run_args.no_gpu);
+        assert!(!run_args.no_wayland);
+        assert_eq!(run_args.env_vars, vec!["FOO=bar", "BAZ=qux=1"]);
+
+        let mut profile = Profile::with_defaults("gui");
+        apply_desktop_preset(&mut profile, false, false);
+        profile.command = vec!["firefox".to_string()];
+        apply_negation_flags(&mut profile, &run_args);
+        assert!(!profile.xwayland);
+        assert!(!profile.gpu);
+        assert!(profile.wayland);
+        validate_profile(&profile).expect("desktop with --no-xwayland --no-gpu validates");
+
+        let no_wl_cli = Cli::try_parse_from([
+            "microbox",
+            "run",
+            "gui",
+            "--desktop",
+            "--no-wayland",
+            "--",
+            "sh",
+        ])
+        .expect("parse run --desktop --no-wayland");
+        let Commands::Run(no_wl_args) = no_wl_cli.command else {
+            panic!("expected Commands::Run");
+        };
+        let mut no_wl_profile = Profile::with_defaults("gui");
+        apply_desktop_preset(&mut no_wl_profile, false, false);
+        no_wl_profile.command = vec!["sh".to_string()];
+        no_wl_profile.camera = true;
+        no_wl_profile.screen_cast = true;
+        apply_negation_flags(&mut no_wl_profile, &no_wl_args);
+        assert!(!no_wl_profile.wayland);
+        assert!(!no_wl_profile.xwayland);
+        assert!(!no_wl_profile.camera);
+        assert!(!no_wl_profile.screen_cast);
+        validate_profile(&no_wl_profile).expect("--desktop --no-wayland validates cleanly");
+
+        let exec_cli =
+            Cli::try_parse_from(["microbox", "exec", "devbox", "-e", "A=1", "--", "env"])
+                .expect("parse exec -e");
+        let Commands::Exec(exec_args) = exec_cli.command else {
+            panic!("expected Commands::Exec");
+        };
+        assert_eq!(exec_args.profile, "devbox");
+        assert_eq!(exec_args.env_vars, vec!["A=1"]);
+        assert_eq!(exec_args.cmd, vec!["env"]);
+
+        let logs_cli =
+            Cli::try_parse_from(["microbox", "logs", "demo", "--supervisor", "--follow"])
+                .expect("parse logs");
+        let Commands::Logs(logs_args) = logs_cli.command else {
+            panic!("expected Commands::Logs");
+        };
+        assert_eq!(logs_args.profile, "demo");
+        assert!(logs_args.supervisor);
+        assert!(logs_args.follow);
+
+        let logs_short_cli =
+            Cli::try_parse_from(["microbox", "logs", "demo", "-f"]).expect("parse logs -f");
+        let Commands::Logs(logs_short_args) = logs_short_cli.command else {
+            panic!("expected Commands::Logs");
+        };
+        assert_eq!(logs_short_args.profile, "demo");
+        assert!(!logs_short_args.supervisor);
+        assert!(logs_short_args.follow);
+
+        assert!(
+            Cli::try_parse_from(["microbox", "run", "gui", "--gpu", "--no-gpu", "--", "sh"])
+                .is_err(),
+            "--gpu and --no-gpu must conflict"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "microbox",
+                "run",
+                "gui",
+                "--wayland",
+                "--no-wayland",
+                "--",
+                "sh",
+            ])
+            .is_err(),
+            "--wayland and --no-wayland must conflict"
+        );
+    }
+
+    #[test]
+    fn resolve_binary_falls_back_to_path_dirs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "microbox-resolve-bin-{}-{nanos}",
+            std::process::id()
+        ));
+        let sibling_dir = root.join("sibling");
+        let path_dir_1 = root.join("path1");
+        let path_dir_2 = root.join("path2");
+        let libexec_dir = root.join("libexec");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::create_dir_all(&path_dir_1).unwrap();
+        fs::create_dir_all(&path_dir_2).unwrap();
+        fs::create_dir_all(&libexec_dir).unwrap();
+
+        let path_bin = path_dir_2.join("microbox-vmm");
+        fs::write(&path_bin, b"#!/bin/sh\n").unwrap();
+        let libexec_bin = libexec_dir.join("microbox-vmm");
+        fs::write(&libexec_bin, b"#!/bin/sh\n").unwrap();
+
+        let joined_path = std::env::join_paths([&path_dir_1, &path_dir_2]).unwrap();
+        let found = resolve_binary_in(
+            "microbox-vmm",
+            None,
+            "MICROBOX_VMM",
+            None,
+            Some(&sibling_dir),
+            Some(&joined_path),
+            &libexec_dir,
+        )
+        .expect("should fall back to $PATH");
+        assert_eq!(found, path_bin);
+
+        // When $PATH does not contain the binary, fall back to libexec_dir.
+        let found_libexec = resolve_binary_in(
+            "microbox-vmm",
+            None,
+            "MICROBOX_VMM",
+            None,
+            Some(&sibling_dir),
+            Some(path_dir_1.as_os_str()),
+            &libexec_dir,
+        )
+        .expect("should fall back to libexec_dir");
+        assert_eq!(found_libexec, libexec_bin);
+
+        // When missing everywhere, error message mentions $PATH and libexec dir.
+        let err = resolve_binary_in(
+            "microbox-init",
+            None,
+            "MICROBOX_INIT",
+            None,
+            Some(&sibling_dir),
+            Some(path_dir_1.as_os_str()),
+            &libexec_dir,
+        )
+        .expect_err("missing binary should error");
+        let msg = err.to_string();
+        assert!(msg.contains("$PATH"), "unexpected error message: {msg}");
+        assert!(
+            msg.contains(&libexec_dir.display().to_string()),
+            "unexpected error message: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
