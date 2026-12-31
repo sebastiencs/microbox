@@ -21,6 +21,7 @@ pub(crate) struct CliArgs {
     pub(crate) ready_file: Option<PathBuf>,
     pub(crate) ready_fd: Option<RawFd>,
     pub(crate) secrets_dir: Option<PathBuf>,
+    pub(crate) secrets_key_fd: Option<RawFd>,
     pub(crate) open_uri: bool,
     pub(crate) notifications: bool,
     pub(crate) file_chooser: bool,
@@ -43,6 +44,7 @@ where
     let mut ready_file: Option<PathBuf> = None;
     let mut ready_fd: Option<RawFd> = None;
     let mut secrets_dir: Option<PathBuf> = None;
+    let mut secrets_key_fd: Option<RawFd> = None;
     let mut open_uri = false;
     let mut notifications = false;
     let mut file_chooser = false;
@@ -96,6 +98,19 @@ where
                     .ok_or_else(|| "missing value for --secrets-dir".to_string())?;
                 secrets_dir = Some(PathBuf::from(val));
             }
+            "--secrets-key-fd" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --secrets-key-fd".to_string())?;
+                let val_str = val.to_string_lossy();
+                let fd: RawFd = val_str.parse().map_err(|_| {
+                    format!("invalid --secrets-key-fd '{val_str}': expected integer >= 3")
+                })?;
+                if fd < 3 {
+                    return Err(format!("invalid --secrets-key-fd '{fd}': must be >= 3"));
+                }
+                secrets_key_fd = Some(fd);
+            }
             "--open-uri" => open_uri = true,
             "--notifications" => notifications = true,
             "--file-chooser" => file_chooser = true,
@@ -111,6 +126,14 @@ where
         }
     }
 
+    if let (Some(r_fd), Some(k_fd)) = (ready_fd, secrets_key_fd)
+        && r_fd == k_fd
+    {
+        return Err(format!(
+            "invalid --secrets-key-fd '{k_fd}': must not equal --ready-fd"
+        ));
+    }
+
     let bus = bus.ok_or_else(|| "missing required --bus <unix_socket_path>".to_string())?;
     let portal_sock =
         portal_sock.ok_or_else(|| "missing required --portal-sock <portal_unix_socket_path>".to_string())?;
@@ -122,6 +145,7 @@ where
         ready_file,
         ready_fd,
         secrets_dir,
+        secrets_key_fd,
         open_uri,
         notifications,
         file_chooser,
@@ -359,6 +383,32 @@ pub(crate) fn signal_ready_fd(fd: RawFd) -> io::Result<()> {
     file.flush()
 }
 
+pub(crate) fn read_secrets_key_fd(fd: RawFd) -> Result<[u8; 32], String> {
+    if fd < 3 {
+        return Err(format!("invalid secrets key fd '{fd}': must be >= 3"));
+    }
+    // SAFETY: `fd` is an open inherited pipe descriptor passed via `--secrets-key-fd`.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut buf = [0u8; 33];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read --secrets-key-fd {fd}: {e}")),
+        }
+    }
+    if total != 32 {
+        return Err(format!(
+            "expected 32-byte key on --secrets-key-fd {fd}, got {total} bytes"
+        ));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&buf[..32]);
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +427,7 @@ mod tests {
         let parsed = parse_args(base).expect("parse without --ready-fd");
         assert_eq!(parsed.ready_fd, None);
         assert_eq!(parsed.secrets_dir, None);
+        assert_eq!(parsed.secrets_key_fd, None);
         assert!(!parsed.camera);
         assert!(!parsed.screen_cast);
         assert_eq!(parsed.pw_control_sock, None);
@@ -386,17 +437,20 @@ mod tests {
             "3",
             "--secrets-dir",
             "/home/sandbox/.local/share/microbox-secrets",
+            "--secrets-key-fd",
+            "4",
             "--camera",
             "--screen-cast",
             "--pw-control-sock",
             "/run/user/1000/microbox-pw-control.sock",
         ]))
-        .expect("parse valid --ready-fd 3, --secrets-dir, and pw portal flags");
+        .expect("parse valid --ready-fd 3, --secrets-dir, --secrets-key-fd 4, and pw portal flags");
         assert_eq!(parsed.ready_fd, Some(3));
         assert_eq!(
             parsed.secrets_dir,
             Some(PathBuf::from("/home/sandbox/.local/share/microbox-secrets"))
         );
+        assert_eq!(parsed.secrets_key_fd, Some(4));
         assert!(parsed.camera);
         assert!(parsed.screen_cast);
         assert_eq!(
@@ -404,6 +458,7 @@ mod tests {
             Some(PathBuf::from("/run/user/1000/microbox-pw-control.sock"))
         );
         assert!(parse_args(base.into_iter().chain(["--secrets-dir"])).is_err());
+        assert!(parse_args(base.into_iter().chain(["--secrets-key-fd"])).is_err());
         assert!(parse_args(base.into_iter().chain(["--pw-control-sock"])).is_err());
 
         for bad in ["0", "1", "2", "-1", "abc", ""] {
@@ -411,8 +466,20 @@ mod tests {
                 parse_args(base.into_iter().chain(["--ready-fd", bad])).is_err(),
                 "expected --ready-fd '{bad}' to be rejected"
             );
+            assert!(
+                parse_args(base.into_iter().chain(["--secrets-key-fd", bad])).is_err(),
+                "expected --secrets-key-fd '{bad}' to be rejected"
+            );
         }
         assert!(parse_args(base.into_iter().chain(["--ready-fd"])).is_err());
+        assert!(
+            parse_args(base.into_iter().chain(["--ready-fd", "4", "--secrets-key-fd", "4"]))
+                .is_err()
+        );
+        assert!(
+            parse_args(base.into_iter().chain(["--secrets-key-fd", "4", "--ready-fd", "4"]))
+                .is_err()
+        );
 
         let (mut reader, writer) = std::io::pipe().expect("create pipe");
         let write_fd = writer.into_raw_fd();
@@ -421,6 +488,30 @@ mod tests {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).expect("read until EOF");
         assert_eq!(buf, b"1\n");
+    }
+
+    #[test]
+    fn read_secrets_key_fd_reads_32_bytes_and_rejects_short_or_long_input() {
+        let key = [0x9du8; 32];
+        let (reader, mut writer) = std::io::pipe().expect("create pipe");
+        writer.write_all(&key).expect("write 32-byte key");
+        drop(writer);
+        assert_eq!(
+            read_secrets_key_fd(reader.into_raw_fd()).expect("read 32-byte key"),
+            key
+        );
+
+        let (reader_short, mut writer_short) = std::io::pipe().expect("create pipe");
+        writer_short.write_all(&[1u8; 31]).expect("write 31 bytes");
+        drop(writer_short);
+        assert!(read_secrets_key_fd(reader_short.into_raw_fd()).is_err());
+
+        let (reader_long, mut writer_long) = std::io::pipe().expect("create pipe");
+        writer_long.write_all(&[2u8; 33]).expect("write 33 bytes");
+        drop(writer_long);
+        assert!(read_secrets_key_fd(reader_long.into_raw_fd()).is_err());
+
+        assert!(read_secrets_key_fd(2).is_err());
     }
 
     #[test]

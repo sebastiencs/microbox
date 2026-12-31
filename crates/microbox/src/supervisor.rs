@@ -176,7 +176,7 @@ fn remove_if_exists(path: &Path) -> Result<(), SupervisorError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io_err(
-            format!("remove stale machine-id `{}`", path.display()),
+            format!("remove stale file `{}`", path.display()),
             err,
         )),
     }
@@ -271,6 +271,105 @@ pub fn ensure_machine_id(state_dir: &Path) -> Result<String, SupervisorError> {
     })?;
 
     Ok(machine_id)
+}
+
+/// Ensures `state_dir` exists (`0o700`) and returns the path to its persistent 32-byte
+/// `secrets.key` (`0o600`), generating one from `/dev/urandom` if absent, invalid, or a symlink.
+pub fn ensure_secrets_key(state_dir: &Path) -> Result<PathBuf, SupervisorError> {
+    fs::create_dir_all(state_dir).map_err(|e| {
+        io_err(
+            format!("create state directory `{}`", state_dir.display()),
+            e,
+        )
+    })?;
+    fs::set_permissions(state_dir, Permissions::from_mode(0o700)).map_err(|e| {
+        io_err(
+            format!("set permissions on state directory `{}`", state_dir.display()),
+            e,
+        )
+    })?;
+
+    let key_path = state_dir.join("secrets.key");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&key_path)
+    {
+        Ok(file) => {
+            let meta = file
+                .metadata()
+                .map_err(|e| io_err(format!("stat secrets.key `{}`", key_path.display()), e))?;
+            if meta.file_type().is_file() {
+                let mut contents = Vec::new();
+                // Bound read to 33 bytes to verify exact 32-byte length without unbounded reads.
+                if file.take(33).read_to_end(&mut contents).is_ok() && contents.len() == 32 {
+                    if meta.permissions().mode() & 0o777 != 0o600 {
+                        fs::set_permissions(&key_path, Permissions::from_mode(0o600)).map_err(
+                            |e| io_err(format!("chmod secrets.key `{}`", key_path.display()), e),
+                        )?;
+                    }
+                    return Ok(key_path);
+                }
+            }
+            remove_if_exists(&key_path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            remove_if_exists(&key_path)?;
+        }
+        Err(err) => {
+            return Err(io_err(
+                format!("read secrets.key `{}`", key_path.display()),
+                err,
+            ));
+        }
+    }
+
+    let mut entropy = [0u8; 40];
+    let mut urandom = File::open("/dev/urandom").map_err(|e| io_err("open /dev/urandom", e))?;
+    urandom
+        .read_exact(&mut entropy)
+        .map_err(|e| io_err("read /dev/urandom", e))?;
+    let key_bytes = &entropy[..32];
+    let tmp_suffix = encode_lower_hex(&entropy[32..]);
+
+    let tmp_path = state_dir.join(format!(
+        ".secrets.key.tmp.{}.{}",
+        std::process::id(),
+        tmp_suffix
+    ));
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| {
+            io_err(
+                format!("create temporary secrets.key `{}`", tmp_path.display()),
+                e,
+            )
+        })?;
+    tmp_file
+        .set_permissions(Permissions::from_mode(0o600))
+        .map_err(|e| io_err("set permissions on temporary secrets.key", e))?;
+    tmp_file
+        .write_all(key_bytes)
+        .map_err(|e| io_err("write temporary secrets.key", e))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| io_err("sync temporary secrets.key", e))?;
+    drop(tmp_file);
+
+    fs::rename(&tmp_path, &key_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        io_err(
+            format!("rename `{}` to `{}`", tmp_path.display(), key_path.display()),
+            e,
+        )
+    })?;
+
+    Ok(key_path)
 }
 
 fn merge_colon_paths(prefixes: &[&str], existing: Option<&str>) -> String {
@@ -772,6 +871,7 @@ pub fn build_launch_spec(
         xwm_binary_path,
         pw_socket,
         pw_proxy_binary_path,
+        secrets_key_path: None,
     })
 }
 
@@ -922,6 +1022,55 @@ mod tests {
             fs::read_to_string(&target).expect("read target"),
             target_contents
         );
+    }
+
+    #[test]
+    fn ensure_secrets_key_creates_0600_32_byte_key_and_replaces_symlink() {
+        let dir = TempDir::new("secrets-key");
+        let state = dir.path().join("state-profile");
+
+        let first_path = ensure_secrets_key(&state).expect("create secrets.key");
+        assert_eq!(first_path, state.join("secrets.key"));
+
+        let dir_mode = fs::metadata(&state).expect("state metadata").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let key_mode = fs::metadata(&first_path).expect("key metadata").permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600);
+
+        let first_bytes = fs::read(&first_path).expect("read secrets.key");
+        assert_eq!(first_bytes.len(), 32);
+
+        fs::set_permissions(&first_path, Permissions::from_mode(0o644)).expect("loosen mode");
+        let second_path = ensure_secrets_key(&state).expect("reload persisted secrets.key");
+        assert_eq!(second_path, first_path);
+        assert_eq!(
+            fs::metadata(&first_path).expect("key metadata").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&first_path).expect("re-read"), first_bytes);
+
+        // Corrupt the persisted file length and confirm it gets regenerated.
+        fs::write(&first_path, [0xaa; 16]).expect("overwrite short key");
+        let regenerated_path = ensure_secrets_key(&state).expect("regenerate short secrets.key");
+        assert_eq!(regenerated_path, first_path);
+        let regenerated_bytes = fs::read(&first_path).expect("read regenerated");
+        assert_eq!(regenerated_bytes.len(), 32);
+
+        // Preplanted symlink must not be followed and must be replaced with a regular 0o600 file.
+        fs::remove_file(&first_path).expect("remove key before symlink test");
+        let target = dir.path().join("target-secrets-key");
+        let target_contents = [0x55u8; 32];
+        fs::write(&target, target_contents).expect("write dummy target");
+        std::os::unix::fs::symlink(&target, &first_path).expect("plant symlink");
+
+        let replaced_path = ensure_secrets_key(&state).expect("replace symlinked secrets.key");
+        assert_eq!(replaced_path, first_path);
+        let meta = fs::symlink_metadata(&first_path).expect("symlink_metadata");
+        assert!(meta.file_type().is_file(), "secrets.key must be a regular file");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&first_path).expect("read replaced").len(), 32);
+        assert_eq!(fs::read(&target).expect("read target"), target_contents);
     }
 
     #[test]

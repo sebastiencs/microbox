@@ -198,6 +198,13 @@ fn validate_vmm_launch_spec(spec: &VmmLaunchSpec) -> Result<(), String> {
         );
     }
 
+    if spec.secrets_key_path.is_some() && !dbus_portal_enabled {
+        return Err(
+            "secrets_key_path must be unset when wayland and portal bridges are disabled"
+                .to_string(),
+        );
+    }
+
     Ok(())
 }
 
@@ -274,6 +281,21 @@ fn run(args: Args) -> Result<(), VmmError> {
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
+    let secrets_key_bytes = spec
+        .secrets_key_path
+        .as_deref()
+        .map(|p| {
+            let bytes = std::fs::read(p)?;
+            if bytes.len() != 32 {
+                return Err(VmmError::Validation(format!(
+                    "secrets_key_path `{}` must be exactly 32 bytes (got {})",
+                    p.display(),
+                    bytes.len()
+                )));
+            }
+            Ok(bytes)
+        })
+        .transpose()?;
     let config_bytes = serde_json::to_vec(&spec.guest_config)?;
 
     let stdin = std::io::stdin();
@@ -311,6 +333,9 @@ fn run(args: Args) -> Result<(), VmmError> {
     }
     if let Some(ref bytes) = pw_proxy_bytes {
         overlay.add_file(b"microbox-pw-proxy", bytes, 0o755, true)?;
+    }
+    if let Some(ref bytes) = secrets_key_bytes {
+        overlay.add_file(b"microbox-secrets.key", bytes, 0o600, true)?;
     }
     overlay.set_exit_code_ioctl(true);
 
@@ -512,6 +537,7 @@ mod tests {
             xwm_binary_path: None,
             pw_socket: None,
             pw_proxy_binary_path: None,
+            secrets_key_path: None,
         }
     }
 
@@ -884,6 +910,14 @@ mod tests {
         open_uri_valid.vsock_portal_socket = Some(portal_sock.clone());
         open_uri_valid.portal_binary_path = Some(portal_bin.clone());
         assert!(validate_vmm_launch_spec(&open_uri_valid).is_ok());
+
+        let mut secrets_key_without_portal = sample_spec();
+        secrets_key_without_portal.secrets_key_path = Some(PathBuf::from("/tmp/secrets.key"));
+        assert!(validate_vmm_launch_spec(&secrets_key_without_portal).is_err());
+
+        let mut secrets_key_with_portal = open_uri_valid.clone();
+        secrets_key_with_portal.secrets_key_path = Some(PathBuf::from("/tmp/secrets.key"));
+        assert!(validate_vmm_launch_spec(&secrets_key_with_portal).is_ok());
 
         // File chooser + zero-cache grants symmetry.
         let mut fc_missing_all = sample_spec();

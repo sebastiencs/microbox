@@ -44,7 +44,7 @@ use crate::session_client::{
 use crate::session_daemon::run_supervisor;
 use crate::supervisor::{
     HostUserSharePaths, SupervisorError, build_launch_spec, create_spec_memfd, ensure_machine_id,
-    io_err, probe_host_etc, probe_host_timezone_link, probe_host_user_share,
+    ensure_secrets_key, io_err, probe_host_etc, probe_host_timezone_link, probe_host_user_share,
 };
 
 const SUPERVISOR_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1059,7 +1059,7 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         .then(|| resolve_binary("microbox-pw-proxy", args.pw_proxy, "MICROBOX_PW_PROXY"))
         .transpose()?;
 
-    let spec = build_launch_spec(
+    let mut spec = build_launch_spec(
         &profile,
         &home_dir,
         &machine_id,
@@ -1084,6 +1084,9 @@ fn run_command(args: RunArgs) -> Result<i32, SupervisorError> {
         pw_socket,
         pw_proxy_bin,
     )?;
+    if dbus_portal_enabled {
+        spec.secrets_key_path = Some(ensure_secrets_key(&state_dir)?);
+    }
 
     spawn_detached_supervisor(
         &profile.name,

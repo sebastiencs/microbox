@@ -543,12 +543,14 @@ fn spawn_guest_daemon_with_listen_fds(
     Ok(child_pid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_guest_daemon_with_ready_pipe(
     name: &'static str,
     exe: &Path,
     args: &[&str],
     env_vars: &[(&str, &str)],
     ready_arg: ReadyFdArg,
+    extra_inherit_fd: Option<(&str, RawFd)>,
     uid: u32,
     gid: u32,
 ) -> io::Result<PendingDaemon> {
@@ -565,7 +567,7 @@ fn spawn_guest_daemon_with_ready_pipe(
     let extra_capacity = match ready_arg {
         ReadyFdArg::Separate(_) => 2,
         ReadyFdArg::Equals(_) => 1,
-    };
+    } + if extra_inherit_fd.is_some() { 2 } else { 0 };
     let mut arg_cstrs = Vec::with_capacity(args.len() + 1 + extra_capacity);
     arg_cstrs.push(exe_cstr.clone());
     for arg in args {
@@ -579,6 +581,10 @@ fn spawn_guest_daemon_with_ready_pipe(
         ReadyFdArg::Equals(prefix) => {
             arg_cstrs.push(to_cstring(&format!("{prefix}{fd_str}"))?);
         }
+    }
+    if let Some((flag, fd)) = extra_inherit_fd {
+        arg_cstrs.push(to_cstring(flag)?);
+        arg_cstrs.push(to_cstring(&fd.to_string())?);
     }
     let argv_ptrs: Vec<*const libc::c_char> = arg_cstrs
         .iter()
@@ -604,6 +610,11 @@ fn spawn_guest_daemon_with_ready_pipe(
         session::unblock_sigchld();
         unsafe {
             if libc::fcntl(write_raw, libc::F_SETFD, 0) < 0 {
+                libc::_exit(126);
+            }
+            if let Some((_, fd)) = extra_inherit_fd
+                && libc::fcntl(fd, libc::F_SETFD, 0) < 0
+            {
                 libc::_exit(126);
             }
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -754,6 +765,7 @@ fn spawn_guest_wayland_proxy(
         &["--socket", socket_str, "--clipboard", clipboard_arg],
         &[],
         ReadyFdArg::Separate("--ready-fd"),
+        None,
         uid,
         gid,
     )
@@ -869,6 +881,7 @@ fn spawn_guest_pw_proxy(uid: u32, gid: u32) -> io::Result<Option<PendingDaemon>>
         &["--control-sock", GUEST_PW_CONTROL_SOCK],
         &[],
         ReadyFdArg::Separate("--ready-fd"),
+        None,
         uid,
         gid,
     )
@@ -903,13 +916,17 @@ fn spawn_guest_dbus_daemon(uid: u32, gid: u32) -> io::Result<Option<PendingDaemo
         &arg_refs,
         &[],
         ReadyFdArg::Equals("--print-address="),
+        None,
         uid,
         gid,
     )
     .map(Some)
 }
 
-fn spawn_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<Option<PendingDaemon>> {
+fn spawn_guest_portal_daemon(
+    cfg: &GuestLaunchConfig,
+    secrets_key: Option<[u8; 32]>,
+) -> io::Result<Option<PendingDaemon>> {
     const PORTAL_BIN: &str = "/run/microbox-portal";
 
     let mut args = vec![
@@ -944,16 +961,34 @@ fn spawn_guest_portal_daemon(cfg: &GuestLaunchConfig) -> io::Result<Option<Pendi
         args.push(GUEST_PW_CONTROL_SOCK);
     }
 
-    spawn_guest_daemon_with_ready_pipe(
+    let key_r = if let Some(key) = secrets_key {
+        let mut fds = [0 as RawFd; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let key_r = relocate_fd_above_stdio(unsafe { OwnedFd::from_raw_fd(fds[0]) })?;
+        let mut key_w = unsafe { fs::File::from_raw_fd(fds[1]) };
+        key_w.write_all(&key)?;
+        drop(key_w);
+        Some(key_r)
+    } else {
+        None
+    };
+
+    let extra_inherit = key_r.as_ref().map(|fd| ("--secrets-key-fd", fd.as_raw_fd()));
+    let res = spawn_guest_daemon_with_ready_pipe(
         "microbox-portal",
         Path::new(PORTAL_BIN),
         &args,
         &[],
         ReadyFdArg::Separate("--ready-fd"),
+        extra_inherit,
         cfg.uid,
         cfg.gid,
     )
-    .map(Some)
+    .map(Some);
+    drop(key_r);
+    res
 }
 
 fn raise_nofile_limit() {
@@ -998,6 +1033,21 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
 
     let portal_bytes = if dbus_portal_enabled {
         Some(fs::read("/microbox-portal").map_err(|e| format!("read /microbox-portal: {e}"))?)
+    } else {
+        None
+    };
+
+    let secrets_key = if dbus_portal_enabled {
+        match fs::read("/microbox-secrets.key") {
+            Ok(bytes) => {
+                let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+                    format!("/microbox-secrets.key must be 32 bytes, got {}", v.len())
+                })?;
+                Some(arr)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("read /microbox-secrets.key: {e}")),
+        }
     } else {
         None
     };
@@ -1124,12 +1174,11 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
     }
 
     let mut wave2 = Vec::new();
-    if dbus_started {
-        if let Some(daemon) = spawn_guest_portal_daemon(&cfg)
+    if dbus_started
+        && let Some(daemon) = spawn_guest_portal_daemon(&cfg, secrets_key)
             .map_err(|e| format!("spawn_guest_portal_daemon: {e}"))?
-        {
-            wave2.push(daemon);
-        }
+    {
+        wave2.push(daemon);
     }
     wait_for_pending_daemons(wave2, Duration::from_secs(2))
         .map_err(|e| format!("wait for guest wave 2 daemons: {e}"))?;

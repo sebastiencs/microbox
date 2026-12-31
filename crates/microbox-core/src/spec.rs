@@ -197,6 +197,8 @@ pub struct VmmLaunchSpec {
     pub pw_socket: Option<PathBuf>,
     #[serde(default)]
     pub pw_proxy_binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub secrets_key_path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -320,6 +322,7 @@ mod tests {
             xwm_binary_path: None,
             pw_socket: None,
             pw_proxy_binary_path: None,
+            secrets_key_path: None,
         };
 
         let vmm_json = serde_json::to_string(&vmm_spec).expect("serialize VmmLaunchSpec");
@@ -559,6 +562,7 @@ mod tests {
             xwm_binary_path: None,
             pw_socket: None,
             pw_proxy_binary_path: None,
+            secrets_key_path: None,
         };
         let vmm_internet_json =
             serde_json::to_string(&vmm_internet).expect("serialize internet VmmLaunchSpec");
@@ -622,6 +626,7 @@ mod tests {
             xwm_binary_path: None,
             pw_socket: None,
             pw_proxy_binary_path: None,
+            secrets_key_path: None,
         };
         let vmm_allowlist_json =
             serde_json::to_string(&vmm_allowlist).expect("serialize allowlist VmmLaunchSpec");

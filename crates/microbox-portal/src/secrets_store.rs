@@ -4,13 +4,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::Aes256Gcm;
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_COLLECTION_ID: &str = "default";
 const DEFAULT_COLLECTION_LABEL: &str = "Default";
 const STORE_FILENAME: &str = "store.json";
+const ENC_STORE_FILENAME: &str = "store.enc";
+const ENC_MAGIC_V1: &[u8; 5] = b"MBXS\x01";
+const AES_GCM_NONCE_LEN: usize = 12;
 
 /// A stored secret item inside a Secret Service collection.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,39 +68,147 @@ struct PersistedStore {
     aliases: BTreeMap<String, String>,
 }
 
-/// Persistent, profile-scoped Secret Service store backed by a `0o600` JSON file.
-#[derive(Debug, Clone)]
+/// Persistent, profile-scoped Secret Service store backed by a `0o600` file
+/// (AES-256-GCM encrypted `store.enc` when a key is provided, or plaintext `store.json`).
+#[derive(Clone)]
 pub struct SecretStore {
     path: PathBuf,
+    key: Option<[u8; 32]>,
     next_id: u64,
     collections: BTreeMap<String, StoredCollection>,
     aliases: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for SecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretStore")
+            .field("path", &self.path)
+            .field("key", &self.key.as_ref().map(|_| "[REDACTED]"))
+            .field("next_id", &self.next_id)
+            .field("collections", &self.collections)
+            .field("aliases", &self.aliases)
+            .finish()
+    }
+}
+
+impl Drop for SecretStore {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.key {
+            for b in key.iter_mut() {
+                // SAFETY: `b` is a valid, aligned mutable reference to a `u8` inside `self.key`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+    }
+}
+
+fn encrypt_payload(key: &[u8; 32], plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    let mut nonce = [0u8; AES_GCM_NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|e| io::Error::other(format!("generate nonce: {e}")))?;
+
+    let cipher = Aes256Gcm::new(key.into());
+    let ciphertext = cipher
+        .encrypt((&nonce).into(), plaintext)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encrypt store: {e}")))?;
+
+    let mut out = Vec::with_capacity(ENC_MAGIC_V1.len() + AES_GCM_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(ENC_MAGIC_V1);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn decrypt_payload(key: &[u8; 32], blob: &[u8]) -> io::Result<Vec<u8>> {
+    if blob.len() < ENC_MAGIC_V1.len() + AES_GCM_NONCE_LEN + 16
+        || &blob[..ENC_MAGIC_V1.len()] != ENC_MAGIC_V1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid encrypted secret store header",
+        ));
+    }
+
+    let nonce_start = ENC_MAGIC_V1.len();
+    let nonce_end = nonce_start + AES_GCM_NONCE_LEN;
+    let nonce: [u8; AES_GCM_NONCE_LEN] = blob[nonce_start..nonce_end]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid nonce length"))?;
+    let ciphertext = &blob[nonce_end..];
+
+    let cipher = Aes256Gcm::new(key.into());
+    cipher
+        .decrypt((&nonce).into(), ciphertext)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decrypt store: {e}")))
+}
+
 impl SecretStore {
     /// Loads `<dir>/store.json` or initializes a fresh store with a `"default"` collection and alias.
     pub fn load_or_init(dir: &Path) -> io::Result<SecretStore> {
+        Self::load_or_init_with_key(dir, None)
+    }
+
+    /// Loads `<dir>/store.enc` (when `key` is `Some`, migrating legacy `store.json` if present)
+    /// or `<dir>/store.json` (when `key` is `None`), or initializes a fresh store.
+    pub fn load_or_init_with_key(dir: &Path, key: Option<[u8; 32]>) -> io::Result<SecretStore> {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
 
-        let path = dir.join(STORE_FILENAME);
         let mut needs_save = false;
-        let persisted = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<PersistedStore>(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                needs_save = true;
-                PersistedStore {
-                    next_id: 1,
-                    collections: BTreeMap::new(),
-                    aliases: BTreeMap::new(),
-                }
+        let mut migrated_legacy = false;
+        let (path, persisted) = match key {
+            Some(ref k) => {
+                let enc_path = dir.join(ENC_STORE_FILENAME);
+                let legacy_path = dir.join(STORE_FILENAME);
+                let persisted = match fs::read(&enc_path) {
+                    Ok(bytes) => {
+                        let plaintext = decrypt_payload(k, &bytes)?;
+                        serde_json::from_slice::<PersistedStore>(&plaintext)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read(&legacy_path) {
+                        Ok(legacy_bytes) => {
+                            needs_save = true;
+                            migrated_legacy = true;
+                            serde_json::from_slice::<PersistedStore>(&legacy_bytes)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            needs_save = true;
+                            PersistedStore {
+                                next_id: 1,
+                                collections: BTreeMap::new(),
+                                aliases: BTreeMap::new(),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    Err(e) => return Err(e),
+                };
+                (enc_path, persisted)
             }
-            Err(e) => return Err(e),
+            None => {
+                let path = dir.join(STORE_FILENAME);
+                let persisted = match fs::read(&path) {
+                    Ok(bytes) => serde_json::from_slice::<PersistedStore>(&bytes)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        needs_save = true;
+                        PersistedStore {
+                            next_id: 1,
+                            collections: BTreeMap::new(),
+                            aliases: BTreeMap::new(),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
+                (path, persisted)
+            }
         };
 
         let mut store = SecretStore {
             path,
+            key,
             next_id: persisted.next_id.max(1),
             collections: persisted.collections,
             aliases: persisted.aliases,
@@ -131,15 +245,24 @@ impl SecretStore {
             store.save()?;
         }
 
+        if migrated_legacy {
+            let _ = fs::remove_file(dir.join(STORE_FILENAME));
+        }
+
         Ok(store)
     }
 
-    /// Atomically writes the store to `<dir>/store.json` with mode `0o600`.
+    /// Atomically writes the store to disk with mode `0o600`.
     pub fn save(&self) -> io::Result<()> {
         let dir = self.path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent directory")
         })?;
-        let tmp_path = dir.join(format!(".{STORE_FILENAME}.tmp.{}", std::process::id()));
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(STORE_FILENAME);
+        let tmp_path = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
 
         match fs::remove_file(&tmp_path) {
             Ok(()) => {}
@@ -147,12 +270,16 @@ impl SecretStore {
             Err(e) => return Err(e),
         }
 
-        let payload = serde_json::to_vec_pretty(&PersistedStoreRef {
+        let mut payload = serde_json::to_vec_pretty(&PersistedStoreRef {
             next_id: self.next_id,
             collections: &self.collections,
             aliases: &self.aliases,
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        if let Some(ref key) = self.key {
+            payload = encrypt_payload(key, &payload)?;
+        }
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -752,5 +879,100 @@ mod tests {
         assert!(reloaded.collection(&anon_id).is_some());
         assert!(reloaded.collection("default").is_some());
         assert_eq!(reloaded.resolve_alias("default"), Some("default"));
+    }
+
+    #[test]
+    fn encrypted_store_roundtrip_wrong_key_fails_and_debug_redacts_key() {
+        let dir = TempDirGuard::new("encrypted_roundtrip");
+        let key = [0x42u8; 32];
+        let wrong_key = [0x24u8; 32];
+
+        let mut store = SecretStore::load_or_init_with_key(dir.path(), Some(key))
+            .expect("init encrypted store");
+        let (item_id, created) = store
+            .create_item(
+                "default",
+                "Encrypted Token".to_string(),
+                attrs(&[("service", "microbox"), ("user", "alice")]),
+                b"super-secret-value-enc".to_vec(),
+                "text/plain".to_string(),
+                false,
+            )
+            .expect("create item")
+            .expect("default collection exists");
+        assert!(created);
+
+        let debug_str = format!("{store:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("66, 66, 66"));
+
+        let enc_path = dir.path().join(ENC_STORE_FILENAME);
+        let enc_mode = fs::metadata(&enc_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(enc_mode, 0o600);
+        assert!(!dir.path().join(STORE_FILENAME).exists());
+
+        let raw_bytes = fs::read(&enc_path).expect("read store.enc");
+        assert!(raw_bytes.starts_with(ENC_MAGIC_V1));
+        assert!(
+            !raw_bytes
+                .windows(b"super-secret-value-enc".len())
+                .any(|w| w == b"super-secret-value-enc")
+        );
+
+        let reloaded = SecretStore::load_or_init_with_key(dir.path(), Some(key))
+            .expect("reload encrypted store");
+        let item = reloaded.item("default", &item_id).expect("persisted item");
+        assert_eq!(item.secret, b"super-secret-value-enc");
+        assert_eq!(item.label, "Encrypted Token");
+
+        let wrong_err = SecretStore::load_or_init_with_key(dir.path(), Some(wrong_key))
+            .expect_err("wrong key must fail");
+        assert_eq!(wrong_err.kind(), io::ErrorKind::InvalidData);
+
+        let mut tampered = raw_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        fs::write(&enc_path, &tampered).expect("write tampered store.enc");
+        let tampered_err = SecretStore::load_or_init_with_key(dir.path(), Some(key))
+            .expect_err("tampered ciphertext must fail");
+        assert_eq!(tampered_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn encrypted_store_migrates_legacy_plaintext_store_json() {
+        let dir = TempDirGuard::new("encrypted_migrate");
+        let key = [0x7au8; 32];
+
+        let mut legacy = SecretStore::load_or_init(dir.path()).expect("init legacy store");
+        let (item_id, created) = legacy
+            .create_item(
+                "default",
+                "Legacy Secret".to_string(),
+                attrs(&[("service", "legacy")]),
+                b"legacy-secret-bytes".to_vec(),
+                "text/plain".to_string(),
+                false,
+            )
+            .expect("create legacy item")
+            .expect("default collection exists");
+        assert!(created);
+        assert!(dir.path().join(STORE_FILENAME).exists());
+        drop(legacy);
+
+        let migrated = SecretStore::load_or_init_with_key(dir.path(), Some(key))
+            .expect("migrate legacy store");
+        assert!(dir.path().join(ENC_STORE_FILENAME).exists());
+        assert!(!dir.path().join(STORE_FILENAME).exists());
+
+        let item = migrated.item("default", &item_id).expect("migrated item");
+        assert_eq!(item.secret, b"legacy-secret-bytes");
+        assert_eq!(item.label, "Legacy Secret");
+
+        let reloaded = SecretStore::load_or_init_with_key(dir.path(), Some(key))
+            .expect("reload after migration");
+        assert_eq!(
+            reloaded.item("default", &item_id).unwrap().secret,
+            b"legacy-secret-bytes"
+        );
     }
 }

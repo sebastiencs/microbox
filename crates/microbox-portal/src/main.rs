@@ -38,7 +38,8 @@ mod tray_guest;
 
 use crate::portal_io::{
     encode_file_uri, extract_oauth_redirect_port, load_theme_best_effort, parse_args,
-    portal_roundtrip, replay_oauth_callback_to_guest, signal_ready_fd, write_ready_file,
+    portal_roundtrip, read_secrets_key_fd, replay_oauth_callback_to_guest, signal_ready_fd,
+    write_ready_file,
 };
 
 pub(crate) struct PortalState {
@@ -1362,10 +1363,11 @@ fn spawn_settings_subscriber(portal_sock: PathBuf, cmd_tx: CommandSender<PortalC
 
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args_os())?;
+    let secrets_key = args.secrets_key_fd.map(read_secrets_key_fd).transpose()?;
     let theme = load_theme_best_effort(args.theme_json.as_deref());
     let secrets = match args.secrets_dir {
         Some(ref dir) => {
-            let store = SecretStore::load_or_init(dir)
+            let store = SecretStore::load_or_init_with_key(dir, secrets_key)
                 .map_err(|e| format!("init secret store {}: {e}", dir.display()))?;
             Some(secrets_dbus::SecretsRuntime::new(store))
         }
