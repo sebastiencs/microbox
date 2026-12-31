@@ -616,6 +616,7 @@ pub fn run_supervisor(
     allow_hosts: Vec<String>,
     allow_microphone: bool,
     ready_fd: Option<RawFd>,
+    virglrenderer_lib_dir: Option<PathBuf>,
 ) -> Result<(), SupervisorError> {
     let mut ready_fd_owned = match ready_fd {
         Some(fd) => {
@@ -819,6 +820,15 @@ pub fn run_supervisor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    if let Some(ref dir) = virglrenderer_lib_dir {
+        vmm_cmd.env(
+            "LD_LIBRARY_PATH",
+            crate::amdgpu_virtio::prepend_ld_library_path(
+                dir,
+                std::env::var("LD_LIBRARY_PATH").ok().as_deref(),
+            ),
+        );
+    }
     // SAFETY: `pre_exec` runs in the forked child before `execve` and only calls
     // async-signal-safe `sigemptyset` / `sigaddset` / `sigprocmask`.
     unsafe {
