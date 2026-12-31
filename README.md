@@ -1,0 +1,258 @@
+# Microbox
+
+**Microbox** is a hardware-isolated KVM microVM sandbox runner for Linux desktop and CLI applications, built on [`libkrun`](https://github.com/containers/libkrun). Each profile runs in its own lightweight KVM microVM with a per-profile persistent home directory, filtered read-only host `/usr`, isolated user-space networking, zero-copy GPU passthrough, sandboxed Wayland forwarding, rootless Xwayland, PipeWire audio/camera/screen-cast bridging, XDG desktop portals, and an encrypted Secret Service store.
+
+## Architecture
+
+`microbox` coordinates a host-side per-profile supervisor and small static musl helper binaries inside the guest:
+
+| Component | Role |
+|---|---|
+| `microbox` | CLI & per-profile Session VM supervisor (manages lifecycle, sockets, network namespace, Wayland/portal/PipeWire/audio bridges) |
+| `microbox-vmm` | `libkrun` VMM launcher configuring vCPUs, memory, virtio-fs shares, virtio-vsock, virtio-net, and virtio-gpu (`gpu-virgl` / `gpu-drm`) |
+| `microbox-init` | Static PID 1 guest init: mounts `/usr` (read-only), `/home/sandbox`, virtual filesystems, networking, and spawns/attaches session commands over vsock |
+| `microbox-wl-proxy` | Static guest Wayland proxy bridging guest Wayland clients over virtio-gpu cross-domain / security-context forwarding |
+| `microbox-xwm` | Static rootless Xwayland window manager for X11 apps inside `--wayland` sessions |
+| `microbox-portal` | Static guest D-Bus daemon providing XDG Desktop Portals (`OpenURI`, `Notification`, `FileChooser`, `Camera`, `ScreenCast`, `Settings`), tray bridging, and encrypted `org.freedesktop.secrets` |
+| `microbox-pw-proxy` | Static guest PipeWire proxy forwarding sandboxed camera and screen-cast streams across the VM boundary |
+
+## Host Requirements
+
+Run `microbox doctor` after installing to check required and optional prerequisites on your machine.
+
+### Required Runtime Dependencies
+
+- **Linux `x86_64` with KVM:** `/dev/kvm` must exist and be readable/writable by your user (add your user to the `kvm` group if needed).
+- **`libkrunfw.so.6`:** Required at runtime by `libkrun` (`microbox-vmm`). Build and install it with one of the provided scripts:
+  - `./scripts/build-libkrunfw6.sh` — builds upstream `libkrunfw` ABI 6 (`libkrunfw.so.6`).
+  - `./scripts/build-libkrunfw-tiny.sh` — builds a minimal `x86_64` `allnoconfig`-based `libkrunfw.so.6` tailored for `microbox` (virtio-mmio/pci, virtio-fs, virtio-vsock, virtio-net, virtio-console, virtio-rng, virtio-gpu, `io_uring`, `inotify`, `seccomp`, `user_ns`).
+
+### Build Dependencies
+
+- **Rust toolchain** with the **`x86_64-unknown-linux-musl`** target (required by `scripts/install.sh` to compile static guest and proxy binaries):
+  ```bash
+  rustup target add x86_64-unknown-linux-musl
+  ```
+- **GPU passthrough build dependencies:** `microbox-vmm` enables `gpu-virgl` (`krun/gpu-virglrenderer`) by default, which requires `virglrenderer` development headers (`virglrenderer-devel` on Fedora).
+  - For AMD DRM native-context (`--gpu-backend drm`), build `virglrenderer` 1.3.0 with `-Ddrm-renderers=amdgpu-experimental` using `./scripts/build-virglrenderer-drm.sh`.
+
+### Optional Feature Dependencies
+
+Checked by `microbox doctor` (warnings only if absent; needed when using the corresponding features):
+
+- **Networking (`--net internet` / `--net allowlist`):** `pasta`, `passt`, `nft` (checked on `$PATH`, `/usr/sbin`, `/sbin`), `unshare`
+- **Desktop & Wayland (`--desktop` / `--wayland`):** host Wayland compositor (`WAYLAND_DISPLAY` socket supporting `wp_security_context_v1`), `dbus-daemon`, `Xwayland` (for `--xwayland`)
+- **Audio, Camera & Screen-Cast (`--audio`, `--camera`, `--screen-cast`):** PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`)
+- **Desktop Portals (`--file-chooser`, `--camera`, `--screen-cast`):** `zenity`, `gdbus`
+
+## Building & Installing
+
+1. Install the `x86_64-unknown-linux-musl` target:
+   ```bash
+   rustup target add x86_64-unknown-linux-musl
+   ```
+2. Build and install `libkrunfw.so.6`:
+   ```bash
+   ./scripts/build-libkrunfw6.sh
+   # or for the minimal kernel:
+   ./scripts/build-libkrunfw-tiny.sh
+   ```
+   Follow the printed `sudo make ... install && sudo ldconfig` instructions (or set `LD_LIBRARY_PATH` when testing).
+3. Build and install all `microbox` binaries (`microbox`, `microbox-vmm`, `microbox-init`, `microbox-wl-proxy`, `microbox-portal`, `microbox-xwm`, `microbox-pw-proxy`) into `$PREFIX/bin` (defaults to `~/.local/bin`):
+   ```bash
+   ./scripts/install.sh
+   ```
+   Override the installation prefix with `PREFIX=/usr/local ./scripts/install.sh` if desired.
+4. Verify your environment:
+   ```bash
+   microbox doctor
+   ```
+
+## Quick Start
+
+### Run a Sandboxed Browser with Full Desktop Stack
+
+```bash
+microbox run browser --desktop -- firefox
+```
+
+`--desktop` enables Wayland forwarding, GPU acceleration, audio, XDG portals (`open-uri`, `notifications`, `file-chooser`), host user fonts/themes, rootless Xwayland, and defaults vCPUs and memory to host capacity (unless overridden).
+
+### Run an Installed Flatpak App
+
+```bash
+microbox run spotify --desktop --flatpak com.spotify.Client -- spotify
+```
+
+### Run an AppImage with Custom Env and GPU Disabled
+
+```bash
+microbox run app --desktop --env FOO=bar --no-gpu -- ./app.AppImage
+```
+
+### Manage Running Session VMs
+
+Re-running `microbox run <profile>` attaches to an already-running Session VM for that profile. You can also manage sessions explicitly:
+
+```bash
+# Execute another command inside an already-running Session VM
+microbox exec browser --workdir /home/sandbox -e DEBUG=1 -- /bin/sh
+
+# List active Session VMs
+microbox ps
+
+# Inspect or follow guest VM logs (or host supervisor logs with --supervisor)
+microbox logs browser
+microbox logs browser --follow
+microbox logs browser --supervisor --follow
+
+# Stop a running Session VM gracefully (or --force for SIGKILL)
+microbox stop browser
+microbox stop browser --force
+
+# Generate an XDG .desktop launcher in $XDG_DATA_HOME/applications/microbox-<profile>.desktop
+microbox desktop browser --from firefox.desktop --name "Firefox (Microbox)"
+
+# Check host prerequisites and helper binaries
+microbox doctor
+```
+
+## CLI Reference
+
+### Subcommands
+
+| Command | Description |
+|---|---|
+| `microbox run [OPTIONS] <PROFILE> [-- <CMD>...]` | Run a command inside a microVM profile (auto-attaches if already running) |
+| `microbox exec [OPTIONS] <PROFILE> -- <CMD>...` | Execute a command inside an already-running Session VM |
+| `microbox ps` | List active Session VMs |
+| `microbox stop [--force] <PROFILE>` | Stop a running Session VM |
+| `microbox logs [--supervisor] [-f\|--follow] <PROFILE>` | Show or follow the VM or supervisor log for a profile |
+| `microbox desktop [OPTIONS] <PROFILE>` | Generate an XDG `.desktop` launcher for a profile |
+| `microbox doctor` | Check host prerequisites and helper binaries |
+
+### `microbox run` Options
+
+| Flag | Description |
+|---|---|
+| `--flatpak <APP_ID>` | Run an installed Flatpak app (e.g. `com.spotify.Client`) inside the sandbox |
+| `--mount <HOST:GUEST[:ro\|:rw]>` | Mount a host directory into the guest (repeatable; default `:rw`) |
+| `--workdir <PATH>` | Guest working directory inside the sandbox |
+| `--vcpus <N>` | Number of vCPUs (`1..=255`) |
+| `--memory <MIB>` | Guest memory in MiB (`>= 128`) |
+| `--net <MODE>` | Network mode: `none`, `internet`, or `allowlist` |
+| `--allow-host <PATTERN>` | Allowlisted host or `*.domain` pattern for `--net allowlist` (repeatable) |
+| `--allow-lan` | Allow egress to LAN/Tailscale private IP ranges (RFC1918, CGNAT, ULA) in `--net internet` mode |
+| `-e, --env <KEY=VAL>` | Set an environment variable inside the guest (repeatable) |
+| `--desktop` | Enable the full desktop stack (Wayland, GPU, audio, portals, user fonts/themes, Xwayland) with host CPU/RAM defaults |
+| `--wayland` | Enable sandboxed Wayland display forwarding (`wp_security_context_v1` + virtio-gpu) |
+| `--gpu` | Enable GPU acceleration (virtio-gpu Venus + Zink by default; see `--gpu-backend`) |
+| `--gpu-backend <BACKEND>` | GPU acceleration backend: `venus` or `drm` |
+| `--clipboard <MODE>` | Clipboard and drag-and-drop policy: `focused-paste`, `bidirectional`, or `disabled` |
+| `--audio` | Enable sandboxed PulseAudio/PipeWire audio output forwarding over vsock |
+| `--microphone` | Allow microphone capture inside the sandbox (requires `--audio`) |
+| `--open-uri` | Allow guest apps to request opening `http(s)` URLs on the host via `xdg-open` |
+| `--notifications` | Forward guest desktop notifications to the host session bus |
+| `--file-chooser` | Enable host file chooser grants for opening and saving files |
+| `--user-fonts` | Mount host user fonts (`~/.local/share/fonts`) read-only into the sandbox |
+| `--user-themes` | Mount host user themes/icons (`~/.local/share/{themes,icons}`) read-only into the sandbox |
+| `--xwayland` | Enable rootless Xwayland inside the guest (requires `--wayland`) |
+| `--camera` | Allow sandboxed camera access via PipeWire portal and cross-domain bridge (requires `--wayland`) |
+| `--screen-cast` | Allow sandboxed screen-cast access via PipeWire portal and cross-domain bridge (requires `--wayland`) |
+| `--no-wayland`, `--no-gpu`, `--no-audio`, `--no-microphone`, `--no-open-uri`, `--no-notifications`, `--no-file-chooser`, `--no-user-fonts`, `--no-user-themes`, `--no-xwayland`, `--no-camera`, `--no-screen-cast`, `--no-allow-lan` | Explicitly disable the corresponding feature (overrides `--desktop` and profile settings) |
+| `--grant <HOST_FILE>` | Stage a host file into `/run/microbox-grants` and append its guest path to the command (repeatable) |
+| `--stage-files` | Treat trailing arguments (after `--`) as host files to stage into `/run/microbox-grants` |
+| `--wl-proxy`, `--portal`, `--xwm`, `--pw-proxy`, `--init`, `--vmm <PATH>` | Override path to helper binary (also configurable via `MICROBOX_WL_PROXY`, `MICROBOX_PORTAL`, `MICROBOX_XWM`, `MICROBOX_PW_PROXY`, `MICROBOX_INIT`, `MICROBOX_VMM`) |
+
+### `microbox exec` Options
+
+- `--workdir <PATH>` — Guest working directory inside the sandbox
+- `-e, --env <KEY=VAL>` — Set an environment variable inside the guest (repeatable)
+
+### `microbox desktop` Options
+
+- `--from <PATH_OR_NAME>` — Import metadata (`Name`, `Icon`, `Comment`, `Categories`, `StartupWMClass`, `MimeType`) from an existing `.desktop` file
+- `--name <NAME>` — Override the desktop entry `Name`
+- `--icon <ICON>` — Override the desktop entry `Icon`
+- `--out <PATH>` — Output `.desktop` file path (defaults to `$XDG_DATA_HOME/applications/microbox-<profile>.desktop`)
+
+## KDL Profile Configuration
+
+Profiles are stored in `~/.config/microbox/profiles/<name>.kdl` (or `$XDG_CONFIG_HOME/microbox/profiles/<name>.kdl`) using KDL v2 syntax (`#true` / `#false` for booleans).
+
+### Example Profile (`~/.config/microbox/profiles/browser.kdl`)
+
+```kdl
+command "firefox"
+workdir "/home/sandbox"
+vcpus 4
+memory-mib 4096
+desktop #true
+gpu-backend "venus"
+clipboard "focused-paste"
+network "internet"
+allow-lan #false
+microphone #false
+camera #false
+screen-cast #false
+
+mount "/home/user/Downloads" "/home/sandbox/Downloads" access="rw"
+
+env {
+    MOZ_ENABLE_WAYLAND "1"
+}
+```
+
+### Supported KDL Directives
+
+| Directive | Type / Format | Default | Notes |
+|---|---|---|---|
+| `command` | One or more strings | `[]` | Command and arguments to run if omitted on CLI |
+| `workdir` | String (abs path) | `"/home/sandbox"` | Guest working directory |
+| `vcpus` | Integer (`1..=255`) | `2` | Defaults to host CPU count when `desktop #true` |
+| `memory-mib` | Integer (`>= 128`) | `2048` | Defaults to host RAM (MiB) when `desktop #true` |
+| `rootfs` | `"host-filtered"` or abs path | `"host-filtered"` | Custom rootfs cannot be combined with `flatpak` |
+| `flatpak` | String (`APP_ID`) | None | Reverse-DNS Flatpak app ID (e.g. `"com.spotify.Client"`) |
+| `home` | String (abs path) | `~/.local/share/microbox/homes/<name>` | Host path mounted as `/home/sandbox` |
+| `network` | `"none"`, `"internet"`, `"allowlist"` | `"internet"` | Guest network mode |
+| `allow-hosts` | One or more strings (repeatable) | `[]` | Host or `*.domain` patterns; required when `network "allowlist"` |
+| `allow-lan` | Boolean (`#true` / `#false`) | `#false` | Requires `network "internet"` |
+| `desktop` | Boolean | `#false` | Enables Wayland, GPU, audio, portals, user fonts/themes, Xwayland, and host CPU/RAM defaults |
+| `wayland` | Boolean | `#false` | Wayland display forwarding |
+| `gpu` | Boolean | `#false` | GPU acceleration |
+| `gpu-backend` | `"venus"` or `"drm"` | `"venus"` | Virtio-GPU backend |
+| `clipboard` | `"focused-paste"`, `"bidirectional"`, `"disabled"` | `"focused-paste"` | Clipboard and DnD policy |
+| `audio` | Boolean | `#false` | PulseAudio/PipeWire output forwarding |
+| `microphone` | Boolean | `#false` | Requires `audio #true` |
+| `open-uri` | Boolean | `#false` | Host `xdg-open` for `http(s)` / `mailto` URIs |
+| `notifications` | Boolean | `#false` | Desktop notification forwarding |
+| `file-chooser` | Boolean | `#false` | Host file chooser portal grants |
+| `user-fonts` | Boolean | `#false` | Read-only `~/.local/share/fonts` mount |
+| `user-themes` | Boolean | `#false` | Read-only `~/.local/share/{themes,icons}` mounts |
+| `xwayland` | Boolean | `#false` | Rootless Xwayland (requires `wayland #true`) |
+| `camera` | Boolean | `#false` | Camera portal (requires `wayland #true`) |
+| `screen-cast` | Boolean | `#false` | Screen-cast portal (requires `wayland #true`) |
+| `mount` | `"<host>" "<guest>" access="ro"\|"rw"` | `access="rw"` | Repeatable; reserved guest prefixes (`/usr`, `/etc`, `/proc`, etc.) are rejected |
+| `env` | Child block `{ KEY "VAL" }` | `{}` | Guest environment variables |
+
+## Security Model
+
+- **Hardware Isolation (KVM):** Each profile runs inside its own `libkrun` KVM microVM with a dedicated kernel (`libkrunfw`). Guest processes run as the unprivileged `sandbox` user (`1000:1000`).
+- **Filesystem Isolation:**
+  - Each profile receives an isolated, persistent `$HOME` (`~/.local/share/microbox/homes/<profile>`) mounted at `/home/sandbox`.
+  - In `host-filtered` mode, host `/usr` is shared read-only with `nosuid`; host `$HOME`, `/etc` secrets, and arbitrary host paths are not exposed unless explicitly mounted (`--mount`) or granted (`--grant`, `--stage-files`, `--file-chooser` into `/run/microbox-grants`).
+- **Network Isolation:**
+  - `--net none` disables networking completely.
+  - `--net internet` (default) runs `pasta`/`passt` inside an isolated user and network namespace with `nftables` egress rules blocking RFC1918, CGNAT (`100.64.0.0/10`), ULA, and host-local addresses by default. LAN/Tailscale private ranges can be opted into with `--allow-lan`.
+  - `--net allowlist` restricts HTTP/HTTPS egress to explicit `--allow-host` hostnames or `*.domain` patterns through a host-side proxy over vsock.
+- **Encrypted Secret Service:** When portals are enabled, `microbox` generates a host-held 32-byte key (`~/.local/share/microbox/state/<profile>/secrets.key`, mode `0600`) used by `microbox-portal` to encrypt the profile's `org.freedesktop.secrets` store at rest with `AES-256-GCM`.
+- **Wayland, Clipboard & DnD Isolation:** Wayland clients connect through a host `wp_security_context_v1` socket so the compositor treats the VM as a sandboxed client. Drag-and-drop and file grants are mediated by a host staging proxy (`--clipboard` defaults to `focused-paste`).
+
+## License
+
+Microbox is dual-licensed under either:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
