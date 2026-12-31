@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use microbox_core::validate_flatpak_app_id;
 
@@ -12,6 +12,19 @@ const SYSTEM_FLATPAK_ROOT: &str = "/var/lib/flatpak";
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const GL_EXTENSION_SECTION: &str = "Extension org.freedesktop.Platform.GL";
 const GL_DEFAULT_RUNTIME_NAME: &str = "org.freedesktop.Platform.GL.default";
+pub const MAX_FLATPAK_EXTENSIONS: usize = 16;
+const ALLOWLISTED_EXTENSIONS: [&str; 4] = [
+    "org.freedesktop.Platform.ffmpeg-full",
+    "org.freedesktop.Platform.openh264",
+    "org.freedesktop.Platform.VAAPI.Intel",
+    "org.freedesktop.Platform.VAAPI.nvidia",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFlatpakExtension {
+    pub host_files: PathBuf,
+    pub guest_rel_dir: PathBuf,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFlatpak {
@@ -19,6 +32,7 @@ pub struct ResolvedFlatpak {
     pub app_files: PathBuf,
     pub runtime_files: PathBuf,
     pub gl_default_files: Option<PathBuf>,
+    pub extensions: Vec<ResolvedFlatpakExtension>,
     pub command: String,
     pub env: BTreeMap<String, String>,
 }
@@ -214,6 +228,120 @@ fn parse_gl_extension_candidates(
     ])
 }
 
+fn parse_extension_rel_dir(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.chars().any(char::is_control)
+        || raw.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return None;
+    }
+    let path = Path::new(raw);
+    let mut comps = path.components().peekable();
+    comps.peek()?;
+    let mut out = PathBuf::new();
+    for comp in comps {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+struct ParsedExtensionDecl {
+    name: String,
+    directory: Option<String>,
+    versions_raw: Option<String>,
+    version_raw: Option<String>,
+}
+
+fn is_allowlisted_extension(ext_name: &str, locale_ext_name: &str) -> bool {
+    ext_name == locale_ext_name || ALLOWLISTED_EXTENSIONS.contains(&ext_name)
+}
+
+fn parse_runtime_extension_decls(
+    contents: &str,
+    rt_name: &str,
+    rt_branch: &str,
+) -> Vec<(String, PathBuf, Vec<String>)> {
+    let locale_ext_name = format!("{rt_name}.Locale");
+    let mut decls: Vec<ParsedExtensionDecl> = Vec::new();
+    let mut current_idx: Option<usize> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            if let Some(ext_name) = section.strip_prefix("Extension ").map(str::trim)
+                && is_allowlisted_extension(ext_name, &locale_ext_name)
+            {
+                decls.push(ParsedExtensionDecl {
+                    name: ext_name.to_string(),
+                    directory: None,
+                    versions_raw: None,
+                    version_raw: None,
+                });
+                current_idx = Some(decls.len() - 1);
+            } else {
+                current_idx = None;
+            }
+            continue;
+        }
+
+        let Some(idx) = current_idx else {
+            continue;
+        };
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        let decl = &mut decls[idx];
+        match key {
+            "directory" => decl.directory = Some(val.to_string()),
+            "versions" => decl.versions_raw = Some(val.to_string()),
+            "version" => decl.version_raw = Some(val.to_string()),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for decl in decls {
+        let Some(guest_rel_dir) = decl.directory.as_deref().and_then(parse_extension_rel_dir)
+        else {
+            continue;
+        };
+
+        let raw_list = decl
+            .versions_raw
+            .filter(|s| !s.is_empty())
+            .or_else(|| decl.version_raw.filter(|s| !s.is_empty()));
+
+        let candidates = if let Some(raw) = raw_list {
+            let parsed: Vec<String> = raw
+                .trim_end_matches(';')
+                .split(';')
+                .map(str::trim)
+                .filter(|candidate| validate_flatpak_segment(candidate, "extension version").is_ok())
+                .map(str::to_string)
+                .collect();
+            if parsed.is_empty() {
+                continue;
+            }
+            parsed
+        } else {
+            vec![rt_branch.to_string()]
+        };
+
+        out.push((decl.name, guest_rel_dir, candidates));
+    }
+    out
+}
+
 /// Resolves an installed Flatpak application, its runtime, and its `GL.default` extension
 /// from the user Flatpak installation (`$XDG_DATA_HOME/flatpak` / `$HOME/.local/share/flatpak`)
 /// or the system installation (`/var/lib/flatpak`).
@@ -287,12 +415,16 @@ pub(crate) fn resolve_flatpak_app_in(
     let runtime_files = runtime_active.join("files");
 
     let rt_meta_path = runtime_active.join("metadata");
-    let gl_candidates = match read_metadata_file(&rt_meta_path) {
-        Ok(contents) => parse_gl_extension_candidates(&contents, rt_branch)?,
+    let rt_meta_contents = match read_metadata_file(&rt_meta_path) {
+        Ok(contents) => Some(contents),
         Err(SupervisorError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            vec![rt_branch.to_string(), format!("{rt_branch}-extra")]
+            None
         }
         Err(err) => return Err(err),
+    };
+    let gl_candidates = match rt_meta_contents.as_deref() {
+        Some(contents) => parse_gl_extension_candidates(contents, rt_branch)?,
+        None => vec![rt_branch.to_string(), format!("{rt_branch}-extra")],
     };
 
     let mut gl_default_files = None;
@@ -312,11 +444,46 @@ pub(crate) fn resolve_flatpak_app_in(
         }
     }
 
+    let mut extensions = Vec::new();
+    let mut seen_ext_dirs = HashSet::new();
+    if let Some(contents) = rt_meta_contents.as_deref() {
+        for (ext_name, guest_rel_dir, candidates) in
+            parse_runtime_extension_decls(contents, rt_name, rt_branch)
+        {
+            if extensions.len() >= MAX_FLATPAK_EXTENSIONS {
+                break;
+            }
+            if seen_ext_dirs.contains(&guest_rel_dir) {
+                continue;
+            }
+            'ext_search: for candidate in &candidates {
+                for root in roots {
+                    let ext_files = root
+                        .join("runtime")
+                        .join(&ext_name)
+                        .join(rt_arch)
+                        .join(candidate)
+                        .join("active")
+                        .join("files");
+                    if ext_files.is_dir() {
+                        seen_ext_dirs.insert(guest_rel_dir.clone());
+                        extensions.push(ResolvedFlatpakExtension {
+                            host_files: ext_files,
+                            guest_rel_dir: guest_rel_dir.clone(),
+                        });
+                        break 'ext_search;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(ResolvedFlatpak {
         app_id: app_id.to_string(),
         app_files,
         runtime_files,
         gl_default_files,
+        extensions,
         command: app_meta.command,
         env: app_meta.env,
     })
@@ -498,5 +665,123 @@ mod tests {
             resolve_flatpak_app_in(&[user_root, sys_root], "com.example.App"),
             Err(SupervisorError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn resolve_flatpak_app_in_discovers_runtime_extensions_and_rejects_bad_dirs() {
+        let tmp = TempDir::new("extensions");
+        let root = tmp.path().join("flatpak");
+
+        let app_commit = root
+            .join("app")
+            .join("com.example.Media")
+            .join("x86_64")
+            .join("stable")
+            .join("app123");
+        fs::create_dir_all(app_commit.join("files/bin")).unwrap();
+        fs::write(
+            app_commit.join("metadata"),
+            "[Application]\nname=com.example.Media\nruntime=org.freedesktop.Platform/x86_64/25.08\ncommand=media-app\n",
+        )
+        .unwrap();
+        let app_branch = root.join("app/com.example.Media/x86_64/stable");
+        symlink("app123", app_branch.join("active")).unwrap();
+        symlink(
+            "x86_64/stable",
+            root.join("app/com.example.Media/current"),
+        )
+        .unwrap();
+
+        let rt_commit = root
+            .join("runtime")
+            .join("org.freedesktop.Platform")
+            .join("x86_64")
+            .join("25.08")
+            .join("rt123");
+        fs::create_dir_all(rt_commit.join("files/usr")).unwrap();
+        fs::write(
+            rt_commit.join("metadata"),
+            "\
+[Runtime]
+name=org.freedesktop.Platform
+
+[Extension org.freedesktop.Platform.ffmpeg-full]
+directory=lib/x86_64-linux-gnu/ffmpeg
+version=25.08
+
+[Extension org.freedesktop.Platform.openh264]
+directory=lib/x86_64-linux-gnu/openh264
+versions=2.5.1;2.4.1
+
+[Extension org.freedesktop.Platform.Locale]
+directory=share/runtime/locale
+
+[Extension org.freedesktop.Platform.VAAPI.Intel]
+directory=../etc
+versions=25.08
+
+[Extension org.freedesktop.Platform.VAAPI.nvidia]
+directory=lib/x86_64-linux-gnu/nvidia
+versions=../bad
+",
+        )
+        .unwrap();
+        symlink(
+            "rt123",
+            root.join("runtime/org.freedesktop.Platform/x86_64/25.08/active"),
+        )
+        .unwrap();
+
+        // Install ffmpeg-full (25.08), openh264 (2.4.1), Locale (fallback 25.08),
+        // plus VAAPI.nvidia (25.08 on disk, which must NOT be matched because its
+        // explicit versions=../bad has only invalid tokens and must not fall back).
+        for (ext_name, ver) in [
+            ("org.freedesktop.Platform.ffmpeg-full", "25.08"),
+            ("org.freedesktop.Platform.openh264", "2.4.1"),
+            ("org.freedesktop.Platform.Locale", "25.08"),
+            ("org.freedesktop.Platform.VAAPI.nvidia", "25.08"),
+        ] {
+            let ext_commit = root
+                .join("runtime")
+                .join(ext_name)
+                .join("x86_64")
+                .join(ver)
+                .join("ext123");
+            fs::create_dir_all(ext_commit.join("files")).unwrap();
+            symlink(
+                "ext123",
+                root.join("runtime")
+                    .join(ext_name)
+                    .join("x86_64")
+                    .join(ver)
+                    .join("active"),
+            )
+            .unwrap();
+        }
+
+        let resolved = resolve_flatpak_app_in(std::slice::from_ref(&root), "com.example.Media")
+            .expect("resolve runtime extensions");
+        assert_eq!(
+            resolved.extensions,
+            vec![
+                ResolvedFlatpakExtension {
+                    host_files: root.join(
+                        "runtime/org.freedesktop.Platform.ffmpeg-full/x86_64/25.08/active/files"
+                    ),
+                    guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+                },
+                ResolvedFlatpakExtension {
+                    host_files: root.join(
+                        "runtime/org.freedesktop.Platform.openh264/x86_64/2.4.1/active/files"
+                    ),
+                    guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/openh264"),
+                },
+                ResolvedFlatpakExtension {
+                    host_files: root
+                        .join("runtime/org.freedesktop.Platform.Locale/x86_64/25.08/active/files"),
+                    guest_rel_dir: PathBuf::from("share/runtime/locale"),
+                },
+            ]
+        );
     }
 }

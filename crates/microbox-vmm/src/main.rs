@@ -488,6 +488,7 @@ mod tests {
                 screen_cast: false,
                 host_lang: None,
                 host_current_desktop: None,
+                flatpak_extensions: Vec::new(),
             },
             fs_shares: vec![VmmFsShare {
                 tag: "usr".to_string(),

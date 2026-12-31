@@ -6,10 +6,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use microbox_core::{
-    GUEST_GRANTS_DIR, GUEST_HOST_USR_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP, GUEST_NET_MASK,
-    GUEST_PROXY_PORT, GUEST_SHIM_BIN_DIR, GUEST_USER_SHARE_DIR, GuestLaunchConfig, GuestMount,
-    GuestNetworkConfig, MountAccess, NetworkMode, Profile, RootfsMode, SANDBOX_GID, SANDBOX_HOME,
-    SANDBOX_UID, ThemeSnapshot, VSOCK_PROXY_PORT, VmmFsShare, VmmLaunchSpec, VmmNetConfig,
+    FlatpakExtensionMount, GUEST_GRANTS_DIR, GUEST_HOST_USR_DIR, GUEST_NET_GATEWAY, GUEST_NET_IP,
+    GUEST_NET_MASK, GUEST_PROXY_PORT, GUEST_SHIM_BIN_DIR, GUEST_USER_SHARE_DIR,
+    GuestLaunchConfig, GuestMount, GuestNetworkConfig, MountAccess, NetworkMode, Profile,
+    RootfsMode, SANDBOX_GID, SANDBOX_HOME, SANDBOX_UID, ThemeSnapshot, VSOCK_PROXY_PORT,
+    VmmFsShare, VmmLaunchSpec, VmmNetConfig,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -367,6 +368,7 @@ pub fn build_launch_spec(
 
     let mut fs_shares = Vec::new();
     let mut guest_mounts = Vec::new();
+    let mut flatpak_extensions = Vec::new();
     let mut ld_so_cache_path = None;
     let mut timezone_link = None;
 
@@ -420,6 +422,27 @@ pub fn build_launch_spec(
                         target: PathBuf::from("/usr/lib/x86_64-linux-gnu/GL/default"),
                         read_only: true,
                         nosuid: true,
+                    });
+                }
+
+                for (idx, ext) in fp
+                    .extensions
+                    .iter()
+                    .take(crate::flatpak::MAX_FLATPAK_EXTENSIONS)
+                    .enumerate()
+                {
+                    require_host_dir(&ext.host_files)?;
+                    let tag = format!("fp_ext_{idx}");
+                    fs_shares.push(VmmFsShare {
+                        tag: tag.clone(),
+                        host_path: ext.host_files.clone(),
+                        read_only: true,
+                        fixed_owner: Some((0, 0)),
+                        zero_cache: false,
+                    });
+                    flatpak_extensions.push(FlatpakExtensionMount {
+                        tag,
+                        guest_rel_dir: ext.guest_rel_dir.clone(),
                     });
                 }
 
@@ -724,6 +747,7 @@ pub fn build_launch_spec(
         host_current_desktop: std::env::var("XDG_CURRENT_DESKTOP")
             .ok()
             .filter(|v| !v.is_empty()),
+        flatpak_extensions,
     };
 
     Ok(VmmLaunchSpec {
@@ -2336,10 +2360,12 @@ mod tests {
         let app_files = tmp.path().join("app/files");
         let runtime_files = tmp.path().join("runtime/files");
         let gl_files = tmp.path().join("gl/files");
+        let ffmpeg_files = tmp.path().join("ffmpeg/files");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&app_files).unwrap();
         fs::create_dir_all(&runtime_files).unwrap();
         fs::create_dir_all(&gl_files).unwrap();
+        fs::create_dir_all(&ffmpeg_files).unwrap();
 
         let mut fp_env = BTreeMap::new();
         fp_env.insert("APP_VAR".to_string(), "from_metadata".to_string());
@@ -2353,6 +2379,10 @@ mod tests {
             app_files: app_files.clone(),
             runtime_files: runtime_files.clone(),
             gl_default_files: Some(gl_files.clone()),
+            extensions: vec![crate::flatpak::ResolvedFlatpakExtension {
+                host_files: ffmpeg_files.clone(),
+                guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+            }],
             command: "spotify".to_string(),
             env: fp_env,
         };
@@ -2464,6 +2494,23 @@ mod tests {
         );
         assert!(gl_mount.read_only);
         assert!(gl_mount.nosuid);
+
+        let ext_share = spec
+            .fs_shares
+            .iter()
+            .find(|s| s.tag == "fp_ext_0")
+            .expect("fp_ext_0 share");
+        assert_eq!(ext_share.host_path, ffmpeg_files);
+        assert!(ext_share.read_only);
+        assert_eq!(ext_share.fixed_owner, Some((0, 0)));
+        assert!(!ext_share.zero_cache);
+        assert_eq!(
+            spec.guest_config.flatpak_extensions,
+            vec![FlatpakExtensionMount {
+                tag: "fp_ext_0".to_string(),
+                guest_rel_dir: PathBuf::from("lib/x86_64-linux-gnu/ffmpeg"),
+            }]
+        );
 
         let host_usr_share = spec
             .fs_shares

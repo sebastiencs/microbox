@@ -1242,6 +1242,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let mut param_env = BTreeMap::new();

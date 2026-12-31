@@ -4,7 +4,7 @@ use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{self as unix_fs, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use microbox_core::{
     GUEST_DBUS_SOCKET, GUEST_FONTCONFIG_FILE, GUEST_PULSE_CLIENT_CONF, GUEST_PULSE_SOCKET,
@@ -510,6 +510,38 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
 
             mount_guest_shares(&cfg.mounts)?;
 
+            for ext in &cfg.flatpak_extensions {
+                let mut comps = ext.guest_rel_dir.components();
+                if comps.next().is_none()
+                    || !ext
+                        .guest_rel_dir
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+                {
+                    eprintln!(
+                        "microbox-init: warning: ignoring invalid flatpak extension directory `{}`",
+                        ext.guest_rel_dir.display()
+                    );
+                    continue;
+                }
+                let target = Path::new("/newroot/usr").join(&ext.guest_rel_dir);
+                if target.is_dir()
+                    && let Err(err) = mount_fs(
+                        &ext.tag,
+                        &target,
+                        "virtiofs",
+                        libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                        None,
+                    )
+                {
+                    eprintln!(
+                        "microbox-init: warning: failed to mount flatpak extension `{}` at `{}`: {err}",
+                        ext.tag,
+                        target.display()
+                    );
+                }
+            }
+
             let etc = newroot.join("etc");
             write_mode(
                 &etc.join("passwd"),
@@ -585,6 +617,38 @@ pub fn setup_newroot(cfg: &GuestLaunchConfig, ld_so_cache: Option<&[u8]>) -> io:
                 fs::create_dir_all(newroot.join(dir))?;
             }
             mount_guest_shares(&cfg.mounts)?;
+
+            for ext in &cfg.flatpak_extensions {
+                let mut comps = ext.guest_rel_dir.components();
+                if comps.next().is_none()
+                    || !ext
+                        .guest_rel_dir
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+                {
+                    eprintln!(
+                        "microbox-init: warning: ignoring invalid flatpak extension directory `{}`",
+                        ext.guest_rel_dir.display()
+                    );
+                    continue;
+                }
+                let target = Path::new("/newroot/usr").join(&ext.guest_rel_dir);
+                if target.is_dir()
+                    && let Err(err) = mount_fs(
+                        &ext.tag,
+                        &target,
+                        "virtiofs",
+                        libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                        None,
+                    )
+                {
+                    eprintln!(
+                        "microbox-init: warning: failed to mount flatpak extension `{}` at `{}`: {err}",
+                        ext.tag,
+                        target.display()
+                    );
+                }
+            }
             let machine_id_path = newroot.join("etc/machine-id");
             if newroot.join("etc").is_dir() {
                 let _ = fs::write(machine_id_path, format!("{}\n", cfg.machine_id));
@@ -784,6 +848,7 @@ mod tests {
             screen_cast: false,
             host_lang: Some("fr_FR.UTF-8".to_string()),
             host_current_desktop: Some("GNOME".to_string()),
+            flatpak_extensions: Vec::new(),
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -861,6 +926,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -928,6 +994,7 @@ mod tests {
             screen_cast: false,
             host_lang: Some("en_GB.UTF-8".to_string()),
             host_current_desktop: Some("KDE".to_string()),
+            flatpak_extensions: Vec::new(),
         };
 
         let disabled: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1064,6 +1131,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1196,6 +1264,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         // 1. gpu: false + Venus -> omitted
@@ -1304,6 +1373,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1392,6 +1462,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let base: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
@@ -1480,6 +1551,7 @@ mod tests {
             screen_cast: false,
             host_lang: None,
             host_current_desktop: None,
+            flatpak_extensions: Vec::new(),
         };
 
         let built: BTreeMap<String, String> = build_child_env(&cfg).into_iter().collect();
