@@ -11,6 +11,7 @@ mod pw_portal;
 mod ring_accept;
 mod session_client;
 mod session_daemon;
+mod setup;
 mod supervisor;
 mod theme;
 mod tray_bridge;
@@ -83,6 +84,8 @@ enum Commands {
     Desktop(DesktopArgs),
     /// Check host prerequisites and helper binaries.
     Doctor,
+    /// Set up optional GPU acceleration bundles (Venus ICD, AMD DRM native context).
+    Setup(SetupArgs),
     /// Internal per-profile Session VM supervisor daemon.
     #[command(name = "__supervisor", hide = true)]
     Supervisor(SupervisorArgs),
@@ -403,6 +406,28 @@ struct DesktopArgs {
     /// Output .desktop file path (defaults to $XDG_DATA_HOME/applications/microbox-<profile>.desktop).
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SetupTarget {
+    Gpu,
+    VenusIcd,
+    AmdgpuVirtio,
+}
+
+#[derive(Debug, Args)]
+struct SetupArgs {
+    /// Component to set up (default: gpu auto-detect).
+    #[arg(value_enum, default_value_t = SetupTarget::Gpu)]
+    target: SetupTarget,
+
+    /// Show what would be installed without modifying disk.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Reinstall even if the component is already healthy.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1764,6 +1789,7 @@ fn main() -> ExitCode {
         Commands::Logs(args) => run_logs(args).map(|()| 0),
         Commands::Desktop(args) => desktop_command(args).map(|()| 0),
         Commands::Doctor => Ok(doctor::run_doctor()),
+        Commands::Setup(args) => setup::run_setup(args.target, args.dry_run, args.force),
         Commands::Supervisor(args) => run_supervisor(
             &args.profile,
             &args.vmm,
@@ -2154,6 +2180,37 @@ mod tests {
             full_args.out,
             Some(PathBuf::from("/tmp/microbox-browser.desktop"))
         );
+    }
+
+    #[test]
+    fn cli_parses_setup_command_defaults_and_flags() {
+        let setup_default_cli = Cli::try_parse_from(["microbox", "setup"]).expect("parse setup");
+        let Commands::Setup(setup_default_args) = setup_default_cli.command else {
+            panic!("expected Commands::Setup");
+        };
+        assert_eq!(setup_default_args.target, SetupTarget::Gpu);
+        assert!(!setup_default_args.dry_run);
+        assert!(!setup_default_args.force);
+
+        let setup_venus_cli =
+            Cli::try_parse_from(["microbox", "setup", "venus-icd", "--dry-run"])
+                .expect("parse setup venus-icd --dry-run");
+        let Commands::Setup(setup_venus_args) = setup_venus_cli.command else {
+            panic!("expected Commands::Setup");
+        };
+        assert_eq!(setup_venus_args.target, SetupTarget::VenusIcd);
+        assert!(setup_venus_args.dry_run);
+        assert!(!setup_venus_args.force);
+
+        let setup_amd_cli =
+            Cli::try_parse_from(["microbox", "setup", "amdgpu-virtio", "--force"])
+                .expect("parse setup amdgpu-virtio --force");
+        let Commands::Setup(setup_amd_args) = setup_amd_cli.command else {
+            panic!("expected Commands::Setup");
+        };
+        assert_eq!(setup_amd_args.target, SetupTarget::AmdgpuVirtio);
+        assert!(!setup_amd_args.dry_run);
+        assert!(setup_amd_args.force);
     }
 
     #[test]
