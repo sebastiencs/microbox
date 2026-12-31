@@ -504,6 +504,7 @@ fn spawn_guest_daemon_with_listen_fds(
     }
 
     if child_pid == 0 {
+        session::unblock_sigchld();
         unsafe {
             for &fd in listen_fds {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -600,6 +601,7 @@ fn spawn_guest_daemon_with_ready_pipe(
     }
 
     if child_pid == 0 {
+        session::unblock_sigchld();
         unsafe {
             if libc::fcntl(write_raw, libc::F_SETFD, 0) < 0 {
                 libc::_exit(126);
@@ -1049,6 +1051,9 @@ fn run_init(exit_code_fd: RawFd, stdio_wired: &mut bool) -> Result<i32, String> 
             .map_err(|e| format!("stage_xdg_open_shim: {e}"))?;
     }
     pivot_to_newroot().map_err(|e| format!("pivot_to_newroot: {e}"))?;
+    if cfg.session_mode {
+        let _ = session::block_sigchld();
+    }
     net::configure_guest_network(&cfg.network)
         .map_err(|e| format!("configure_guest_network: {e}"))?;
     if cfg.wayland || cfg.gpu {
