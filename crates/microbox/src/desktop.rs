@@ -92,13 +92,75 @@ fn parse_source_desktop_entry(contents: &str) -> SourceDesktopMetadata {
     meta
 }
 
-fn resolve_from_path(from: &Path) -> Result<PathBuf, SupervisorError> {
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn xdg_data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|home| home.join(".local").join("share"))
+        })
+}
+
+fn default_application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(data_home) = xdg_data_home() {
+        push_unique_dir(&mut dirs, data_home.join("applications"));
+        push_unique_dir(
+            &mut dirs,
+            data_home
+                .join("flatpak")
+                .join("exports")
+                .join("share")
+                .join("applications"),
+        );
+    }
+    push_unique_dir(
+        &mut dirs,
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    );
+    if let Some(xdg_data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        for base in std::env::split_paths(&xdg_data_dirs) {
+            if base.is_absolute() {
+                push_unique_dir(&mut dirs, base.join("applications"));
+            }
+        }
+    }
+    push_unique_dir(&mut dirs, PathBuf::from(SYSTEM_APPLICATIONS_DIR));
+    dirs
+}
+
+fn resolve_from_path_in(from: &Path, search_dirs: &[PathBuf]) -> Result<PathBuf, SupervisorError> {
     if from.is_absolute() {
         return Ok(from.to_path_buf());
     }
     let mut components = from.components();
     if from.components().count() == 1 && matches!(components.next(), Some(Component::Normal(_))) {
-        return Ok(Path::new(SYSTEM_APPLICATIONS_DIR).join(from));
+        for dir in search_dirs {
+            let candidate = dir.join(from);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+        let searched = search_dirs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SupervisorError::Protocol(format!(
+            "source desktop file `{}` not found in [{searched}]",
+            from.display()
+        )));
     }
     Err(SupervisorError::Protocol(format!(
         "invalid --from desktop path `{}`: expected an absolute path or bare filename",
@@ -106,31 +168,40 @@ fn resolve_from_path(from: &Path) -> Result<PathBuf, SupervisorError> {
     )))
 }
 
-fn read_source_desktop_entry(from: &Path) -> Result<SourceDesktopMetadata, SupervisorError> {
-    let path = resolve_from_path(from)?;
+fn read_source_desktop_entry_in(
+    from: &Path,
+    search_dirs: &[PathBuf],
+) -> Result<SourceDesktopMetadata, SupervisorError> {
+    let resolved = resolve_from_path_in(from, search_dirs)?;
+    let canonical = fs::canonicalize(&resolved)
+        .map_err(|e| io_err(format!("resolve source desktop file `{}`", resolved.display()), e))?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|e| io_err(format!("open source desktop file `{}`", path.display()), e))?;
+        .open(&canonical)
+        .map_err(|e| io_err(format!("open source desktop file `{}`", canonical.display()), e))?;
 
     let meta = file
         .metadata()
-        .map_err(|e| io_err(format!("stat source desktop file `{}`", path.display()), e))?;
+        .map_err(|e| io_err(format!("stat source desktop file `{}`", canonical.display()), e))?;
     if !meta.file_type().is_file() {
         return Err(SupervisorError::Protocol(format!(
             "source desktop path `{}` is not a regular file",
-            path.display()
+            canonical.display()
         )));
     }
 
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_DESKTOP_BYTES)
         .read_to_end(&mut bytes)
-        .map_err(|e| io_err(format!("read source desktop file `{}`", path.display()), e))?;
+        .map_err(|e| io_err(format!("read source desktop file `{}`", canonical.display()), e))?;
 
     let contents = String::from_utf8_lossy(&bytes);
     Ok(parse_source_desktop_entry(&contents))
+}
+
+fn read_source_desktop_entry(from: &Path) -> Result<SourceDesktopMetadata, SupervisorError> {
+    read_source_desktop_entry_in(from, &default_application_dirs())
 }
 
 fn is_exec_reserved_char(c: char) -> bool {
@@ -252,23 +323,12 @@ pub fn render_desktop_entry(opts: &DesktopEntryOptions) -> Result<String, Superv
 }
 
 fn default_desktop_entry_path(profile: &str) -> Result<PathBuf, SupervisorError> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|home| home.join(".local").join("share"))
-        })
-        .ok_or_else(|| {
-            SupervisorError::Protocol(
-                "cannot determine desktop output directory: neither XDG_DATA_HOME nor HOME is set"
-                    .to_string(),
-            )
-        })?;
+    let data_home = xdg_data_home().ok_or_else(|| {
+        SupervisorError::Protocol(
+            "cannot determine desktop output directory: neither XDG_DATA_HOME nor HOME is set"
+                .to_string(),
+        )
+    })?;
 
     Ok(data_home
         .join("applications")
@@ -355,6 +415,16 @@ pub fn write_desktop_entry(
             e,
         )
     })?;
+
+    if let Ok(profile_path) = microbox_core::default_profile_path(&opts.profile)
+        && !profile_path.exists()
+    {
+        eprintln!(
+            "microbox: note: profile config `{}` does not exist yet; create it before launching from the desktop entry (or run `microbox run {} --desktop -- <cmd>` ad-hoc)",
+            profile_path.display(),
+            opts.profile
+        );
+    }
 
     Ok(dest_path)
 }
@@ -466,7 +536,7 @@ mod tests {
         assert!(minimal.contains("Name=Microbox (devbox)\n"));
         assert!(minimal.contains("Exec=/usr/local/bin/microbox run devbox\n"));
 
-        // Reject invalid profile names, traversal in --from, symlinks, and control chars in explicit overrides.
+        // Reject invalid profile names, traversal in --from, broken symlinks, and control chars in explicit overrides.
         assert!(
             render_desktop_entry(&DesktopEntryOptions {
                 profile: "../escape".to_string(),
@@ -520,11 +590,24 @@ mod tests {
 
         let symlink_path = tmp.path().join("link.desktop");
         std::os::unix::fs::symlink(&source_desktop, &symlink_path).unwrap();
+        let symlink_rendered = render_desktop_entry(&DesktopEntryOptions {
+            profile: "browser".to_string(),
+            microbox_bin: PathBuf::from("/usr/bin/microbox"),
+            from: Some(symlink_path),
+            name: None,
+            icon: None,
+        })
+        .expect("valid symlink should follow to source desktop");
+        assert!(symlink_rendered.contains("Name=Firefox\n"));
+        assert!(symlink_rendered.contains("Icon=firefox\n"));
+
+        let dangling_path = tmp.path().join("dangling.desktop");
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent"), &dangling_path).unwrap();
         assert!(
             render_desktop_entry(&DesktopEntryOptions {
                 profile: "browser".to_string(),
                 microbox_bin: PathBuf::from("/usr/bin/microbox"),
-                from: Some(symlink_path),
+                from: Some(dangling_path),
                 name: None,
                 icon: None,
             })
@@ -577,5 +660,142 @@ mod tests {
                 "MimeType=text/plain;text/markdown;\n",
             )
         );
+    }
+
+    #[test]
+    fn resolve_from_path_searches_user_flatpak_and_system_dirs_and_follows_symlinks() {
+        let tmp = TempDir::new("search-dirs");
+        let user_dir = tmp.path().join("user/applications");
+        let flatpak_dir = tmp.path().join("flatpak/exports/share/applications");
+        let flatpak_real_dir = tmp
+            .path()
+            .join("flatpak/app/com.spotify.Client/current/active/export/share/applications");
+        let system_dir = tmp.path().join("system/applications");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&flatpak_dir).unwrap();
+        fs::create_dir_all(&flatpak_real_dir).unwrap();
+        fs::create_dir_all(&system_dir).unwrap();
+
+        let search_dirs = vec![user_dir.clone(), flatpak_dir.clone(), system_dir.clone()];
+
+        // Priority order: user > flatpak > system.
+        fs::write(
+            user_dir.join("shared.desktop"),
+            "[Desktop Entry]\nName=User App\n",
+        )
+        .unwrap();
+        fs::write(
+            flatpak_dir.join("shared.desktop"),
+            "[Desktop Entry]\nName=Flatpak App\n",
+        )
+        .unwrap();
+        fs::write(
+            system_dir.join("shared.desktop"),
+            "[Desktop Entry]\nName=System App\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_from_path_in(Path::new("shared.desktop"), &search_dirs).unwrap(),
+            user_dir.join("shared.desktop")
+        );
+        assert_eq!(
+            read_source_desktop_entry_in(Path::new("shared.desktop"), &search_dirs)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("User App")
+        );
+
+        fs::write(
+            flatpak_dir.join("mid.desktop"),
+            "[Desktop Entry]\nName=Flatpak Mid\n",
+        )
+        .unwrap();
+        fs::write(
+            system_dir.join("mid.desktop"),
+            "[Desktop Entry]\nName=System Mid\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_from_path_in(Path::new("mid.desktop"), &search_dirs).unwrap(),
+            flatpak_dir.join("mid.desktop")
+        );
+
+        fs::write(
+            system_dir.join("sysonly.desktop"),
+            "[Desktop Entry]\nName=System Only\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_from_path_in(Path::new("sysonly.desktop"), &search_dirs).unwrap(),
+            system_dir.join("sysonly.desktop")
+        );
+
+        // Flatpak exported relative symlink resolves and imports metadata.
+        let spotify_real = flatpak_real_dir.join("com.spotify.Client.desktop");
+        fs::write(
+            &spotify_real,
+            "[Desktop Entry]\nName=Spotify\nIcon=com.spotify.Client\n",
+        )
+        .unwrap();
+        let spotify_export = flatpak_dir.join("com.spotify.Client.desktop");
+        std::os::unix::fs::symlink(
+            "../../../app/com.spotify.Client/current/active/export/share/applications/com.spotify.Client.desktop",
+            &spotify_export,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_from_path_in(Path::new("com.spotify.Client.desktop"), &search_dirs).unwrap(),
+            spotify_export
+        );
+        let spotify_meta = read_source_desktop_entry_in(
+            Path::new("com.spotify.Client.desktop"),
+            &search_dirs,
+        )
+        .unwrap();
+        assert_eq!(spotify_meta.name.as_deref(), Some("Spotify"));
+        assert_eq!(spotify_meta.icon.as_deref(), Some("com.spotify.Client"));
+
+        // Broken symlink in higher-priority dir falls through if present later, or fails cleanly.
+        std::os::unix::fs::symlink(
+            tmp.path().join("does-not-exist"),
+            user_dir.join("shadowed.desktop"),
+        )
+        .unwrap();
+        fs::write(
+            system_dir.join("shadowed.desktop"),
+            "[Desktop Entry]\nName=Fallback System\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_from_path_in(Path::new("shadowed.desktop"), &search_dirs).unwrap(),
+            system_dir.join("shadowed.desktop")
+        );
+
+        std::os::unix::fs::symlink(
+            tmp.path().join("does-not-exist"),
+            user_dir.join("dangling.desktop"),
+        )
+        .unwrap();
+        assert!(read_source_desktop_entry_in(Path::new("dangling.desktop"), &search_dirs).is_err());
+
+        // Directory (and symlink to directory) rejected as non-regular file.
+        let dir_entry = user_dir.join("dir.desktop");
+        fs::create_dir(&dir_entry).unwrap();
+        assert!(read_source_desktop_entry_in(Path::new("dir.desktop"), &search_dirs).is_err());
+        let dir_link = user_dir.join("dirlink.desktop");
+        std::os::unix::fs::symlink(&dir_entry, &dir_link).unwrap();
+        assert!(read_source_desktop_entry_in(Path::new("dirlink.desktop"), &search_dirs).is_err());
+
+        // Missing file lists all searched directories in the error message.
+        let err = resolve_from_path_in(Path::new("missing.desktop"), &search_dirs).unwrap_err();
+        let err_msg = err.to_string();
+        for dir in &search_dirs {
+            assert!(
+                err_msg.contains(&dir.display().to_string()),
+                "error `{err_msg}` should list `{}`",
+                dir.display()
+            );
+        }
     }
 }
