@@ -149,15 +149,9 @@ impl Model for PortalAppModel {
             PortalAppAction::Signal(received) => {
                 if let Some(noc) = bus::decode_name_owner_changed(&received.msg)
                     && noc.new_owner.is_empty()
+                    && noc.name.starts_with(':')
                 {
                     pw_portal_guest::cleanup_owner_sessions(state, &mut self.server, &noc.name);
-                    if !noc.old_owner.is_empty() && noc.old_owner != noc.name {
-                        pw_portal_guest::cleanup_owner_sessions(
-                            state,
-                            &mut self.server,
-                            &noc.old_owner,
-                        );
-                    }
                 }
                 tray_guest::handle_dbus_signal(
                     state,
@@ -365,13 +359,18 @@ impl Model for PortalAppModel {
                             vec![("session_handle".to_string(), Value::String(session_path))],
                         );
                     }
-                    Err(_) => {
+                    Err(msg) => {
+                        let code = if msg.to_ascii_lowercase().contains("cancelled") {
+                            1
+                        } else {
+                            2
+                        };
                         emit_portal_response(
                             self.conn_id,
                             dispatcher,
                             handle_path,
                             dest,
-                            2,
+                            code,
                             Vec::new(),
                         );
                     }
@@ -1903,5 +1902,79 @@ mod tests {
             items: many_filters,
         });
         assert_eq!(parsed.len(), MAX_FILE_FILTERS);
+    }
+
+    #[test]
+    fn name_owner_changed_only_cleans_up_unique_bus_disconnects() {
+        let (cmd_tx, _bridge) = command_bridge::<PortalState, PortalCommand>(
+            Redispatcher::to::<PortalAppModel>(PortalAppAction::WorkerCommand),
+        )
+        .expect("create command bridge");
+        let mut state = PortalState {
+            pending_replies: BTreeMap::new(),
+            next_seq: 1,
+            cmd_tx,
+            portal_sock: PathBuf::from("/tmp/microbox-nonexistent-portal.sock"),
+            settings: SettingsStore::from_theme(None),
+            portal_notifications: BTreeMap::new(),
+            secrets: None,
+            tray: tray_guest::GuestTrayState::new_inert(),
+            pw_portal: pw_portal_guest::GuestPwPortalState::new(None),
+        };
+        let session_path = "/org/freedesktop/portal/desktop/session/1_42/sc1".to_string();
+        state.pw_portal.sessions.insert(
+            session_path.clone(),
+            pw_portal_guest::GuestScreenCastSession {
+                session_id: 42,
+                owner: ":1.42".to_string(),
+            },
+        );
+
+        let conn_id = DbusConnectionId::new(1);
+        let mut model = PortalAppModel {
+            conn_id,
+            server: ObjectServer::new(conn_id),
+            pending_names: 0,
+            ready_file: None,
+            ready_fd: None,
+        };
+        let mut dispatcher = Dispatcher::default();
+
+        let noc_signal = |name: &str, old_owner: &str, new_owner: &str| {
+            let mut msg = Message::signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            );
+            msg.body = vec![
+                Value::String(name.to_string()),
+                Value::String(old_owner.to_string()),
+                Value::String(new_owner.to_string()),
+            ];
+            PortalAppAction::Signal(ReceivedMessage {
+                msg,
+                fds: Vec::new(),
+            })
+        };
+
+        // Releasing a well-known name while still connected must not kill the session.
+        model
+            .process(
+                &mut state,
+                noc_signal("org.mpris.MediaPlayer2.player", ":1.42", ""),
+                &mut dispatcher,
+            )
+            .expect("process well-known NameOwnerChanged");
+        assert!(state.pw_portal.sessions.contains_key(&session_path));
+
+        // Disconnecting the unique bus name cleans up the session.
+        model
+            .process(
+                &mut state,
+                noc_signal(":1.42", ":1.42", ""),
+                &mut dispatcher,
+            )
+            .expect("process unique NameOwnerChanged");
+        assert!(!state.pw_portal.sessions.contains_key(&session_path));
     }
 }
