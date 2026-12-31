@@ -393,9 +393,127 @@ impl XwmModel {
                         x11_wm.on_wayland_data_source_cancelled(kind);
                     }
                 }
+                WlProxyEvent::DndEnter {
+                    wl_surface_id,
+                    serial,
+                    x,
+                    y,
+                    mime_types,
+                    source_actions,
+                } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        match x11_wm.handle_wayland_dnd_enter(
+                            &mut state.wl_proxy,
+                            wl_surface_id,
+                            serial,
+                            x,
+                            y,
+                            mime_types,
+                            source_actions,
+                        ) {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                state.upstream_tx.enqueue(
+                                    Direction::Upstream,
+                                    bytes,
+                                    Vec::new(),
+                                    dispatcher,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!("microbox-xwm: X11 DnD enter error: {err}");
+                                dispatcher.request_shutdown(ShutdownReason::Quit);
+                            }
+                        }
+                    }
+                }
+                WlProxyEvent::DndSourceActions { source_actions } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        x11_wm.handle_wayland_dnd_source_actions(source_actions);
+                    }
+                }
+                WlProxyEvent::DndMotion { time, x, y } => {
+                    if let Some(ref mut x11_wm) = state.x11_wm
+                        && let Err(err) = x11_wm.handle_wayland_dnd_motion(time, x, y)
+                    {
+                        eprintln!("microbox-xwm: X11 DnD motion error: {err}");
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                    }
+                }
+                WlProxyEvent::DndLeave => {
+                    if let Some(ref mut x11_wm) = state.x11_wm
+                        && let Err(err) = x11_wm.handle_wayland_dnd_leave()
+                    {
+                        eprintln!("microbox-xwm: X11 DnD leave error: {err}");
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                    }
+                }
+                WlProxyEvent::DndDrop => {
+                    if let Some(ref mut x11_wm) = state.x11_wm {
+                        match x11_wm.handle_wayland_dnd_drop(&mut state.wl_proxy) {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                state.upstream_tx.enqueue(
+                                    Direction::Upstream,
+                                    bytes,
+                                    Vec::new(),
+                                    dispatcher,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!("microbox-xwm: X11 DnD drop error: {err}");
+                                dispatcher.request_shutdown(ShutdownReason::Quit);
+                            }
+                        }
+                    }
+                }
             }
         }
         Self::drain_clipboard_actions(state, dispatcher);
+    }
+
+    fn start_x11_paste_from_wayland(
+        state: &mut XwmState,
+        bytes: Option<Vec<u8>>,
+        paste: PendingX11Paste,
+        dispatcher: &mut Dispatcher<XwmState>,
+    ) {
+        let Some(bytes) = bytes else {
+            if let Some(ref mut x11_wm) = state.x11_wm {
+                x11_wm.complete_x11_paste(paste, None);
+            }
+            return;
+        };
+        let Ok((read_fd, write_fd)) = create_cloexec_pipe() else {
+            if let Some(ref mut x11_wm) = state.x11_wm {
+                x11_wm.complete_x11_paste(paste, None);
+            }
+            return;
+        };
+        state.upstream_tx.enqueue(
+            Direction::Upstream,
+            bytes,
+            vec![Rc::new(write_fd)],
+            dispatcher,
+        );
+        let id = state.next_clip_id;
+        state.next_clip_id += 1;
+        let raw_read_fd = read_fd.as_raw_fd();
+        state.clip_reads.insert(
+            id,
+            ClipReadTransfer {
+                read_fd,
+                buf: Vec::new(),
+                paste,
+            },
+        );
+        dispatcher.dispatch(IoUringAction::ReadSome {
+            id: None,
+            fd: raw_read_fd,
+            offset: 0,
+            length: 65536,
+            dispatch_to: Redispatcher::to::<XwmModel>(move |res| XwmAction::ClipRead { id, res }),
+        });
     }
 
     fn drain_clipboard_actions(state: &mut XwmState, dispatcher: &mut Dispatcher<XwmState>) {
@@ -410,44 +528,12 @@ impl XwmModel {
                     mime_type,
                     paste,
                 } => {
-                    let Some(bytes) = state.wl_proxy.receive_selection(kind, &mime_type) else {
-                        if let Some(ref mut x11_wm) = state.x11_wm {
-                            x11_wm.complete_x11_paste(paste, None);
-                        }
-                        continue;
-                    };
-                    let Ok((read_fd, write_fd)) = create_cloexec_pipe() else {
-                        if let Some(ref mut x11_wm) = state.x11_wm {
-                            x11_wm.complete_x11_paste(paste, None);
-                        }
-                        continue;
-                    };
-                    state.upstream_tx.enqueue(
-                        Direction::Upstream,
-                        bytes,
-                        vec![Rc::new(write_fd)],
-                        dispatcher,
-                    );
-                    let id = state.next_clip_id;
-                    state.next_clip_id += 1;
-                    let raw_read_fd = read_fd.as_raw_fd();
-                    state.clip_reads.insert(
-                        id,
-                        ClipReadTransfer {
-                            read_fd,
-                            buf: Vec::new(),
-                            paste,
-                        },
-                    );
-                    dispatcher.dispatch(IoUringAction::ReadSome {
-                        id: None,
-                        fd: raw_read_fd,
-                        offset: 0,
-                        length: 65536,
-                        dispatch_to: Redispatcher::to::<XwmModel>(move |res| {
-                            XwmAction::ClipRead { id, res }
-                        }),
-                    });
+                    let bytes = state.wl_proxy.receive_selection(kind, &mime_type);
+                    Self::start_x11_paste_from_wayland(state, bytes, paste, dispatcher);
+                }
+                ClipboardIoAction::ReceiveDndFromWayland { mime_type, paste } => {
+                    let bytes = state.wl_proxy.receive_dnd_offer(&mime_type);
+                    Self::start_x11_paste_from_wayland(state, bytes, paste, dispatcher);
                 }
                 ClipboardIoAction::WriteToWayland { fd, data } => {
                     if data.is_empty() || !set_nonblocking(fd.as_raw_fd()) {
